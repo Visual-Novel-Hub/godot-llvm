@@ -65,7 +65,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          # Godot 4.8 uses compression.zstd from the standard library.
+          python-version: "3.14"
       - name: Check release tag against both versions
         env:
           TAG: ${{ inputs.tag }}

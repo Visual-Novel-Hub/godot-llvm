@@ -17,7 +17,7 @@ Run the commands in this guide from the repository root. The shell examples use 
 | Tool | What the build needs |
 |---|---|
 | Rust and Cargo | A stable toolchain with Rust 2024 support |
-| Python | Python 3.12 or later with `venv` and `pip` |
+| Python | Python 3.14 or later with `venv`, `pip` and `compression.zstd`. Python 3.12 and 3.13 require `zstandard` in the build environment. |
 | `patch` | A command that accepts `-p1` |
 | LLVM | 23.1.x with `llvm-config`, headers, the shared library and backends for your targets |
 | Clang | `clang++` version 23 for the frame operations |
@@ -60,6 +60,9 @@ cargo test --locked --offline
 Check the LLVM version and target list. For example, Web export requires `WebAssembly`.
 The preparation step checks the Godot archive, applies ten patches and installs SCons in `target/venv`.
 Its last line gives the absolute engine directory. The Rust tests check code generation without building the editor.
+
+If you use Python 3.12 or 3.13, install `zstandard` after preparation with `target/venv/bin/python -m pip install zstandard`
+on macOS and Linux or `target\venv\Scripts\python.exe -m pip install zstandard` on Windows.
 
 ## 4. Choose the next build
 
