@@ -24,7 +24,7 @@ In the earlier [LLVM 23 series with PGO](llvm23.csv), AOT constant lookups were 
 
 ## Reproducing the results
 
-Run `python3 scripts/verify_feedback.py` to produce `target/smoke/optimized.pck` with LTO and PGO. To compare with the published PGO timings, relink the exported project with `optimize=speed`. Run the following commands from the repository root in zsh on macOS ARM64. For the LTO-only series, repeat the export without profiling before linking, as shown in the [optimization guide](../../README.md#whole-project-optimization-and-profiling), and use that export's PCK.
+Run `python3 scripts/verify_feedback.py` to produce `target/smoke/optimized.pck` with LTO and PGO. To compare with the published PGO timings, relink the exported project with `optimize=speed`. Run the following commands from the repository root in zsh on macOS ARM64. For the LTO-only series, repeat the export without profiling before linking, as shown in the [optimization guide](../../docs/src/optimization.md), and use that export's PCK.
 
 ```sh
 flags=(-j14 platform=macos arch=arm64 debug_symbols=no modules_enabled_by_default=no vulkan=no opengl3=yes metal=no)

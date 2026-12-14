@@ -2,7 +2,19 @@
 
 The [benchmark](project/lanes.gd) runs 180,000 dependent iterations of `x = (x + y) * 0.99999 - y * 0.5` separately for Vector2, Vector3 and Vector4. Timing includes the function call and excludes process startup and output. The script's SHA-256 digest is `db0805f6686c0d927e0591d84fac2f149a222e4270e98e5fa8ebf563189212a9`.
 
-## LLVM 23.1.7 on Apple M5 Pro
+## ABI 12 on Apple M5 Pro
+
+The [December 14, 2026 run](abi12.csv) used [revision a3da0e4](https://github.com/Visual-Novel-Hub/godot-llvm/commit/a3da0e4c78d5c6efe5ade9b28d5976b0accf9e53), macOS 26.6.2 ARM64, Godot 4.8-stable and LLVM 23.1.7. Both builds used `template_release optimize=speed`, CPU `generic` and no PGO. The three modes used the same script. In the CSV, `old` means AOT, `new` means AOT with LTO and `vm` uses that second executable with AOT disabled.
+
+| Type | AOT | AOT with LTO | VM | Paired speedup with LTO over VM, 95% CI |
+|---|---:|---:|---:|---:|
+| Vector2 | 214.5 µs | 216 µs | 1,575.5 µs | 7.25× [6.95 … 7.37] |
+| Vector3 | 214 µs | 220.5 µs | 1,815 µs | 8.28× [7.90 … 8.62] |
+| Vector4 | 214 µs | 214.5 µs | 1,869.5 µs | 8.68× [8.28 … 8.85] |
+
+All modes printed the same vector values. Each mode ran seven timed trials after warm-up in each of six blocks. The intervals for AOT versus AOT with LTO all include 1. See the [worked example and ARM64 loop](../../docs/src/vectors.md). Recalculate with `python3 benchmarks/vectors/measure.py benchmarks/vectors/abi12.csv`.
+
+## ABI 10 with LLVM 23.1.7 on Apple M5 Pro
 
 The [December 14, 2026 measurements](patched.csv) used macOS 26.6.2 ARM64, Godot 4.8, ABI 10 and `template_release optimize=speed`. For this single-script project, `old` denotes AOT without LTO, `new` denotes AOT with LTO and `vm` runs the second template with AOT disabled. There was no PGO training. Each of six blocks uses the median of seven runs per mode after warm-up. All modes printed identical vector values.
 
@@ -32,7 +44,7 @@ The compiler specializes both the arithmetic and the loop. The speedups apply to
 
 ## Reproducing the results
 
-Run the following commands in zsh from the repository root on macOS ARM64. They build two templates with matching PCK files for the [vector project](project), first without LTO and then with LTO. To compare compiler revisions, build each template and pack with the corresponding revision. See the [build requirements](../../README.md#quick-start).
+Run the following commands in zsh from the repository root on macOS ARM64. They build two templates with matching PCK files for the [vector project](project), first without LTO and then with LTO. To compare compiler revisions, build each template and pack with the corresponding revision. See the [build requirements](../../docs/src/install.md).
 
 ```sh
 project="$PWD/benchmarks/vectors/project"

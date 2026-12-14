@@ -1,0 +1,4 @@
+interface:
+  display_name: "Godot LLVM"
+  short_description: "Build Godot games with ahead-of-time GDScript"
+  default_prompt: "Use $godot-llvm to build my Godot game for the requested platforms and verify the exported files."

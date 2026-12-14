@@ -1,0 +1,86 @@
+main {
+    line-height: 1.6;
+}
+main h1, main h2, main h3 {
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+}
+main h2, main h3 {
+    margin-block-start: 1.6em;
+}
+main h1 {
+    margin-block-start: 0.8em;
+}
+main pre {
+    line-height: 1.5;
+}
+main pre.mermaid {
+    text-align: center;
+    overflow-x: auto;
+}
+main pre.mermaid svg {
+    min-width: min(460px, 100%);
+}
+main table {
+    margin-inline: 0;
+    width: 100%;
+    font-variant-numeric: tabular-nums;
+}
+main th, main td {
+    padding: 0.45em 0.65em;
+    vertical-align: top;
+}
+main blockquote {
+    margin-inline: 0;
+    border-inline-start: 3px solid var(--links);
+}
+@media (max-width: 720px) {
+    main table {
+        display: block;
+        overflow-x: auto;
+        font-size: 0.92em;
+    }
+}
+
+.light {
+    --fg: #16283d;
+    --sidebar-bg: #f3f6fa;
+    --sidebar-fg: #2a4057;
+    --sidebar-active: #0059a4;
+    --sidebar-header-border-color: #3c88c7;
+    --links: #075fa9;
+    --table-header-bg: #e2edf7;
+    --table-alternate-bg: #f6f9fc;
+    --table-border-color: #d7e1ec;
+}
+.navy {
+    --links: #82ceff;
+    --sidebar-active: #82ceff;
+    --table-header-bg: #293d56;
+}
+.sidebar .chapter .part-title {
+    font-size: 0.84em;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin-top: 1.65em;
+    color: var(--sidebar-active);
+}
+main pre > code {
+    border-radius: 0.45rem;
+    padding: 1em;
+}
+main h1 {
+    text-wrap: balance;
+}
+main td:last-child strong {
+    color: var(--links);
+}
+@media (max-width: 520px) {
+    main pre > code {
+        font-size: 0.78em;
+        padding: 0.75em;
+    }
+    main th, main td {
+        padding: 0.4em;
+    }
+}

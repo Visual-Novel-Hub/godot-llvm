@@ -1,0 +1,44 @@
+# Why godot-llvm?
+
+If your Godot game spends much of each frame on GDScript math, you can compile that math ahead of time (AOT).
+Keep the same scripts. The custom editor uses LLVM to generate native code or WebAssembly during export.
+
+## One loop, three vector types
+
+```gdscript
+func three(x: Vector3, n: int) -> Vector3:
+    var y := Vector3(0.5, -0.5, 1.25)
+    for i in n:
+        x = (x + y) * 0.99999 - y * 0.5
+    return x
+```
+
+The [vector benchmark](vectors.md) runs this calculation 180,000 times per type.
+It compares Godot's virtual machine (VM) with AOT and link-time optimization (LTO).
+On an Apple M5 Pro, the compiled loop kept the coordinates in registers across iterations.
+
+| Type | VM (µs) | AOT + LTO (µs) | Speedup |
+|---|---:|---:|---:|
+| `Vector2` | 1,575.5 | 216.0 | **7.25×** |
+| `Vector3` | 1,815.0 | 220.5 | **8.28×** |
+| `Vector4` | 1,869.5 | 214.5 | **8.68×** |
+
+For `Vector3`, the difference between median times was about **1.59 ms**.
+The effect on frame time depends on how much work your scripts do. In a separate [rendering test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/drednout/README.md#rendering-with-metal), both modes reached about 120 FPS at 720p.
+
+## What changes in your build?
+
+Use the patched Godot 4.8-stable editor to export the game.
+Link the generated objects into a custom export template for each target.
+After you change a script, repeat both steps. Players need no compiler or GDExtension.
+
+Godot still loads scripts and handles objects, signals and resources.
+The VM runs functions without a native binding.
+You can compare the same executable and pack with AOT on and off.
+
+## Choose a path
+
+- **Try the toolchain.** [Install the compiler](install.md) and [run the sample](first-game.md).
+- **Build a game.** [Prepare your project](project.md), then select [desktop](desktop.md), [Android](android.md) or [Web](web.md).
+- **Check the numbers.** [Read the vector benchmark](vectors.md) and [compare native and VM execution](troubleshooting.md).
+- **Work on the compiler.** Follow the [architecture diagrams](architecture.md) from export to runtime.

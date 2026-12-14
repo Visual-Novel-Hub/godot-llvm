@@ -1,0 +1,34 @@
+# Summary
+
+[Why godot-llvm?](overview.md)
+
+# Start here
+
+- [Install the compiler](install.md)
+- [Run the first game](first-game.md)
+- [Prepare your project](project.md)
+
+# Build a game
+
+- [Desktop](desktop.md)
+- [Android](android.md)
+- [Web](web.md)
+- [Troubleshooting](troubleshooting.md)
+
+# Measure and optimize
+
+- [Vector math](vectors.md)
+- [LTO and profiling](optimization.md)
+
+# Inside the compiler
+
+- [Architecture](architecture.md)
+- [GDScript support](gdscript.md)
+- [Numeric operations](math.md)
+- [Calls and collections](runtime.md)
+- [Frames and the ABI](frames.md)
+
+# Reference
+
+- [Build settings](settings.md)
+- [Tests and documentation](development.md)

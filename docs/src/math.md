@@ -1,0 +1,78 @@
+# Numeric operations
+
+The compiler can keep intermediate results in registers. Static single assignment (SSA) gives each result a distinct name.
+LLVM can then combine operations across an expression or a loop.
+
+## Math in LLVM SSA
+
+The [shared code generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/math.rs) takes unboxed values and emits LLVM IR. It handles fully typed functions and individual expressions in functions with a Godot frame. In this example, `dt` can be a dynamic argument.
+
+```gdscript
+if clampf(x + dt * rate, 0.0, 100.0) >= 50.0:
+    update_display()
+```
+
+When the types match, LLVM multiplies, adds, clamps and compares the values without intermediate `Variant` values. The condition controls the branch directly.
+If subsequent code needs the result, the generator writes it to the final slot. Operations can consume the previous result in sequence. Typed assignments to locals let the computation continue on the next line.
+
+A property access, arbitrary call, branch or `await` ends the chain. In frame-based functions, a single inexpensive operation may still use a direct runtime call.
+
+The native function uses standard Godot operations in three cases.
+
+- An operand has an unexpected type.
+- A temporary slot might release a reference.
+- An integer operation could fail.
+
+All checks precede the result store. Calls with side effects run only once. Both paths are part of the native function.
+
+| Operation | Supported features |
+|---|---|
+| Numbers | Arithmetic, comparisons, unary and bitwise operations, shifts, remainder and `**`. Integer exponentiation checks the range of the `pow` result before converting it to `int64`. |
+| Bounds and signs | `absi`, `absf`, `signi`, `signf`, `mini`, `minf`, `maxi`, `maxf`, `clampi`, `clampf`. Generic `min`, `max` and `clamp` require arguments of the same numeric type. |
+| Rounding | `floori`, `floorf`, `ceili`, `ceilf`, `roundi`, `roundf` and numeric versions of `abs`, `sign`, `floor`, `ceil`, `round` |
+| Interpolation | `lerpf`, `inverse_lerp`, `move_toward` |
+| Angles | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `deg_to_rad`, `rad_to_deg` |
+| Other functions | `sqrt`, `pow`, `exp`, `log`, `fmod`, `is_nan`, `is_inf`, `is_finite` |
+
+Release builds set LLVM's `contract` flag on `fadd`, `fsub` and `fmul`. On supported CPUs this allows fused multiply-add (FMA) with a single rounding step. The low bits of a result can differ from the VM's result, including near a comparison threshold. Reassociation of sums and assumptions that inputs exclude NaN or infinity remain disabled. Debug builds omit `contract`. LLVM may implement a math function by calling a system library.
+
+## Integers and booleans
+
+The typed generator uses `i1` for booleans and `int32_t` at the C interface.
+Integer operations omit the LLVM flags `nsw` and `nuw`. These flags would let LLVM assume that signed or unsigned overflow cannot occur.
+
+Division, remainder and shifts can use direct instructions for safe constant operands.
+For variable operands, the frame generator checks the divisor or shift count in LLVM IR.
+
+## Vectors and transforms
+
+In builds with `real_t = float`, typed `Vector2`, `Vector3` and `Vector4` values use `<2 x float>`, `<3 x float>` and `<4 x float>`. The compiler supports constants, constructors from coordinates, component reads and writes, negation, component-wise arithmetic, and scalar multiplication and division. The external C ABI passes vectors by address. The compiler uses 4-byte alignment and loads exactly three coordinates for `Vector3`. In a typed `for i in n` loop with an integer bound, LLVM can keep the counter and vectors in registers.
+
+The compiler emits SSA for `Vector2` and `Vector3` calls to `move_toward` with a `float` step. The step may be negative. The operation returns the target itself when the distance is below `0.00001` or the step reaches the target. For methods with a dynamically typed second vector, the compiler checks that its type matches the receiver's type. A mismatch sends the original arguments to Godot.
+
+The generator supports `dot`, `length`, `length_squared`, `distance_to`, `distance_squared_to`, `normalized` and `direction_to`. Normalizing a zero vector or a vector whose squared length is NaN or infinite returns a zero vector. This path omits the engine warning for nonnumeric input.
+
+In frame-based functions, `Transform2D * Vector2`, `Basis * Vector3` and `Transform3D * Vector3` use Godot's matrix components. The generator accounts for column storage in `Transform2D` and row storage in `Basis`. Double-precision vectors and matrices use the engine implementation. The editor and template must use the same precision.
+
+The [vector loop benchmarks](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/vectors/README.md) measure pure computation. Workloads that call the engine also incur dispatch and object access costs.
+
+## Enums and Variant
+
+An [engine hook](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/patches/0009-enum-abi.patch) passes the analyzer's types to the [generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/generator.cpp) before enums become `Variant::INT`. The generator selects an 8-, 16-, 32- or 64-bit representation based on the range of values. It uses zero extension for nonnegative values up to `UINT32_MAX` and sign extension for negative values. GDScript allows other integers in enum arguments. A pre-call check prevents truncation. If a value does not fit, Godot prepares the arguments and selects the full-width native body before executing the first script instruction.
+
+```gdscript
+enum Hue { RED, GREEN, BLUE }
+
+func hue_number(x: Hue) -> int:
+    return int(x)
+```
+
+After O2, LLVM returns the original byte for this function. The simplified IR below omits ABI attributes.
+
+```llvm
+define i8 @hue_number(i8 %x) {
+    ret i8 %x
+}
+```
+
+The compiler narrows a return value only when the function forwards an argument through safe conversions. For `return x + 1`, the result stays 64 bits wide. The compiler supports direct conversions between enums and `Variant`, including `return x as Hue`, and can return `typeof(x)` for a `Variant` argument. The adapter extracts the tag or integer value and boxes the result for Godot. The size of `Variant` stays the same. An enum accessed as an object still exposes its values as a dictionary.

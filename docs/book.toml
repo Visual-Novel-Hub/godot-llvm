@@ -1,0 +1,20 @@
+[book]
+title = "godot-llvm"
+description = "Compile GDScript ahead of time. Build, test and package a Godot 4.8 game."
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
+[output.html]
+site-url = "/godot-llvm/"
+git-repository-url = "https://github.com/Visual-Novel-Hub/godot-llvm"
+edit-url-template = "https://github.com/Visual-Novel-Hub/godot-llvm/edit/master/docs/{path}"
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["theme/guide.css"]
+additional-js = ["mermaid.min.js", "mermaid-init.js"]
