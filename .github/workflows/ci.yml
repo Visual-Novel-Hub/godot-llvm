@@ -1,0 +1,51 @@
+name: Rust
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/release_tag.py "$TAG"
+
+  check:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fmt, test, clippy]
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check formatting
+        if: matrix.check == 'fmt'
+        run: cargo +stable fmt --all -- --check
+      - name: Install LLVM and Clang 23
+        if: matrix.check != 'fmt'
+        run: |
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/llvm.asc
+          sudo install -m 644 /tmp/llvm.asc /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-23-dev clang-23
+      - name: Run tests
+        if: matrix.check == 'test'
+        run: cargo +stable test --locked --offline
+      - name: Run Clippy
+        if: matrix.check == 'clippy'
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings

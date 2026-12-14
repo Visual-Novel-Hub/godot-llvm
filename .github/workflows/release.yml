@@ -1,0 +1,150 @@
+name: Build Godot editors
+run-name: Build Godot for ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag, e.g. v0.1.0-480
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: godot-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      ref: ${{ steps.resolve.outputs.ref }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          git check-ref-format "refs/tags/$TAG"
+          gh release view --repo "$GITHUB_REPOSITORY" --json url --jq .url -- "$TAG"
+          ref=$(jq -rn --arg tag "refs/tags/$TAG" '$tag | @uri')
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq .sha)
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Check release tag against both versions
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python3 scripts/release_tag.py "$TAG"
+
+  build:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            os: windows-x86_64
+            editor: godot.windows.editor.x86_64.exe
+          - runner: macos-26
+            os: macos-arm64
+            editor: Godot.app/Contents/MacOS/Godot
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build Windows editor with MSVC
+        if: runner.os == 'Windows'
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          llvm=clang+llvm-23.1.7-x86_64-pc-windows-msvc
+          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/$llvm.tar.xz" -o llvm.tar.xz
+          echo '3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0  llvm.tar.xz' | sha256sum -c -
+          tar -xJf llvm.tar.xz "$llvm/include" "$llvm/bin/llvm-config.exe" \
+            "$llvm/bin/clang++.exe" "$llvm/bin/LLVM-C.dll" "$llvm/lib/LLVM-C.lib"
+          LLVM_SYS_231_PREFIX=$(cygpath -am "$llvm")
+          export LLVM_SYS_231_PREFIX
+          python scripts/build.py platform=windows arch=x86_64 target=editor d3d12=no
+          mkdir dist
+          cp target/godot-*/bin/godot.windows.editor.x86_64{,.console}.exe "$llvm/bin/LLVM-C.dll" dist/
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/llvm/LICENSE.TXT -o dist/LLVM-LICENSE.txt
+          python -m zipfile -c godot-llvm-windows-x86_64.zip dist/*
+      - name: Build and bundle macOS editor
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@23 dylibbundler
+          LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)
+          export LLVM_SYS_231_PREFIX
+          python scripts/build.py platform=macos arch=arm64 target=editor vulkan=no generate_bundle=yes bundle_sign_identity=
+          mkdir dist
+          cp -R target/godot-*/bin/godot_macos_editor.app dist/Godot.app
+          app=dist/Godot.app/Contents
+          # dylibbundler rewrites both Godot rpaths to the same path, which dyld rejects.
+          install_name_tool -delete_rpath @executable_path "$app/MacOS/Godot"
+          dylibbundler -b -cd -x "$app/MacOS/Godot" -d "$app/Frameworks" -p @executable_path/../Frameworks/
+          install_name_tool -add_rpath @executable_path "$app/MacOS/Godot"
+          cp "$LLVM_SYS_231_PREFIX/LICENSE.TXT" "$app/Resources/LLVM-LICENSE.txt"
+          cp "$(brew --prefix z3)/LICENSE.txt" "$app/Resources/Z3-LICENSE.txt"
+          cp "$(brew --prefix zstd)/LICENSE" "$app/Resources/Zstd-LICENSE.txt"
+          plutil -replace LSMinimumSystemVersionByArchitecture.arm64 -string 26.0 "$app/Info.plist"
+          codesign --force --sign - --entitlements target/godot-*/misc/dist/macos/editor.entitlements dist/Godot.app
+          codesign --verify --deep --strict dist/Godot.app
+          ditto -c -k --keepParent dist/Godot.app godot-llvm-macos-arm64.zip
+      - name: Verify AOT export with the packaged editor
+        env:
+          EDITOR: dist/${{ matrix.editor }}
+        run: |
+          "$EDITOR" --headless --path tests/project --import
+          "$EDITOR" --headless --path tests/project --export-pack Linux "$PWD/target/test.pck"
+          test -s target/test.pck
+          generated=tests/project/.godot/godot-llvm/linuxbsd/x86_64/release
+          object=$(grep -Em1 '^[0-9a-f]{24}\.o$' "$generated/godot_llvm.objects")
+          test -s "$generated/$object"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: godot-llvm-${{ matrix.os }}
+          path: godot-llvm-${{ matrix.os }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [release, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: godot-llvm-*
+          merge-multiple: true
+      - name: Attach both editors to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REF: ${{ needs.release.outputs.ref }}
+          SHA: ${{ needs.release.outputs.sha }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$REF" --jq .sha)" = "$SHA"
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$TAG" \
+            godot-llvm-windows-x86_64.zip godot-llvm-macos-arm64.zip
