@@ -1,0 +1,57 @@
+# Rust build products and profiling
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+*.prof
+
+# Godot editor and imported resources
+.godot/
+.import/
+export_credentials.cfg
+
+# Local editor and OS state
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Godot / SCons and native artifacts
+/bin/
+/build/
+.sconsign*.dblite
+.scons_cache/
+__pycache__/
+*.py[cod]
+.venv/
+*.o
+*.obj
+*.a
+*.lib
+*.dylib
+*.so
+*.dll
+*.pdb
+*.dSYM/
+*.pck
+*.gen.cpp
+*.gen.inc
+*.tmp
+
+# Local build settings and export packaging
+.sconsign*.dblite.*
+.scons_env.json
+.scons_node_count
+*.d
+*.exp
+*.ilk
+*.dwarf
+*.apk
+*.aab
+*.xcarchive/
+*.app/
+*.key
+*.keystore
+*.jks
+.env
+.env.local

@@ -1,0 +1,826 @@
+use super::*;
+use function::{BOOL, CONSTANT, INT, PARAMETER, TEMPORARY};
+use std::fs;
+
+struct Session(*mut Export);
+impl Drop for Session {
+    fn drop(&mut self) {
+        godot_llvm_end_export(self.0)
+    }
+}
+
+fn session(triple: &CStr, release: u32) -> Session {
+    Session(godot_llvm_begin_export(
+        triple.as_ptr(),
+        c"generic".as_ptr(),
+        c"".as_ptr(),
+        1,
+        release,
+    ))
+}
+
+fn path(label: &str) -> CString {
+    c_string(
+        std::env::temp_dir()
+            .join(format!("godot-llvm-{}-{label}.o", std::process::id()))
+            .to_string_lossy(),
+    )
+}
+const ARG: Address = Address {
+    kind: PARAMETER,
+    index: 3,
+    ty: INT,
+};
+const TMP: Address = Address {
+    kind: TEMPORARY,
+    index: 0,
+    ty: INT,
+};
+const ONE: Address = Address {
+    kind: CONSTANT,
+    index: 0,
+    ty: INT,
+};
+
+#[test]
+fn nested_rejection_keeps_outer_function_and_first_diagnostic() {
+    for profile in 0..=1 {
+        let session = session(c"aarch64-linux-android24", profile);
+        let e = session.0;
+        assert_eq!(godot_llvm_begin_script(e, c"nested.gd".as_ptr()), 0);
+        assert_eq!(
+            godot_llvm_begin_function(e, c"godot_llvm_fn_outer".as_ptr(), INT),
+            0
+        );
+        godot_llvm_parameter(e, ARG);
+        godot_llvm_declare(e, TMP);
+        godot_llvm_constant(e, 0, INT, 1);
+        godot_llvm_binary(e, TMP, 6, ARG, ONE);
+        godot_llvm_begin_function(e, c"godot_llvm_fn_inner".as_ptr(), INT);
+        godot_llvm_line(e, 17);
+        godot_llvm_vm_only(e, c"unknown_event".as_ptr());
+        godot_llvm_line(e, 19);
+        godot_llvm_vm_only(e, c"unreachable".as_ptr());
+        assert_eq!(godot_llvm_finish_function(e), 1);
+        assert_eq!(godot_llvm_error_line(e), 17);
+        assert_eq!(
+            input(godot_llvm_message(e)).ok().as_deref(),
+            Some("unknown_event")
+        );
+        godot_llvm_assign(e, ARG, TMP);
+        godot_llvm_pop_temporary(e);
+        let flag = Address { ty: BOOL, ..TMP };
+        godot_llvm_declare(e, flag);
+        godot_llvm_binary(e, flag, 2, ARG, ONE);
+        godot_llvm_if_begin(e, flag);
+        godot_llvm_return_value(e, ONE);
+        godot_llvm_if_end(e);
+        godot_llvm_return_value(e, ARG);
+        assert_eq!(godot_llvm_finish_function(e), 0);
+        let file = path("nested");
+        assert_eq!(godot_llvm_finish_script(e, file.as_ptr()), 0);
+        assert_eq!(
+            input(godot_llvm_symbols(e)).ok().as_deref(),
+            Some("godot_llvm_fn_outer")
+        );
+        let file = file.to_str().unwrap();
+        assert_eq!(&fs::read(file).unwrap()[..4], b"\x7fELF");
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn unsupported_script_publishes_neither_path_nor_object() {
+    let session = session(c"x86_64-unknown-linux-gnu", 1);
+    let e = session.0;
+    godot_llvm_begin_script(e, c"vm".as_ptr());
+    for reason in [c"unknown_event", c"other_unknown_event"] {
+        godot_llvm_begin_function(e, c"godot_llvm_fn_unsupported".as_ptr(), INT);
+        godot_llvm_parameter(e, ARG);
+        godot_llvm_vm_only(e, reason.as_ptr());
+        assert_eq!(godot_llvm_finish_function(e), 1);
+    }
+    let file = path("vm");
+    assert_eq!(godot_llvm_finish_script(e, file.as_ptr()), 0);
+    assert!(!Path::new(file.to_str().unwrap()).exists());
+    for ptr in [godot_llvm_message(e), godot_llvm_symbols(e)] {
+        assert_eq!(input(ptr).ok().as_deref(), Some(""));
+    }
+}
+
+#[test]
+fn emission_failure_is_sticky_and_does_not_publish() {
+    let session = session(c"x86_64-pc-windows-msvc", 0);
+    let e = session.0;
+    godot_llvm_begin_script(e, c"test".as_ptr());
+    godot_llvm_begin_function(e, c"godot_llvm_fn_identity".as_ptr(), INT);
+    godot_llvm_parameter(e, ARG);
+    godot_llvm_return_value(e, ARG);
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    let missing = c_string(format!("{}/missing.obj", path("absent").to_str().unwrap()));
+    assert_eq!(godot_llvm_finish_script(e, missing.as_ptr()), -1);
+    assert_eq!(godot_llvm_begin_script(e, c"next".as_ptr()), -1);
+    assert_eq!(input(godot_llvm_symbols(e)).ok().as_deref(), Some(""));
+}
+
+#[test]
+fn invalid_target_and_aborted_exports_can_be_freed() {
+    let invalid = session(c"unknown-unknown-unknown", 0);
+    assert_eq!(godot_llvm_begin_script(invalid.0, c"test".as_ptr()), -1);
+    let open = session(c"arm64-apple-macosx13.0", 0);
+    godot_llvm_begin_script(open.0, c"test".as_ptr());
+    godot_llvm_begin_function(open.0, c"godot_llvm_fn_abort".as_ptr(), INT);
+    godot_llvm_while_condition(open.0);
+}
+
+#[test]
+fn variant_body_keeps_continuations_across_loop_iterations() {
+    for profile in 0..=1 {
+        let session = session(c"x86_64-unknown-linux-gnu", profile);
+        let e = session.0;
+        godot_llvm_begin_script(e, c"async.gd".as_ptr());
+        godot_llvm_begin_function(e, c"godot_llvm_fn_async".as_ptr(), 0);
+        let emit = |name: &CStr, fixed: &[u32]| {
+            assert_eq!(
+                godot_llvm_emit(
+                    e,
+                    name.as_ptr(),
+                    fixed.as_ptr(),
+                    fixed.len() as u32,
+                    std::ptr::null(),
+                    -1
+                ),
+                0
+            );
+        };
+        let control = |action: &CStr| {
+            assert_eq!(godot_llvm_control(e, action.as_ptr(), 0x40000004), 0);
+        };
+        control(c"loop");
+        emit(c"truth", &[0x50000003]);
+        control(c"body");
+        emit(c"await", &[0x40000004, 0x50000003]);
+        control(c"await");
+        control(c"endloop");
+        assert_eq!(godot_llvm_finish_function(e), 0);
+        assert_eq!(godot_llvm_uses_frame(e), 1);
+        let file = path("coroutine");
+        assert_eq!(godot_llvm_finish_script(e, file.as_ptr()), 0);
+        let file = file.to_str().unwrap();
+        let data = fs::read(file).unwrap();
+        for symbol in ["godot_llvm_rt_await", "godot_llvm_rt_resume"] {
+            assert!(data.windows(symbol.len()).any(|w| w == symbol.as_bytes()));
+        }
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn malformed_frame_never_publishes_a_function() {
+    let session = session(c"x86_64-unknown-linux-gnu", 0);
+    let e = session.0;
+    godot_llvm_begin_script(e, c"invalid.gd".as_ptr());
+    godot_llvm_begin_function(e, c"godot_llvm_fn_invalid".as_ptr(), 0);
+    assert_eq!(godot_llvm_control(e, c"await".as_ptr(), 0), -1);
+    assert_eq!(godot_llvm_finish_function(e), -1);
+    assert_eq!(input(godot_llvm_symbols(e)).ok().as_deref(), Some(""));
+}
+
+#[test]
+fn checked_predicate_eliminates_the_repeated_comparison() {
+    // assert(n > 1); return n > 1
+    let session = session(c"x86_64-unknown-linux-gnu", 0);
+    let e = session.0;
+    let flag = Address { ty: BOOL, ..TMP };
+    godot_llvm_begin_script(e, c"checks.gd".as_ptr());
+    godot_llvm_begin_function(e, c"godot_llvm_fn_positive".as_ptr(), BOOL);
+    godot_llvm_parameter(e, ARG);
+    godot_llvm_declare(e, flag);
+    godot_llvm_constant(e, 0, INT, 1);
+    godot_llvm_binary(e, flag, 4, ARG, ONE);
+    assert_eq!(godot_llvm_assert(e, flag, 7 << 28, 12), 0);
+    godot_llvm_binary(e, flag, 4, ARG, ONE);
+    godot_llvm_return_value(e, flag);
+    // Inspect the in-memory module on either side of the assertion passes.
+    let ir = |before: bool| {
+        // Session keeps the opaque export alive; no borrowed values escape.
+        let export = unsafe { &*e };
+        export.script.as_ref().unwrap().with_dependent(|_, script| {
+            let module = if before {
+                &script
+                    .stack
+                    .last()
+                    .unwrap()
+                    .function
+                    .as_ref()
+                    .unwrap()
+                    .module
+            } else {
+                &script.module
+            };
+            module.print_to_string().to_string()
+        })
+    };
+    let before = ir(true);
+    assert_eq!(before.matches("icmp sgt").count(), 2, "{before}");
+    assert!(before.contains("br i1") && before.contains("call void @llvm.assume("));
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    assert_eq!(godot_llvm_uses_frame(e), 0);
+    let after = ir(false);
+    assert_eq!(after.matches("icmp ").count(), 1, "{after}");
+    assert!(
+        after.contains("call void @godot_llvm_scalar_assert_failed"),
+        "{after}"
+    );
+}
+
+#[test]
+fn integer_matches_use_bounded_tables_only_for_dense_keys() {
+    for (keys, dense) in [
+        ([i64::MIN + 2, i64::MIN, i64::MIN + 1, i64::MIN + 3], true),
+        ([i64::MAX - 3, i64::MAX - 2, i64::MAX - 1, i64::MAX], true),
+        ([i64::MIN, -9, 0, i64::MAX], false),
+    ] {
+        let session = session(c"arm64-apple-macosx13.0", 1);
+        let e = session.0;
+        godot_llvm_begin_script(e, c"dispatch.gd".as_ptr());
+        godot_llvm_begin_function(e, c"godot_llvm_fn_dispatch".as_ptr(), 0);
+        let cases = keys.map(|key| AotCase {
+            key,
+            arm: keys.iter().position(|k| key == *k).unwrap() as u32,
+        });
+        assert_eq!(godot_llvm_switch(e, 0x40000003, cases.as_ptr(), 4, 5, 4), 0);
+        for i in 0..5 {
+            assert_eq!(godot_llvm_control(e, c"case".as_ptr(), i), 0);
+            assert_eq!(
+                godot_llvm_emit(e, c"line".as_ptr(), &i, 1, std::ptr::null(), -1),
+                0
+            );
+        }
+        assert_eq!(godot_llvm_control(e, c"endmatch".as_ptr(), 0), 0);
+        assert_eq!(godot_llvm_finish_function(e), 0);
+        let export = unsafe { &*e };
+        let ir = export
+            .script
+            .as_ref()
+            .unwrap()
+            .with_dependent(|_, script| script.module.print_to_string().to_string());
+        assert_eq!(ir.contains("indirectbr ptr"), dense, "{ir}");
+        assert_eq!(ir.contains("switch i64"), !dense, "{ir}");
+        if dense {
+            assert!(
+                ir.contains("icmp ult i64") && ir.contains("blockaddress("),
+                "{ir}"
+            );
+        }
+    }
+}
+
+fn optimized_ir(e: *mut Export) -> String {
+    // Session owns the context and the target until the test finishes.
+    let export = unsafe { &*e };
+    export.script.as_ref().unwrap().with_dependent(|_, script| {
+        let module = &script.module;
+        module
+            .run_passes(
+                "default<O2>",
+                export.machine.as_ref().unwrap(),
+                PassBuilderOptions::create(),
+            )
+            .unwrap();
+        module.verify().unwrap();
+        module.print_to_string().to_string()
+    })
+}
+
+#[test]
+fn enum_projection_is_a_byte_identity_with_a_separate_wide_body() {
+    let session = session(c"arm64-apple-macosx13.0", 1);
+    let e = session.0;
+    godot_llvm_begin_script(e, c"hue.gd".as_ptr());
+    godot_llvm_begin_function(e, c"godot_llvm_fn_color".as_ptr(), function::U8);
+    godot_llvm_parameter(
+        e,
+        Address {
+            ty: function::U8,
+            ..ARG
+        },
+    );
+    godot_llvm_declare(e, TMP);
+    godot_llvm_assign(e, TMP, ARG);
+    godot_llvm_return_value(e, TMP);
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    assert_eq!(godot_llvm_uses_frame(e), 0);
+    let ir = optimized_ir(e);
+    assert!(
+        ir.contains("i8 @godot_llvm_fn_color(i8") && ir.contains("ret i8 %0"),
+        "{ir}"
+    );
+    assert!(ir.contains("@godot_llvm_fn_color_wide("), "{ir}");
+    assert!(!ir.contains("trunc i64") && !ir.contains("zext i8"), "{ir}");
+}
+
+#[test]
+fn vector_arithmetic_stays_in_ssa_across_integer_iterations() {
+    for (tag, width) in [
+        (function::VECTOR2, 2),
+        (function::VECTOR3, 3),
+        (function::VECTOR4, 4),
+    ] {
+        let session = session(c"arm64-apple-macosx13.0", 1);
+        let e = session.0;
+        godot_llvm_begin_script(e, c"lanes.gd".as_ptr());
+        godot_llvm_begin_function(e, c"godot_llvm_fn_lanes".as_ptr(), tag);
+        let x = Address { ty: tag, ..ARG };
+        let count = Address { index: 4, ..ARG };
+        let idx = Address {
+            kind: function::LOCAL,
+            index: 5,
+            ty: INT,
+        };
+        let offset = Address { ty: tag, ..ONE };
+        let scale = Address {
+            ty: function::FLOAT,
+            index: 1,
+            ..ONE
+        };
+        let tmp = Address { ty: tag, ..TMP };
+        godot_llvm_parameter(e, x);
+        godot_llvm_parameter(e, count);
+        godot_llvm_vector_constant(e, 0, tag, 1., 2., 3., 4.);
+        godot_llvm_constant(e, 1, function::FLOAT, 0.75f64.to_bits());
+        godot_llvm_declare(e, idx);
+        godot_llvm_for_list(e, count);
+        godot_llvm_for_body(e, idx);
+        godot_llvm_declare(e, tmp);
+        godot_llvm_binary(e, tmp, 6, x, offset);
+        godot_llvm_binary(e, x, 8, tmp, scale);
+        godot_llvm_pop_temporary(e);
+        godot_llvm_while_end(e);
+        godot_llvm_return_value(e, x);
+        assert_eq!(godot_llvm_finish_function(e), 0);
+        assert_eq!(godot_llvm_uses_frame(e), 0);
+        let ir = optimized_ir(e);
+        for op in ["fadd", "fmul", "phi"] {
+            assert!(ir.contains(&format!("{op} <{width} x float>")), "{ir}");
+        }
+        assert!(
+            !ir.contains("godot_llvm_rt_") && !ir.contains("alloca "),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn frame_vectors_guard_all_operands_before_a_single_store() {
+    use function::{FLOAT, VECTOR3 as V};
+    let session = session(c"arm64-apple-macosx13.0", 1);
+    let e = session.0;
+    godot_llvm_begin_script(e, c"mixed.gd".as_ptr());
+    godot_llvm_begin_function(e, c"godot_llvm_fn_mixed".as_ptr(), 0);
+    for args in [
+        [0x60000000, 6, 0x50000003, 0x50000004, V, V, V],
+        [0x60000001, 8, 0x60000000, 0x50000005, V, V, FLOAT],
+        [0x60000002, 7, 0x60000001, 0x50000004, V, V, V],
+    ] {
+        assert_eq!(
+            godot_llvm_emit(
+                e,
+                c"math_binary".as_ptr(),
+                args.as_ptr(),
+                7,
+                std::ptr::null(),
+                -1
+            ),
+            0
+        );
+    }
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    let ir = optimized_ir(e);
+    assert_eq!(ir.matches("store <3 x float>").count(), 1, "{ir}");
+    for op in ["fadd", "fmul", "fsub"] {
+        assert!(ir.contains(&format!("{op} <3 x float>")), "{ir}");
+    }
+    // A type mismatch must retain the generic code for all three operations.
+    assert_eq!(
+        ir.matches("call i32 @godot_llvm_rt_binary").count(),
+        3,
+        "{ir}"
+    );
+}
+
+#[test]
+fn guarded_vector_motion_uses_ssa_and_keeps_dynamic_calls() {
+    use function::{FLOAT, VECTOR2, VECTOR3, VECTOR4};
+    assert_eq!(
+        math::result(true, "move_toward", &[VECTOR4, VECTOR4, FLOAT]),
+        None
+    );
+    for (tag, width) in [(VECTOR2, 2), (VECTOR3, 3)] {
+        let ctx = Context::create();
+        let mut f =
+            native::Native::new(&ctx, ctx.create_module("motion"), "motion".into()).unwrap();
+        let start = Address { ty: tag, ..ARG };
+        let point = Address {
+            ty: 0,
+            index: 4,
+            ..ARG
+        };
+        let step = Address {
+            ty: FLOAT,
+            index: 5,
+            ..ARG
+        };
+        let dir = Address { ty: tag, ..TMP };
+        let end = Address { index: 1, ..dir };
+        f.math(dir, true, "direction_to", 1, &[start, point])
+            .unwrap();
+        f.math(end, true, "move_toward", 2, &[dir, point, step])
+            .unwrap();
+        f.finish().unwrap();
+        f.module.verify().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(ir.contains(&format!("fdiv <{width} x float>")), "{ir}");
+        assert!(
+            ir.contains("fcmp ole float") && ir.contains("fcmp olt float"),
+            "{ir}"
+        );
+        assert_eq!(
+            ir.matches("call i32 @godot_llvm_rt_call").count(),
+            2,
+            "{ir}"
+        );
+        assert_eq!(
+            ir.matches("call ptr @godot_llvm_rt_output").count(),
+            1,
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn frame_scalar_chain_branches_without_materializing_the_result() {
+    use function::FLOAT;
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("mixed"), "mixed".into()).unwrap();
+    // clampf(x + dt * rate, 0, 100) >= 50, with x dynamically typed.
+    f.constant(0, INT, 0);
+    f.constant(1, INT, 100);
+    f.constant(2, INT, 50);
+    f.emit(
+        "math_binary",
+        &[0x60000000, 8, 0x50000004, 0x50000005, FLOAT, FLOAT, FLOAT],
+        None,
+    )
+    .unwrap();
+    f.emit(
+        "math_binary",
+        &[0x60000001, 6, 0x50000003, 0x60000000, 0, 0, FLOAT],
+        None,
+    )
+    .unwrap();
+    f.math(
+        Address {
+            index: 2,
+            ty: FLOAT,
+            ..TMP
+        },
+        false,
+        "clampf",
+        7,
+        &[
+            Address {
+                index: 1,
+                ty: 0,
+                ..TMP
+            },
+            ONE,
+            Address { index: 1, ..ONE },
+        ],
+    )
+    .unwrap();
+    f.emit(
+        "math_binary",
+        &[0x60000003, 5, 0x60000002, 0x30000002, BOOL, FLOAT, INT],
+        None,
+    )
+    .unwrap();
+    f.emit("truth", &[0x60000003], None).unwrap();
+    f.control("if", 0).unwrap();
+    f.emit("line", &[7], None).unwrap();
+    f.control("endif", 0).unwrap();
+    f.finish().unwrap();
+    math::allow_contract(&f.module).unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    for op in [
+        "fmul contract double",
+        "fadd contract double",
+        "fcmp oge",
+        "select i1",
+        "phi i32",
+    ] {
+        assert!(ir.contains(op), "{ir}");
+    }
+    assert!(
+        !ir.contains("store ") && !ir.contains("@godot_llvm_rt_output"),
+        "{ir}"
+    );
+    // Only the dynamic path calls the engine. A failed guard must replay
+    // all three operators plus the utility, in the original order.
+    assert_eq!(
+        ir.matches("call i32 @godot_llvm_rt_binary").count(),
+        3,
+        "{ir}"
+    );
+    assert_eq!(
+        ir.matches("call i32 @godot_llvm_rt_utility").count(),
+        1,
+        "{ir}"
+    );
+    assert_eq!(
+        ir.matches("call i32 @godot_llvm_rt_truth").count(),
+        1,
+        "{ir}"
+    );
+}
+
+#[test]
+fn frame_checked_integer_math_guards_before_store() {
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("checked"), "checked".into()).unwrap();
+    f.emit(
+        "math_binary",
+        &[0x60000000, 9, 0x50000003, 0x50000004, INT, INT, INT],
+        None,
+    )
+    .unwrap();
+    f.emit(
+        "math_binary",
+        &[0x60000001, 14, 0x60000000, 0x50000005, INT, INT, INT],
+        None,
+    )
+    .unwrap();
+    f.finish().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    for op in [
+        "icmp ne i64",
+        "not.minus.one",
+        "sdiv i64",
+        "icmp ult i64",
+        "shl i64",
+    ] {
+        assert!(ir.contains(op), "{ir}");
+    }
+    assert_eq!(ir.matches("store i64").count(), 1, "{ir}");
+    assert_eq!(
+        ir.matches("call i32 @godot_llvm_rt_binary").count(),
+        2,
+        "{ir}"
+    );
+}
+
+#[test]
+fn typed_distance_and_clamp_need_no_frame_or_dispatch() {
+    use function::{FLOAT, VECTOR3};
+    let session = session(c"arm64-apple-macosx13.0", 1);
+    let e = session.0;
+    godot_llvm_begin_script(e, c"distance.gd".as_ptr());
+    godot_llvm_begin_function(e, c"godot_llvm_fn_distance".as_ptr(), FLOAT);
+    let x = Address { ty: VECTOR3, ..ARG };
+    let y = Address { index: 4, ..x };
+    let result = Address { ty: FLOAT, ..TMP };
+    let limited = Address { index: 1, ..result };
+    godot_llvm_parameter(e, x);
+    godot_llvm_parameter(e, y);
+    godot_llvm_constant(e, 0, INT, 1);
+    godot_llvm_constant(e, 1, INT, 100);
+    godot_llvm_declare(e, result);
+    godot_llvm_declare(e, limited);
+    let points = [x, y];
+    let bounds = [result, ONE, Address { index: 1, ..ONE }];
+    assert_eq!(
+        godot_llvm_math(e, result, c"distance_to".as_ptr(), 0, 1, points.as_ptr(), 2),
+        0
+    );
+    assert_eq!(
+        godot_llvm_math(e, limited, c"clampf".as_ptr(), 1, 0, bounds.as_ptr(), 3),
+        0
+    );
+    godot_llvm_return_value(e, limited);
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    assert_eq!(godot_llvm_uses_frame(e), 0);
+    let ir = optimized_ir(e);
+    for op in [
+        "fsub <3 x float>",
+        "fmul <3 x float>",
+        "llvm.sqrt.f32",
+        "fpext float",
+    ] {
+        assert!(ir.contains(op), "{ir}");
+    }
+    assert!(
+        !ir.contains("godot_llvm_rt_") && !ir.contains("alloca "),
+        "{ir}"
+    );
+}
+
+#[test]
+fn frame_locals_survive_lines_and_merge_with_validity_after_branches() {
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("locals"), "locals".into()).unwrap();
+    const LOCAL: u32 = 0x40000006;
+    const TMP: u32 = 0x60000000;
+    const TWO: u32 = 0x30000000;
+    f.constant(0, INT, 2);
+    let assign = |f: &mut native::Native<'_>, lhs, op| {
+        f.emit("math_binary", &[TMP, op, lhs, TWO, INT, INT, INT], None)
+            .unwrap();
+        f.emit("typed_assign", &[LOCAL, TMP, INT], None).unwrap();
+    };
+    assign(&mut f, 0x50000003, 8);
+    f.emit("line", &[37], None).unwrap();
+    assign(&mut f, LOCAL, 6);
+    f.emit("truth", &[0x50000004], None).unwrap();
+    f.control("if", 0).unwrap();
+    assign(&mut f, LOCAL, 6);
+    f.control("else", 0).unwrap();
+    assign(&mut f, LOCAL, 7);
+    f.control("endif", 0).unwrap();
+    assign(&mut f, LOCAL, 8);
+    f.finish().unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert!(ir.contains("local.join = phi i64") && ir.contains("valid.join = phi i1"));
+    assert!(ir.contains("br i1 %valid.join"));
+    // No repeated loads of the local via the frame, even after the join.
+    assert!(
+        !ir.lines()
+            .any(|line| line.contains("call ptr @godot_llvm_rt_payload")
+                && line.contains(&format!("i32 {LOCAL}, i32 {INT})")))
+    );
+    assert_eq!(ir.matches("call i32 @godot_llvm_rt_line").count(), 2);
+}
+
+#[test]
+fn release_frame_inlines_cpp_and_promotes_loop_locals() {
+    let owner = session(c"arm64-apple-macosx13.0", 1);
+    // Session keeps the machine alive for the lifetime of the test.
+    let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
+    let ctx = Context::create();
+    let mut f =
+        native::Native::new(&ctx, module(&ctx, machine, "shadow"), "shadow".into()).unwrap();
+    f.inline = true;
+    const LOCAL: u32 = 0x40000005;
+    f.constant(0, INT, 1);
+    f.emit("typed_assign", &[LOCAL, 0x50000003, INT], None)
+        .unwrap();
+    f.control("loop", 0).unwrap();
+    f.emit("truth", &[0x50000004], None).unwrap();
+    f.control("body", 0).unwrap();
+    f.emit("line", &[7], None).unwrap();
+    f.emit(
+        "math_binary",
+        &[0x60000000, 6, LOCAL, 0x30000000, INT, INT, INT],
+        None,
+    )
+    .unwrap();
+    f.emit("typed_assign", &[LOCAL, 0x60000000, INT], None)
+        .unwrap();
+    f.control("endloop", 0).unwrap();
+    f.emit("result", &[LOCAL, 0], None).unwrap();
+    f.finish().unwrap();
+    frame::link(&f.module).unwrap();
+    f.module
+        .run_passes("default<O2>", machine, PassBuilderOptions::create())
+        .unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert!(ir.contains("phi i64") && ir.contains("add i64"), "{ir}");
+    assert!(!ir.contains("@godot_llvm_inline_"));
+    assert!(!ir.contains("@godot_llvm_rt_line"));
+    assert!(ir.contains("getelementptr"));
+    assert!(!ir.contains("alloca "));
+}
+
+#[test]
+fn variant_copy_uses_byte_ssa_and_retains_managed_fallback() {
+    for triple in [
+        c"arm64-apple-macosx13.0",
+        c"x86_64-apple-macosx11.0",
+        c"aarch64-linux-android24",
+        c"x86_64-linux-android24",
+        c"aarch64-unknown-linux-gnu",
+        c"x86_64-unknown-linux-gnu",
+        c"aarch64-pc-windows-msvc",
+        c"x86_64-pc-windows-msvc",
+    ] {
+        let owner = session(triple, 1);
+        let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
+        let ctx = Context::create();
+        let mut f =
+            native::Native::new(&ctx, module(&ctx, machine, "copy"), "copy".into()).unwrap();
+        f.inline = true;
+        f.emit("assign", &[0x60000000, 0x50000003, 0], None)
+            .unwrap();
+        f.finish().unwrap();
+        frame::link(&f.module).unwrap();
+        f.module.verify().unwrap();
+        f.module
+            .run_passes("default<O2>", machine, PassBuilderOptions::create())
+            .unwrap();
+        f.module.verify().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(
+            ir.contains("load b128") && ir.contains("store b128"),
+            "{triple:?}"
+        );
+        assert!(ir.contains("call i32 @godot_llvm_rt_assign"));
+        assert!(!ir.contains("@godot_llvm_inline_"));
+        machine
+            .write_to_memory_buffer(&f.module, FileType::Object)
+            .unwrap();
+    }
+}
+
+#[test]
+fn declarations_must_agree_on_abi() {
+    let ctx = Context::create();
+    let m = ctx.create_module("declarations");
+    let ty = ctx.i32_type().fn_type(&[], false);
+    let first = llvm::function(&m, "runtime", ty).unwrap();
+    assert_eq!(llvm::function(&m, "runtime", ty).unwrap(), first);
+    assert!(matches!(
+        llvm::function(&m, "runtime", ctx.void_type().fn_type(&[], false)),
+        Err(Error::Fatal(_))
+    ));
+    assert_eq!(m.get_functions().count(), 1);
+}
+
+#[test]
+fn scalar_literals_preserve_ieee_bits() {
+    use inkwell::{
+        llvm_sys::core::LLVMConstBitCast,
+        types::AsTypeRef,
+        values::{AsValueRef, IntValue},
+    };
+    let ctx = Context::create();
+    for bits in [
+        0,
+        1,
+        1 << 63,
+        0x7ff0000000000000,
+        0x7ff0000000000012,
+        0xfff8000000000034,
+    ] {
+        let v = llvm::double(&ctx, bits);
+        // Reinterpret the double in LLVM, including the signaling NaN.
+        let raw = unsafe {
+            IntValue::new(LLVMConstBitCast(
+                v.as_value_ref(),
+                ctx.i64_type().as_type_ref(),
+            ))
+        };
+        assert_eq!(raw.get_zero_extended_constant(), Some(bits));
+    }
+}
+
+#[test]
+fn literal_membership_guards_the_needle_and_preserves_non_consumed_arrays() {
+    let owner = session(c"arm64-apple-macosx13.0", 1);
+    // Session keeps the machine alive for the lifetime of the test.
+    let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
+    let ctx = Context::create();
+    for adjacent in [true, false] {
+        let mut f =
+            native::Native::new(&ctx, module(&ctx, machine, "in"), "contains_test".into()).unwrap();
+        f.inline = true;
+        const ARRAY: u32 = 0x60000000;
+        const PRED: u32 = 0x60000001;
+        f.constant(0, INT, 3);
+        f.constant(1, INT, 7);
+        f.emit(
+            "container",
+            &[ARRAY, 0, 0, 0, 0, 0, 0, 0],
+            Some(&[0x30000000, 0x30000001]),
+        )
+        .unwrap();
+        if !adjacent {
+            f.emit("line", &[8], None).unwrap();
+        }
+        f.emit(
+            "math_binary",
+            &[PRED, 24, 0x50000003, ARRAY, BOOL, 0, 28],
+            None,
+        )
+        .unwrap();
+        f.emit("truth", &[PRED], None).unwrap();
+        f.control("if", 0).unwrap();
+        f.control("endif", 0).unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert_eq!(ir.contains("contains = icmp eq i64"), adjacent, "{ir}");
+        assert_eq!(ir.matches("call i32 @godot_llvm_rt_container").count(), 1);
+        assert_eq!(ir.matches("call i32 @godot_llvm_rt_binary").count(), 1);
+    }
+}

@@ -1,0 +1,241 @@
+#include "compile.h"
+#include "generator.h"
+
+#include "core/io/dir_access.h"
+#include "core/os/os.h"
+#include "core/io/file_access.h"
+#include "core/io/resource_loader.h"
+#include "editor/file_system/editor_file_system.h"
+#include "modules/gdscript/gdscript_cache.h"
+
+#include <algorithm>
+#include <memory>
+
+namespace {
+struct Sources {
+	HashMap<String, Ref<GDScript>> scripts;
+	HashSet<ObjectID> seen;
+
+	// Resource storage also covers the bundled variant table of PackedScene.
+	void inspect(const Variant &value, const String &path, int depth = 0) {
+		if (depth > 64) {
+			return;
+		}
+		if (value.get_type() == Variant::ARRAY) {
+			Array list = value;
+			for (int i = 0; i < list.size(); ++i) {
+				inspect(list[i], path, depth + 1);
+			}
+		} else if (value.get_type() == Variant::DICTIONARY) {
+			Dictionary dict = value;
+			for (const KeyValue<Variant, Variant> &pair : dict) {
+				inspect(pair.value, path, depth + 1);
+				inspect(pair.key, path, depth + 1);
+			}
+		} else if (value.get_type() == Variant::OBJECT) {
+			Ref<Resource> resource = value;
+			if (resource.is_null() || seen.has(resource->get_instance_id())) {
+				return;
+			}
+			const String id = resource->get_path();
+			if (!id.is_empty() && id != path && !id.begins_with(path + "::")) {
+				return;
+			}
+			seen.insert(resource->get_instance_id());
+			Ref<GDScript> script = resource;
+			if (script.is_valid()) {
+				if (!id.is_empty()) {
+					scripts.insert(id, script);
+				}
+				return;
+			}
+			List<PropertyInfo> fields;
+			resource->get_property_list(&fields);
+			for (const PropertyInfo &field : fields) {
+				if (field.usage & PROPERTY_USAGE_STORAGE) {
+					inspect(resource->get(field.name), path, depth + 1);
+				}
+			}
+		}
+	}
+
+	Error scan(EditorFileSystemDirectory *dir) {
+		for (int i = 0; i < dir->get_subdir_count(); ++i) {
+			Error err = scan(dir->get_subdir(i));
+			ERR_FAIL_COND_V(err != OK, err);
+		}
+		for (int i = 0; i < dir->get_file_count(); ++i) {
+			const String path = dir->get_file_path(i);
+			const String ext = path.get_extension();
+			if (ext == "gd") {
+				Error err = OK;
+				Ref<GDScript> source = GDScriptCache::get_full_script(path, err);
+				ERR_FAIL_COND_V_MSG(err != OK || source.is_null(), ERR_COMPILATION_FAILED, path);
+				String disk = FileAccess::get_file_as_string(path, &err);
+				ERR_FAIL_COND_V_MSG(err != OK || disk.replace("\r\n", "\n") != source->get_source_code().replace("\r\n", "\n"), ERR_FILE_CANT_READ, "Save before export: " + path);
+				scripts.insert(path, source);
+			} else if (ext == "tscn" || ext == "tres" || ext == "res" || ext == "scn") {
+				const PackedByteArray data = FileAccess::get_file_as_bytes(path);
+				const uint8_t marker[] = "GDScript";
+				if (data.is_empty() || std::search(data.ptr(), data.ptr() + data.size(), marker, marker + sizeof(marker) - 1) == data.ptr() + data.size()) {
+					continue;
+				}
+				Ref<Resource> root = ResourceLoader::load(path);
+				ERR_FAIL_COND_V_MSG(root.is_null(), ERR_CANT_OPEN, path);
+				inspect(root, path);
+			}
+		}
+		return OK;
+	}
+};
+
+Error publish(const String &path, const String &text) {
+	String tmp = path + ".tmp";
+	Ref<FileAccess> file = FileAccess::open(tmp, FileAccess::WRITE);
+	ERR_FAIL_COND_V(file.is_null() || !file->store_string(text), ERR_FILE_CANT_WRITE);
+	file->flush();
+	ERR_FAIL_COND_V(file->get_error() != OK, ERR_FILE_CANT_WRITE);
+	file->close();
+	return DirAccess::rename_absolute(tmp, path);
+}
+
+struct LinkInputs {
+	NamePool names;
+	PackedStringArray objects;
+	HashSet<String> keys;
+	String declarations = "#include \"godot_llvm/runtime.h\"\n";
+	String entries;
+
+	Error append(AotExport *out, const Vector<Binding> &bindings) {
+		const String object = String::utf8(godot_llvm_message(out));
+		PackedStringArray symbols = String::utf8(godot_llvm_symbols(out)).split("\n", false);
+		ERR_FAIL_COND_V(symbols.size() != bindings.size() || object.is_empty() != bindings.is_empty(), ERR_INVALID_DATA);
+		if (!object.is_empty()) {
+			objects.push_back(object.get_file());
+		}
+		int index = 0;
+		for (const Binding &fn : bindings) {
+			ERR_FAIL_COND_V(symbols[index++] != fn.symbol || keys.has(fn.key), ERR_INVALID_DATA);
+			keys.insert(fn.key);
+			if (fn.frame) {
+				declarations += vformat("extern \"C\" int32_t %s(void *, uint32_t, void *, void *, int *);\n", fn.symbol);
+				entries += vformat("\t{\"%s\", \"%s\", nullptr, &invoke_frame<%s>},\n", fn.key.c_escape(), fn.signature, fn.symbol);
+			} else {
+				PackedStringArray args = fn.parameters;
+				String symbol = fn.symbol;
+				if (fn.vector_result) {
+					args.insert(0, fn.result + " *");
+					symbol = "VectorReturn<" + symbol + ">::call";
+				}
+				declarations += vformat("extern \"C\" %s %s(%s);\n", fn.vector_result ? String("void") : fn.result, fn.symbol, String(", ").join(args));
+				String wide;
+				if (fn.guarded) {
+					wide = ", " + fn.symbol + "_wide";
+					declarations += vformat("extern \"C\" int32_t %s_wide(void *, uint32_t, void *, void *, int *);\n", fn.symbol);
+				}
+				const String adapter = vformat("&Adapter<%s, %s%s>", symbol, fn.receiver ? "true" : "false", wide);
+				const String fast = fn.checked ? String("nullptr") : adapter + "::call";
+				entries += vformat("\t{\"%s\", \"%s\", %s, %s::body},\n", fn.key.c_escape(), fn.signature, fast, adapter);
+			}
+		}
+		return OK;
+	}
+
+	Error write(const AotTarget &target, const String &digest) {
+		String source = declarations + vformat("static_assert(sizeof(real_t) == %d, \"Editor and export template precision must match.\");\n", int(sizeof(real_t)));
+		source += "namespace GodotLLVM {\nstatic const Entry methods[] = {\n" + entries;
+		source += "\t{nullptr, nullptr, nullptr, nullptr}\n};\nstatic const char *const linked_names[] = {\n";
+		for (const String &name : names.values) {
+			source += "\t\"" + name.c_escape() + "\",\n";
+		}
+		source += "\tnullptr\n};\nstatic const Site sites[] = {\n";
+		for (const String &site : names.sites) {
+			source += "\t" + site + ",\n";
+		}
+		source += "\t{}\n};\nTable linked_scripts() { return {\"" + digest + "\", methods, linked_names, sites}; }\n}\n";
+		Error err = publish(target.directory.path_join("bindings.gen.cpp"), source);
+		ERR_FAIL_COND_V(err != OK, err);
+		String header = target.platform + "\n" + target.arch + "\n" + (target.debug ? "template_debug" : "template_release") + "\n";
+		header += target.triple + "\n" + target.cpu + "\n" + target.features + "\ngodot-llvm/12\n";
+		return publish(target.directory.path_join("godot_llvm.objects"), header + String("\n").join(objects) + "\n");
+	}
+};
+} // namespace
+
+Error compile_project(const AotTarget &target, String &digest) {
+	Error err = DirAccess::make_dir_recursive_absolute(target.directory);
+	ERR_FAIL_COND_V(err != OK, err);
+	const String manifest = target.directory.path_join("godot_llvm.objects");
+	if (FileAccess::exists(manifest)) {
+		err = DirAccess::remove_absolute(manifest);
+		ERR_FAIL_COND_V(err != OK, err);
+	}
+	std::unique_ptr<AotExport, decltype(&godot_llvm_end_export)> handle(
+			godot_llvm_begin_export(target.triple.utf8().get_data(), target.cpu.utf8().get_data(), target.features.utf8().get_data(), 1, !target.debug),
+			godot_llvm_end_export);
+	AotExport *out = handle.get();
+	ERR_FAIL_COND_V_MSG(*godot_llvm_message(out), FAILED, String::utf8(godot_llvm_message(out)));
+	Sources sources;
+	err = sources.scan(EditorFileSystem::get_singleton()->get_filesystem());
+	ERR_FAIL_COND_V(err != OK, err);
+	PackedStringArray paths;
+	for (const auto &item : sources.scripts) {
+		paths.push_back(item.key);
+	}
+	paths.sort();
+	LinkInputs inputs;
+	// Discover eligible leaf signatures first, independent of file or method
+	// order. Never specialize a receiver-dependent, guarded or checked body.
+	HashMap<String, Binding> targets;
+	if (!target.debug) {
+		NamePool scratch;
+		for (const String &path : paths) {
+			ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
+			ScriptExport probe{ scratch, out, path, "godot_llvm_fn_" + path.sha256_text().substr(0, 24) + "_", 0, {} };
+			err = probe.run(sources.scripts[path].ptr(), false);
+			ERR_FAIL_COND_V_MSG(err != OK, err, path);
+			ERR_FAIL_COND_V_MSG(godot_llvm_discard_script(out) != 0, FAILED, String::utf8(godot_llvm_message(out)));
+			for (const Binding &fn : probe.bindings) {
+				if (!fn.qualified.is_empty() && !fn.frame && !fn.receiver && !fn.guarded && !fn.checked && (fn.result == "double" || fn.result == "int64_t")) {
+					targets.insert(fn.qualified, fn);
+				}
+			}
+		}
+	}
+	String version = target.debug ? "godot-llvm/12-debug" : "godot-llvm/12-release";
+	for (const String &path : paths) {
+		version += path.sha256_text() + sources.scripts[path]->get_source_code().sha256_text();
+	}
+	digest = version.sha256_text();
+	const bool lto = !target.debug && OS::get_singleton()->get_environment("GODOT_LLVM_LTO") == "1";
+	if (!target.debug) {
+		ERR_FAIL_COND_V_MSG(godot_llvm_profile(out, digest.utf8().get_data(), lto) != 0, FAILED, String::utf8(godot_llvm_message(out)));
+	}
+	for (const String &path : paths) {
+		const Ref<GDScript> script = sources.scripts[path];
+		const String hash = path.sha256_text();
+		const String id = hash.substr(0, 24);
+		const String object = target.directory.path_join(id + (target.platform == "windows" ? ".obj" : ".o"));
+		ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
+		ScriptExport unit{ inputs.names, out, path, "godot_llvm_fn_" + id + "_", 0, {}, &targets };
+		err = unit.run(script.ptr(), target.debug);
+		ERR_FAIL_COND_V_MSG(err != OK, err, path);
+		ERR_FAIL_COND_V_MSG(godot_llvm_finish_script(out, object.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
+		for (const Binding &fn : unit.bindings) {
+			const Binding *original = targets.getptr(fn.qualified);
+			ERR_FAIL_COND_V_MSG(original && (original->symbol != fn.symbol || fn.frame || original->signature != fn.signature), ERR_INVALID_DATA, "Changed AOT target " + fn.qualified);
+		}
+		err = inputs.append(out, unit.bindings);
+		ERR_FAIL_COND_V(err != OK, err);
+	}
+	if (lto && !inputs.objects.is_empty()) {
+		const String file = digest.substr(0, 24) + (target.platform == "windows" ? ".obj" : ".o");
+		ERR_FAIL_COND_V_MSG(godot_llvm_link_project(out, target.directory.path_join(file).utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
+		inputs.objects.clear();
+		inputs.objects.push_back(file);
+	}
+	err = inputs.write(target, digest);
+	ERR_FAIL_COND_V(err != OK, err);
+	print_line(vformat("godot-llvm %s emitted %d functions in %d objects to %s", target.triple, inputs.keys.size(), inputs.objects.size(), target.directory));
+	return OK;
+}

@@ -1,0 +1,84 @@
+--- a/modules/gdscript/gdscript_compiler.h
++++ b/modules/gdscript/gdscript_compiler.h
+@@ -174,6 +174,11 @@
+ 	bool has_static_data = false;
+ 
+ public:
++	// Optional editor observer and template resolver. Normal compilation
++	// uses the stock bytecode generator when the observer returns null.
++	static inline thread_local GDScriptCodeGenerator *(*aot_generator)(GDScript *, bool) = nullptr;
++	static inline GDScriptFunction::NativeCall (*aot_resolver)(GDScriptFunction *, int) = nullptr;
++
+ 	static void convert_to_initializer_type(Variant &p_variant, const GDScriptParser::VariableNode *p_node);
+ 	static void make_scripts(GDScript *p_script, const GDScriptParser::ClassNode *p_class, bool p_keep_state);
+ 	Error compile(const GDScriptParser *p_parser, GDScript *p_script, bool p_keep_state = false);
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -2288,7 +2288,10 @@
+ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_script, const GDScriptParser::ClassNode *p_class, const GDScriptParser::FunctionNode *p_func, bool p_for_ready, bool p_for_lambda) {
+ 	r_error = OK;
+ 	CodeGen codegen;
+-	codegen.generator = memnew(GDScriptByteCodeGenerator);
++	codegen.generator = (aot_generator && p_func) ? aot_generator(p_script, p_for_lambda) : nullptr;
++	if (!codegen.generator) {
++		codegen.generator = memnew(GDScriptByteCodeGenerator);
++	}
+ 
+ 	codegen.class_node = p_class;
+ 	codegen.script = p_script;
+@@ -2535,6 +2538,9 @@
+ 	}
+ 
+ 	gd_function->method_info = method_info;
++	if (aot_resolver && p_func && !p_for_lambda && !p_func->is_vararg() && !optional_parameters) {
++		gd_function->set_native_call(aot_resolver(gd_function, p_func->start_line));
++	}
+ 
+ 	if (!is_implicit_initializer && !is_implicit_ready && !p_for_lambda) {
+ 		p_script->member_functions[func_name] = gd_function;
+--- a/modules/gdscript/gdscript_function.h
++++ b/modules/gdscript/gdscript_function.h
+@@ -150,6 +150,10 @@
+ 
+ class GDScriptFunction {
+ public:
++	struct CallState;
++	using NativeCall = Variant (*)(GDScriptFunction *, GDScriptInstance *, const Variant **, int, Callable::CallError &, CallState *);
++	void set_native_call(NativeCall p_call) { native_call = p_call; }
++
+ 	enum Opcode {
+ 		OPCODE_OPERATOR,
+ 		OPCODE_OPERATOR_VALIDATED,
+@@ -403,6 +407,7 @@
+ 	int _methods_count = 0;
+ 	int _lambdas_count = 0;
+ 
++	NativeCall native_call = nullptr;
+ 	int *_code_ptr = nullptr;
+ 	const int *_default_arg_ptr = nullptr;
+ 	mutable Variant *_constants_ptr = nullptr;
+--- a/modules/gdscript/gdscript_vm.cpp
++++ b/modules/gdscript/gdscript_vm.cpp
+@@ -538,6 +538,22 @@
+ 			}
+ 		}
+ 
++		// Keep VM conversions and their diagnostics for non-exact calls.
++		if (native_call && p_argcount == _argument_count) {
++			bool exact = true;
++			for (int i = 0; i < p_argcount; ++i) {
++				if (argument_types[i].builtin_type != p_args[i]->get_type()) {
++					exact = false;
++					break;
++				}
++			}
++			if (exact) {
++				Variant result = native_call(this, p_instance, p_args, p_argcount, r_err, p_state);
++				--call_depth;
++				return result;
++			}
++		}
++
+ 		alloca_size = sizeof(Variant *) * FIXED_ADDRESSES_MAX + sizeof(Variant *) * _instruction_args_size + sizeof(Variant) * _stack_size;
+ 
+ 		uint8_t *aptr = (uint8_t *)alloca(alloca_size);

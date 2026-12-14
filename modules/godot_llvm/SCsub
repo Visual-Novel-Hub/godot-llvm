@@ -1,0 +1,61 @@
+#!/usr/bin/env python
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from methods import print_error
+
+Import("env", "env_modules")
+module = env_modules.Clone()
+
+
+def fail(message):
+    print_error("godot-llvm: " + message)
+    Exit(1)
+
+
+generated = env["godot_llvm_generated"]
+if env.editor_build:
+    if generated:
+        fail("godot_llvm_generated is for templates only")
+    root = Path(Dir(".").srcnode().abspath).parents[1]
+    llvm = os.environ.get("LLVM_SYS_231_PREFIX")
+    config = str(Path(llvm) / "bin" / "llvm-config") if llvm else "llvm-config"
+    if not subprocess.check_output([config, "--version"], text=True).startswith("23.1."):
+        fail("LLVM 23.1 required, check LLVM_SYS_231_PREFIX")
+    subprocess.run(["cargo", "build", "--lib", "--release", "--locked", "--offline", "--target-dir", "target"], cwd=root, check=True)
+    lib = "godot_llvm.lib" if os.name == "nt" else "libgodot_llvm.a"
+    env.Append(LIBS=[env.File(str(root / "target" / "release" / lib))])
+    flags = subprocess.check_output([config, "--link-shared", "--ldflags", "--libs", "--system-libs"], text=True)
+    env.MergeFlags(flags, unique=False)
+    subprocess.run([sys.executable, root / "modules/godot_llvm/editor/events.py",
+                    env.File("#modules/gdscript/gdscript_codegen.h").abspath], check=True)
+    module.add_source_files(env.modules_sources, "editor/*.cpp")
+elif generated:
+    directory = Path(generated).resolve()
+    manifest = directory / "godot_llvm.objects"
+    registry = directory / "bindings.gen.cpp"
+    if not manifest.is_file() or not registry.is_file():
+        fail(f"incomplete export at {directory}")
+    lines = manifest.read_text(encoding="utf-8").splitlines()
+    if len(lines) < 6 or lines[:3] != [env["platform"], env["arch"], env["target"]]:
+        fail("export platform, architecture or profile does not match template")
+    if lines[4:6] != [env["godot_llvm_cpu"], env["godot_llvm_features"]]:
+        fail("CPU/features differ from the template configuration")
+    if env["platform"] == "android":
+        api = re.search(r"[0-9]+$", lines[3])
+        if not api or api[0] != env["ndk_platform"].split("-")[-1]:
+            fail("Android API differs from ndk_platform")
+    module.Append(CPPDEFINES=["GODOT_LLVM_LINKED"])
+    module.add_source_files(env.modules_sources, [env.File(str(registry))])
+    if len(lines) < 7 or lines[6] != "godot-llvm/12":
+        fail("incompatible runtime ABI, export the project again")
+    for name in lines[7:]:
+        if not name:
+            continue
+        if not re.fullmatch(r"[a-f0-9]{24}\.(o|obj)", name) or not (directory / name).is_file():
+            fail(f"missing or invalid object {name}")
+        env.modules_sources.append(env.File(str(directory / name)))
+
+module.add_source_files(env.modules_sources, "*.cpp")

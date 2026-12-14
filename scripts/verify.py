@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Build a minimal headless editor and verify the exported game against Godot's VM."""
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from build import ENGINE, OUT, ROOT, build, prepare
+
+PROJECT = ROOT / "tests/project"
+DEST = OUT / "smoke"
+MAC = sys.platform == "darwin"
+SYSTEM, ARCH, PRESET = ("macos", "arm64", "macOS") if MAC else ("linuxbsd", "x86_64", "Linux")
+FLAGS = [
+    f"-j{os.getenv('JOBS', min(14, os.cpu_count() or 2))}", f"platform={SYSTEM}", f"arch={ARCH}",
+    "optimize=none", "debug_symbols=no", "modules_enabled_by_default=no",
+    "vulkan=no", "opengl3=yes",
+] + [f"module_{name}_enabled=yes" for name in "gdscript svg freetype text_server_fb regex jpg mbedtls zip".split()]
+if MAC:
+    FLAGS.append("metal=no")
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def execute(name, command, *, expected_error=None, stdin=None, **env):
+    log = DEST / f"{name}.log"
+    with log.open("w") as stream:
+        result = subprocess.run(command, env={**os.environ, "HOME": str(DEST / "home"), **env}, stdout=stream, stderr=subprocess.STDOUT, input=stdin, timeout=15 if stdin else 120)
+    output = log.read_text()
+    errors = [line for line in output.splitlines() if "SCRIPT ERROR:" in line]
+    expected = [f"SCRIPT ERROR: {expected_error}"] if expected_error else []
+    require(result.returncode == 0 and errors == expected and "handle_crash:" not in output, f"{log}\n{output[-1500:]}")
+    return output
+
+
+def binary(kind):
+    return ENGINE / f"bin/godot.{SYSTEM}.{kind}.{ARCH}"
+
+
+def export(name, preset, debug=False):
+    mode = "--export-pack-debug" if debug else "--export-pack"
+    return execute("export-" + name, [binary("editor"), "--headless", "--path", PROJECT, mode, preset, DEST / f"{name}.pck"])
+
+
+def check(profile):
+    log = export(profile, PRESET, profile == "debug")
+    require("godot-llvm VM " not in log, log)
+    folder = PROJECT / ".godot/godot-llvm" / SYSTEM / ARCH / profile
+    require(not list(folder.glob("*.ll")), "unexpected textual IR")
+    files = (folder / "godot_llvm.objects").read_text().splitlines()[7:]
+    require(len(files) == 6, "missing or extra script object")
+    objects = [(folder / name).read_bytes() for name in files]
+    require(any(b"godot_llvm_rt_match_int" in data for data in objects), "missing integer match")
+    for symbol in (b"godot_llvm_rt_assert_failed", b"godot_llvm_scalar_assert_failed", b"godot_llvm_rt_breakpoint"):
+        require(any(symbol in data for data in objects) == (profile == "debug"), str(symbol))
+    registry = (folder / "bindings.gen.cpp").read_text().splitlines()
+    require(any("::constant_math:" in row and "&Adapter<" in row for row in registry), "missing scalar arithmetic")
+    require(any("::arithmetic:" in row and "&invoke_frame<" in row for row in registry), "missing frame arithmetic")
+    for method, result, parameter in [
+        ("hue_number", "uint8_t", "uint8_t"), ("hue_box", "uint8_t", "uint8_t"),
+        ("hue_unbox", "uint8_t", "uint8_t"), ("hue_next", "int64_t", "uint8_t"),
+        ("offset_number", "int8_t", "int8_t"), ("wide_number", "uint16_t", "uint16_t"),
+        ("signed_pair", "int16_t", "int16_t"), ("unsigned_code", "uint32_t", "uint32_t"),
+        ("signed_number", "GodotLLVM::Signed32", "GodotLLVM::Signed32"),
+        ("huge_number", "int64_t", "int64_t"), ("variant_kind", "uint8_t", "GodotLLVM::VariantTag"),
+    ]:
+        row = next(row for row in registry if f"::{method}:" in row)
+        require("&Adapter<" in row, row)
+        symbol = row.split("&Adapter<", 1)[1].split(",", 1)[0]
+        require(f'extern "C" {result} {symbol}({parameter});' in registry, row)
+        require(("_wide" in row) == (method != "huge_number"), row)
+    for symbol in (b"godot_llvm_rt_payload", b"godot_llvm_rt_output"):
+        require(any(symbol in data for data in objects), f"missing frame math {symbol!r}")
+    for method in ("frame_math", "frame_integer", "frame_transforms", "frame_extrema", "copy_slots"):
+        require(any(f"::{method}:" in row and "&invoke_frame<" in row for row in registry), method)
+    for method in ("vector_chain", "vector_loop", "vector_parts"):
+        require(any(f"::{method}:" in row and "&Adapter<VectorReturn<" in row for row in registry), method)
+    for cls in ("Parent", "Child"):
+        for method in ("@implicit_new", "@implicit_ready"):
+            key = f"res://initializers.gd::{cls}::{method}:0"
+            require(any(key in row and "&invoke_frame<" in row for row in registry), key)
+    require(any("res://initializers.gd::Child::@static_initializer:" in row and "&invoke_frame<" in row
+                for row in registry), "missing Child static initializer")
+    require(any(b"godot_llvm_rt_pair" in data for data in objects), "missing Variant tag dispatch")
+    require(any(b"godot_llvm_packed_data" in data for data in objects), "missing packed loop")
+    if profile == "release":
+        require(any("::linked_math:" in row and "&Adapter<" in row for row in registry), "missing cross-script call")
+        require(any(b"godot_llvm_rt_exact_script" in data for data in objects), "missing script guard")
+    for method in ("typed_sum", "typed_energy", "packed_sum", "packed_energy", "packed_float", "packed_numbers", "packed_vectors",
+                   "scalar_limits", "scalar_mix", "scalar_angles", "scalar_rounding", "scalar_power",
+                   "scalar_class", "scalar_reduce", "scalar_direction", "scalar_integer_power",
+                   "positive", "explicit_numbers", "implicit_numbers", "truncate_number"):
+        require(any(f"::{method}:" in row and "&Adapter<" in row for row in registry), method)
+    build(*FLAGS, f"target=template_{profile}", f"godot_llvm_generated={folder}")
+    game = DEST / profile
+    shutil.copy2(binary("template_" + profile), game)
+    libraries = subprocess.check_output(["otool" if MAC else "ldd", *(["-L"] if MAC else []), game], text=True)
+    require("libllvm" not in libraries.lower() and "libgodot_llvm" not in libraries.lower(), libraries)
+    command = [game, "--headless", "--quit-after", "10"]
+    vm = execute(profile + "-vm", command, GODOT_LLVM_DISABLE="1", GODOT_LLVM_TRACE="1")
+    native = execute(profile, command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
+    marker = "GODOT_LLVM_PASS 343 11 4"
+    untraced = execute(profile + "-fast", command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="0")
+    require(marker in untraced and "fingerprint mismatch" not in untraced, untraced[-1000:])
+    require(marker in native and marker in vm and "godot-llvm returned" not in vm, native[-1000:] + vm)
+    edges = [line for line in vm.splitlines() if line.startswith("CONVERSION_EDGES ")]
+    require(len(edges) == 1 and edges[0] in native.splitlines(), native[:1000])
+    calls = [line.removeprefix("godot-llvm returned ") for line in native.splitlines() if line.startswith("godot-llvm returned ")]
+    require(calls.count("mul_add") == 344 and calls.count("probe") == 1 and calls.count("guarded") == 3, native[-1000:])
+    expected = {
+        "frozen_read", "frozen_contains", "frozen_index", "vector_score", "check_dictionaries",
+        "ordered_dict_sum", "typed_vector_energy", "scaled_point_at", "packed_length_squared_at",
+        "literal_contains", "check_specializations", "check_motion", "follow_point",
+        "typed_sum", "typed_energy", "resized_array", "frame_accumulator",
+        "packed_sum", "packed_float", "packed_energy", "guarded_leaf", "offset_leaf", "linked_math",
+        "variant_chain", "copy_slots", "local_chain", "branch_chain", "check_optimized", "packed_numbers", "packed_vectors",
+        "scalar_limits", "scalar_mix", "scalar_angles", "scalar_rounding", "scalar_power", "scalar_class",
+        "scalar_reduce", "scalar_direction", "scalar_integer_power", "frame_extrema", "frame_transforms", "frame_math", "frame_integer", "check_math",
+        "vector_mixed", "vector_parts", "signed_pair", "unsigned_code",
+        "hue_number", "hue_box", "hue_unbox", "hue_next", "offset_number", "wide_number",
+        "signed_number", "huge_number", "variant_kind", "vector_chain", "vector_loop", "check_compact",
+        "mul_add", "loops", "fp", "logic", "guarded", "probe", "_ready", "@active_getter",
+        "echo_ref", "via_lambda", "<anonymous lambda>", "change", "read_total", "arithmetic", "constant_math",
+        "vectors", "fast_paths", "dispatch_key", "collections", "classify", "closures", "objects", "suspended", "features", "script_types", "describe", "increment",
+        "digits", "positive", "check_effects", "debug_stop", "explicit_numbers", "implicit_numbers",
+        "convert_variant", "conversions", "check_all", "truncate_number",
+        "@implicit_new", "@implicit_ready", "@static_initializer", "_init", "_static_init", "record_step", "run_initializers",
+    }
+    if profile == "debug":
+        expected.update(("bump", "scale_leaf", "local_leaf"))
+    require("godot-llvm unbound" not in native and calls.count("truncate_number") == 7, native[:1200])
+    require(set(calls) == expected, f"unexpected native coverage: {set(calls) ^ expected}")
+    # Both Parent and Child initialize each instance and its @onready fields.
+    # Child and features.gd each have one class-level initializer.
+    initializer_counts = {
+        "@implicit_new": 15, "@implicit_ready": 4, "@static_initializer": 2,
+        "_static_init": 1, "_init": 2, "_ready": 3, "record_step": 10, "run_initializers": 1,
+    }
+    for method, count in initializer_counts.items():
+        require(calls.count(method) == count, f"{method}: expected {count}, got {calls.count(method)}")
+    require(calls.count("<anonymous lambda>") == 4 and calls.count("change") == 3
+            and calls.count("classify") == 3 and calls.count("suspended") == 1 and calls.count("describe") == 2, native[-1500:])
+    error = execute(profile + "-error", command + ["--", "test-division-error"],
+                    expected_error="Division by zero error", GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
+    require("GODOT_LLVM_ERROR_PATH 1 0" in error and "godot-llvm returned _ready" in error
+            and "godot-llvm returned checked_divide" not in error, error)
+    # Only the AOT path guards a member address after the script detaches itself.
+    detached = execute(profile + "-detached", command + ["--", "test-detached-member"],
+                       expected_error="Invalid native frame address.", GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
+    require("DETACHED_RESULT true" in detached and "godot-llvm returned _ready" in detached, detached)
+    for case, reason in [
+        ("missing", "Out of bounds get index '77' (on base: 'Dictionary[int, int]')"),
+        ("readonly", "Invalid assignment on read-only value (on base: 'Dictionary[int, int]')."),
+        ("invalid", "Invalid assignment of property or key '5' with value of type 'String' on a base object of type 'Dictionary[int, int]'."),
+    ]:
+        for mode in ("native", "vm"):
+            log = execute(f"{profile}-dict-{case}-{mode}", command + ["--", "test-dictionary", case],
+                          expected_error=reason if profile == "debug" else None, GODOT_LLVM_DISABLE=str(int(mode == "vm")))
+            result = 0 if case == "missing" or profile == "debug" else 11
+            require(f"DICT_ERROR {result}" in log, log[-1200:])
+    check_statements(profile, command)
+    print(f"{profile} passed, {len(calls)} native returns, initializers, conversions and debug statements verified", flush=True)
+
+
+def check_statements(profile, command):
+    debug = profile == "debug"
+    source = (PROJECT / "checks.gd").read_text().splitlines()
+
+    def location(statement):
+        line = next(i for i, text in enumerate(source, 1) if text.strip().startswith(statement))
+        return f"res://checks.gd:{line}"
+
+    for kind, reason, marker, site in [
+        ("scalar", "positive input required", "SCALAR_RESULT false", "assert(n >"),
+        ("frame", "counter 2", "FRAME_RESULT 0 2" if debug else "FRAME_RESULT 42 0", "assert(bump()"),
+    ]:
+        for mode in ("native", "vm"):
+            output = execute(f"{profile}-{kind}-{mode}", command + ["--", "test-assert-" + kind],
+                             expected_error="Assertion failed: " + reason if debug else None,
+                             GODOT_LLVM_DISABLE="1" if mode == "vm" else "0", GODOT_LLVM_TRACE="1")
+            require(marker in output and (not debug or location(site) in output), output)
+            if mode == "native":
+                require("godot-llvm returned _ready" in output and "godot-llvm unbound" not in output, output)
+                require(output.count("godot-llvm returned bump") == (2 if debug and kind == "frame" else 0), output)
+    for mode in ("native", "vm"):
+        flags = {"GODOT_LLVM_DISABLE": "1" if mode == "vm" else "0", "GODOT_LLVM_TRACE": "1"}
+        output = execute(f"{profile}-empty-{mode}", command + ["--", "test-assert-empty"],
+                         expected_error="Assertion failed." if debug else None, **flags)
+        require(("EMPTY_RESULT 0" if debug else "EMPTY_RESULT 2") in output, output)
+        if debug:
+            reason = "Trying to assign value of type 'String' to a variable of type 'int'."
+            output = execute(f"{profile}-conversion-{mode}", command + ["--", "test-conversion-error"],
+                             expected_error=reason, **flags)
+            require("IMPLICIT_RESULT 0" in output and location("var number:") in output, output)
+    if debug:
+        output = execute("debug-breakpoint", command + ["--debug"], stdin=b"lv\nc\n",
+                         GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
+        require("Breakpoint Statement" in output and location("breakpoint") in output and "result: 9" in output
+                and "godot-llvm returned debug_stop" in output and "GODOT_LLVM_PASS" in output, output[-1500:])
+
+
+def check_mismatch():
+    # Keep method names and signatures identical while changing the digest.
+    with tempfile.TemporaryDirectory(dir=DEST) as temp:
+        project = Path(temp) / "changed"
+        shutil.copytree(PROJECT, project, ignore=shutil.ignore_patterns(".godot"))
+        with (project / "main.gd").open("a") as source:
+            source.write("\n# Different revision\n")
+        game = Path(temp) / "stale"
+        shutil.copy2(DEST / "release", game)
+        execute("export-changed", [binary("editor"), "--headless", "--path", project,
+                                   "--export-pack", PRESET, game.with_suffix(".pck")])
+        output = execute("mismatch", [game, "--headless", "--quit-after", "10"],
+                         GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
+        require("fingerprint mismatch" in output and "GODOT_LLVM_PASS" in output
+                and "godot-llvm returned" not in output, output)
+        print("Stale template correctly used the VM")
+
+
+def main():
+    require((MAC and platform.machine() == "arm64") or (sys.platform == "linux" and platform.machine() == "x86_64"),
+            "The example presets target Apple Silicon or Linux x86_64")
+    prepare()
+    (DEST / "home").mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cargo", "test", "--offline", "--locked"], cwd=ROOT, check=True)
+    build(*FLAGS, "target=editor")
+    for profile in ("debug", "release"):
+        check(profile)
+    check_mismatch()
+    export("cross", "Android")
+    for abi, machine in [("arm64", 183), ("x86_64", 62)]:
+        folder = PROJECT / ".godot/godot-llvm/android" / abi / "release"
+        manifest = (folder / "godot_llvm.objects").read_text().splitlines()
+        require(manifest[3].endswith("android24"), manifest)
+        data = (folder / manifest[7]).read_bytes()
+        require(data[:4] == b"\x7fELF" and int.from_bytes(data[18:20], "little") == machine, abi)
+    print("Android API 24 ELF objects verified for arm64-v8a and x86_64")
+
+
+if __name__ == "__main__":
+    main()

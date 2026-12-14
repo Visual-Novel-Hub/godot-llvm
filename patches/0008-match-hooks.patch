@@ -1,0 +1,66 @@
+--- a/modules/gdscript/gdscript_codegen.h
++++ b/modules/gdscript/gdscript_codegen.h
+@@ -31,6 +31,7 @@
+ #pragma once
+ 
+ #include "gdscript_function.h"
++#include "gdscript_parser.h"
+ 
+ #include "core/string/string_name.h"
+ #include "core/variant/variant.h"
+@@ -74,6 +75,13 @@
+ 	virtual void clear_temporaries() = 0;
+ 	virtual void clear_address(const Address &p_address) = 0;
+ 	virtual bool is_local_dirty(const Address &p_address) const = 0;
++
++	// Optional structured notifications. The bytecode generator still receives
++	// the original comparison chain so frame layout and constants stay identical.
++	virtual bool aot_begin_match(const Address &, const GDScriptParser::MatchNode *) { return false; }
++	virtual void aot_begin_case(uint32_t) {}
++	virtual void aot_end_case() {}
++	virtual void aot_end_match() {}
+ 
+ 	virtual void start_parameters() = 0;
+ 	virtual void end_parameters() = 0;
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -1924,6 +1924,8 @@
+ 					codegen.generator->pop_temporary();
+ 				}
+ 
++				const bool native_match = gen->aot_begin_match(value, match);
++
+ 				// Then, let's save the type of the value in the stack too, so we can reuse for later comparisons.
+ 				GDScriptDataType typeof_type;
+ 				typeof_type.kind = GDScriptDataType::BUILTIN;
+@@ -1986,6 +1988,10 @@
+ 					// Remove the result from stack.
+ 					gen->pop_temporary();
+ 
++					if (native_match) {
++						gen->aot_begin_case(j);
++					}
++
+ 					// Parse the branch block.
+ 					err = _parse_block(codegen, branch->block, false); // Don't add locals again.
+ 					if (err) {
+@@ -1995,6 +2001,9 @@
+ 					_clear_block_locals(codegen, branch_locals);
+ 
+ 					codegen.end_block(); // Get out of extra block for binds.
++					if (native_match) {
++						gen->aot_end_case();
++					}
+ 				}
+ 
+ 				// End all nested `if`s.
+@@ -2002,6 +2011,9 @@
+ 					gen->write_endif();
+ 				}
+ 
++				if (native_match) {
++					gen->aot_end_match();
++				}
+ 				codegen.end_block(); // Get out of extra block for match's @special locals.
+ 			} break;
+ 			case GDScriptParser::Node::IF: {

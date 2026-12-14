@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Offline Godot source preparation and SCons entry point."""
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import venv
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target"
+GODOT = ROOT / "vendor/godot-4.8-stable.tar.gz"
+SCONS = ROOT / "vendor/scons-4.11.1-py3-none-any.whl"
+PATCHES = sorted((ROOT / "patches").glob("*.patch"))
+STAMP = hashlib.sha256(b"".join(p.read_bytes() for p in PATCHES)).hexdigest()[:12]
+ENGINE = OUT / f"godot-4.8-{STAMP}"
+BIN = OUT / "venv" / ("Scripts" if os.name == "nt" else "bin")
+
+
+def checked(path, expected):
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise RuntimeError(f"Unexpected checksum for {path}")
+
+
+def prepare():
+    OUT.mkdir(exist_ok=True)
+    if not ENGINE.exists():
+        checked(GODOT, "74132e9628bb6ca0875109f10db5ac919b7e458b35d532f09e26a3194146021d")
+        with tempfile.TemporaryDirectory(dir=OUT) as stage:
+            with tarfile.open(GODOT) as archive:
+                archive.extractall(stage, filter="data")
+            src = Path(stage) / "godot-4.8-stable"
+            for patch in PATCHES:
+                subprocess.run(["patch", "-p1", "-i", patch], cwd=src, check=True)
+            src.rename(ENGINE)
+    if not (BIN / ("scons.exe" if os.name == "nt" else "scons")).exists():
+        checked(SCONS, "454cef364348053422696e3d2ecb4fa593c96a624f955842eaaea64f95c8d11d")
+        venv.create(OUT / "venv", with_pip=True)
+        subprocess.run([BIN / "python", "-m", "pip", "install", "--no-index", "--no-deps", SCONS], check=True)
+    if sys.platform == "darwin" and Path("/opt/homebrew/opt/llvm@23").is_dir():
+        os.environ.setdefault("LLVM_SYS_231_PREFIX", "/opt/homebrew/opt/llvm@23")
+
+
+def build(*args):
+    subprocess.run([BIN / "scons", f"custom_modules={ROOT / 'modules'}",
+                    "module_godot_llvm_enabled=yes", *args], cwd=ENGINE, check=True)
+
+
+if __name__ == "__main__":
+    prepare()
+    print(ENGINE, flush=True)
+    if sys.argv[1:] != ["--prepare"]:
+        build(*sys.argv[1:])

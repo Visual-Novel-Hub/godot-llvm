@@ -1,0 +1,23 @@
+--- a/editor/export/editor_export_plugin.h
++++ b/editor/export/editor_export_plugin.h
+@@ -100,6 +100,7 @@
+ 	String _has_valid_export_configuration(const Ref<EditorExportPlatform> &p_export_platform, const Ref<EditorExportPreset> &p_preset);
+ 
+ protected:
++	virtual Error _get_export_begin_error() const { return OK; }
+ 	void set_export_base_path(const String &p_export_base_path);
+ 	const String &get_export_base_path() const;
+ 	void set_export_preset(const Ref<EditorExportPreset> &p_preset);
+--- a/editor/export/editor_export_platform.cpp
++++ b/editor/export/editor_export_platform.cpp
+@@ -1303,6 +1303,10 @@
+ }
+ 
+ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &p_preset, bool p_debug, SaveFileFunction p_save_func, RemoveFileFunction p_remove_func, void *p_udata, SaveSharedObjectFunction p_so_func) {
++	for (const Ref<EditorExportPlugin> &plugin : EditorExport::get_singleton()->get_export_plugins()) {
++		const Error begin_error = plugin->_get_export_begin_error();
++		ERR_FAIL_COND_V_MSG(begin_error != OK, begin_error, vformat("Export plugin %s failed.", plugin->get_name()));
++	}
+ 	//figure out paths of files that will be exported
+ 	HashSet<String> paths;
+ 	Vector<String> path_remaps;

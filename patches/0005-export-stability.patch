@@ -1,0 +1,52 @@
+--- a/modules/gdscript/gdscript_compiler.h
++++ b/modules/gdscript/gdscript_compiler.h
+@@ -38,6 +38,8 @@
+ #include "core/templates/hash_set.h"
+ 
+ class GDScriptCompiler {
++	// Tokenized exports discard source columns. Use the same order within a line on both sides.
++	HashMap<int, int> aot_lambda_counts;
+ 	const GDScriptParser *parser = nullptr;
+ 	HashSet<GDScript *> parsed_classes;
+ 	HashSet<GDScript *> parsing_classes;
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -2288,7 +2288,8 @@
+ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_script, const GDScriptParser::ClassNode *p_class, const GDScriptParser::FunctionNode *p_func, bool p_for_ready, bool p_for_lambda) {
+ 	r_error = OK;
+ 	CodeGen codegen;
+-	codegen.generator = (aot_generator && p_func) ? aot_generator(p_script, p_for_lambda ? p_func->start_column : 0) : nullptr;
++	const int lambda_id = p_for_lambda && p_func && (aot_generator || aot_resolver) ? ++aot_lambda_counts[p_func->start_line] : 0;
++	codegen.generator = (aot_generator && p_func) ? aot_generator(p_script, lambda_id) : nullptr;
+ 	if (!codegen.generator) {
+ 		codegen.generator = memnew(GDScriptByteCodeGenerator);
+ 	}
+@@ -2539,7 +2540,7 @@
+ 
+ 	gd_function->method_info = method_info;
+ 	if (aot_resolver && p_func) {
+-		aot_resolver(gd_function, p_func->start_line, p_for_lambda ? p_func->start_column : 0);
++		aot_resolver(gd_function, p_func->start_line, lambda_id);
+ 	}
+ 
+ 	if (!is_implicit_initializer && !is_implicit_ready && !p_for_lambda) {
+@@ -3287,6 +3288,7 @@
+ }
+ 
+ Error GDScriptCompiler::compile(const GDScriptParser *p_parser, GDScript *p_script, bool p_keep_state) {
++	aot_lambda_counts.clear();
+ 	err_line = -1;
+ 	err_column = -1;
+ 	error = "";
+--- a/editor/editor_node.cpp
++++ b/editor/editor_node.cpp
+@@ -941,7 +941,8 @@
+ 		} break;
+ 
+ 		case NOTIFICATION_POSTINITIALIZE: {
+-			EditorHelp::generate_doc();
++			// A headless export may exit before the deferred script-doc callback runs.
++			EditorHelp::generate_doc(true, !cmdline_mode);
+ #if defined(MODULE_GDSCRIPT_ENABLED) || defined(MODULE_MONO_ENABLED)
+ 			EditorHelpHighlighter::create_singleton();
+ #endif

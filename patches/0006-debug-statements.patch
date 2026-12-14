@@ -1,0 +1,56 @@
+--- a/modules/gdscript/gdscript_compiler.h
++++ b/modules/gdscript/gdscript_compiler.h
+@@ -178,6 +178,8 @@
+ public:
+ 	// Optional editor observer and template resolver. Normal compilation
+ 	// uses the stock bytecode generator when the observer returns null.
++	// Match the target's DEBUG_ENABLED setting while exporting from a tools build.
++	static inline thread_local bool aot_strip_debug = false;
+ 	static inline thread_local GDScriptCodeGenerator *(*aot_generator)(GDScript *, int) = nullptr;
+ 	static inline void (*aot_resolver)(GDScriptFunction *, int, int) = nullptr;
+ 
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -2181,6 +2181,10 @@
+ 			} break;
+ 			case GDScriptParser::Node::ASSERT: {
+ #ifdef DEBUG_ENABLED
++				// Skip the expressions too, including their temporaries and constants.
++				if (aot_strip_debug) {
++					break;
++				}
+ 				const GDScriptParser::AssertNode *as = static_cast<const GDScriptParser::AssertNode *>(s);
+ 
+ 				GDScriptCodeGenerator::Address condition = _parse_expression(codegen, err, as->condition);
+@@ -2208,7 +2212,9 @@
+ 			} break;
+ 			case GDScriptParser::Node::BREAKPOINT: {
+ #ifdef DEBUG_ENABLED
+-				gen->write_breakpoint();
++				if (!aot_strip_debug) {
++					gen->write_breakpoint();
++				}
+ #endif
+ 			} break;
+ 			case GDScriptParser::Node::VARIABLE: {
+--- a/modules/gdscript/gdscript_vm.cpp
++++ b/modules/gdscript/gdscript_vm.cpp
+@@ -538,7 +538,7 @@
+ 			}
+ 		}
+ 
+-		// Keep VM conversions and their diagnostics for non-exact calls.
++		// Non-exact calls use the normal argument preparation before the native body.
+ 		if (native_call && p_argcount == _argument_count) {
+ 			bool exact = true;
+ 			for (int i = 0; i < p_argcount; ++i) {
+@@ -794,6 +794,9 @@
+ 		if (next < 0 || !frame.error.is_empty()) {
+ 			_err_print_error(String(name).utf8().get_data(), String(source).utf8().get_data(), line,
+ 					frame.error.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
++#ifdef DEBUG_ENABLED
++			GDScriptLanguage::get_singleton()->debug_break(frame.error, false);
++#endif
+ 			retvalue = GDScriptHelper::construct_empty_value_for_data_type(return_type);
+ 		}
+ 	} else

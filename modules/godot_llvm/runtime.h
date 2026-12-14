@@ -1,0 +1,229 @@
+#pragma once
+
+#include <array>
+#include <limits>
+#include <type_traits>
+#include "core/variant/variant_internal.h"
+
+#include "core/config/project_settings.h"
+#include "modules/gdscript/gdscript.h"
+
+namespace GodotLLVM {
+
+inline String fingerprint_path() {
+	return ProjectSettings::get_singleton()->get_project_data_path().path_join("godot-llvm.sha256");
+}
+
+inline String key(const GDScript *script, const StringName &method, int line, int lambda_id) {
+	return script->get_fully_qualified_name() + "::" + String(method) + ":" + itos(line) + (lambda_id ? "." + itos(lambda_id) : String());
+}
+
+struct Entry {
+	const char *key;
+	const char *signature;
+	GDScriptFunction::NativeCall call;
+	GDScriptFunction::NativeBody body;
+};
+
+struct Site {
+	uint32_t kind, type, name;
+};
+
+// ABI 12. Specializations still carry the original class and method for
+// runtime type mismatches and builds without the corresponding engine class.
+enum class BoundCall : uint32_t {
+	GENERIC, VALIDATED, INPUT_PRESSED, INPUT_VECTOR, SHADER_PARAMETER,
+	ROTATE_Y, LOOK_AT, PROJECT_RAY_NORMAL, MOVE_AND_SLIDE,
+};
+
+struct Table {
+	const char *digest;
+	const Entry *entries;
+	const char *const *names;
+	const Site *sites;
+};
+Table linked_scripts();
+
+#ifdef GODOT_LLVM_LINKED
+// Immutable from activation until the resolver is removed.
+extern LocalVector<StringName> names;
+enum class ArrayOp : uint8_t { OTHER, SIZE, EMPTY, MIN, MAX, APPEND, DUPLICATE };
+extern LocalVector<ArrayOp> array_ops;
+
+struct Resolved {
+	uint32_t name = 0;
+	Variant::Type type = Variant::NIL, result = Variant::NIL;
+	Vector<Variant::Type> arguments;
+	Variant::ValidatedBuiltInMethod method = nullptr;
+	Variant::ValidatedUtilityFunction utility = nullptr;
+	Variant::ValidatedGetter get = nullptr;
+	Variant::ValidatedSetter set = nullptr;
+};
+extern LocalVector<Resolved> resolved;
+
+// Scoped only around code that needs engine dispatch. The object ID remains
+// safe to query after a callback frees its owner or replaces the script.
+struct Receiver {
+	static thread_local Receiver *top;
+	Receiver *outer = top;
+	GDScriptInstance *instance;
+	ObjectID id;
+	Callable::CallError &error;
+	GDScriptFunction::NativeFrame *frame;
+	Receiver(GDScriptInstance *self, Callable::CallError &err, GDScriptFunction::NativeFrame *p_frame = nullptr) :
+			instance(self), id(self ? self->get_owner()->get_instance_id() : ObjectID()), error(err), frame(p_frame) {
+		top = this;
+	}
+	~Receiver() { top = outer; }
+	Receiver(const Receiver &) = delete;
+};
+
+void trace(GDScriptFunction *fn);
+void save_profile();
+
+using FrameBody = int32_t (*)(void *, uint32_t, void *, void *, int *);
+extern bool inline_slots;
+
+template <FrameBody Symbol>
+int32_t invoke_frame(void *data, uint32_t pc) {
+	auto &frame = *static_cast<GDScriptFunction::NativeFrame *>(data);
+	// aot_signature includes both stack size and temporary base. Never
+	// hold a member pointer over a callback or an await.
+	Variant *stack = inline_slots ? frame.stack : nullptr;
+	Variant *temps = stack ? stack + frame.function->aot_temp_base() : nullptr;
+	const int32_t result = Symbol(data, pc, stack, temps, &frame.line);
+	if (result == 0) {
+		trace(frame.function);
+	}
+	return result;
+}
+
+// Distinguish an enum with an i32 representation from the bool ABI.
+enum class Signed32 : int32_t {};
+enum class VariantTag : uint8_t {};
+
+// Pass vectors by address so the C ABI never depends on LLVM's native
+// vector register convention or the padding of a three-lane aggregate.
+template <auto Symbol>
+struct VectorReturn;
+
+template <class R, class... Args, void (*Symbol)(R *, Args...)>
+struct VectorReturn<Symbol> {
+	static R call(Args... args) {
+		R result;
+		Symbol(&result, args...);
+		return result;
+	}
+};
+
+template <class T>
+static bool fits(const Variant &value) {
+	if constexpr (std::is_same_v<T, Signed32>) {
+		return value.get_type() == Variant::INT && int64_t(value) >= INT32_MIN && int64_t(value) <= INT32_MAX;
+	} else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, int32_t> && sizeof(T) < 8) {
+		if (value.get_type() != Variant::INT) {
+			return false;
+		}
+		const int64_t n = *VariantInternal::get_int(&value);
+		return n >= int64_t(std::numeric_limits<T>::min()) && n <= int64_t(std::numeric_limits<T>::max());
+	} else {
+		return true;
+	}
+}
+
+template <class T>
+static T argument(const Variant &value) {
+	if constexpr (std::is_same_v<T, const Variant *>) {
+		return &value;
+	} else if constexpr (std::is_pointer_v<T>) {
+		using V = std::remove_cv_t<std::remove_pointer_t<T>>;
+		static_assert(sizeof(V) == (std::is_same_v<V, Vector2> ? 8 : std::is_same_v<V, Vector3> ? 12 : 16));
+		return &VariantInternalAccessor<V>::get(&value);
+	} else if constexpr (std::is_same_v<T, VariantTag>) {
+		return T(value.get_type());
+	} else if constexpr ((std::is_integral_v<T> && !std::is_same_v<T, int32_t>) || std::is_same_v<T, Signed32>) {
+		return T(*VariantInternal::get_int(&value));
+	} else {
+		return static_cast<T>(value);
+	}
+}
+
+template <class R>
+static Variant boxed(R value) {
+	if constexpr (std::is_same_v<R, int32_t>) {
+		return value != 0;
+	} else if constexpr (std::is_integral_v<R> || std::is_same_v<R, Signed32>) {
+		return int64_t(value);
+	} else {
+		return value;
+	}
+}
+
+// A rejected fast call reaches normal Godot argument preparation followed
+// by the full-width native frame, without having executed the script twice.
+template <auto Symbol, bool UsesSelf, FrameBody Wide = nullptr>
+struct Adapter;
+
+template <class R, class... Args, R (*Symbol)(Args...), bool UsesSelf, FrameBody Wide>
+struct Adapter<Symbol, UsesSelf, Wide> {
+	template <size_t... I>
+	static bool accepts(const Variant **args, std::index_sequence<I...>) {
+		return (fits<Args>(*args[I]) && ...);
+	}
+
+	template <size_t... I>
+	static R invoke(const Variant **args, std::index_sequence<I...>) {
+		return Symbol(argument<Args>(*args[I])...);
+	}
+
+	static int32_t body(void *data, uint32_t pc) {
+		if constexpr (Wide != nullptr) {
+			return invoke_frame<Wide>(data, pc);
+		}
+		auto &frame = *static_cast<GDScriptFunction::NativeFrame *>(data);
+		if (pc != 0 || frame.missing != 0 || frame.function->get_argument_count() != int(sizeof...(Args))) {
+			frame.error = "Invalid scalar call frame.";
+			return -1;
+		}
+		std::array<const Variant *, sizeof...(Args)> args;
+		for (size_t i = 0; i < args.size(); ++i) {
+			args[i] = &frame.stack[GDScriptFunction::FIXED_ADDRESSES_MAX + i];
+		}
+		Callable::CallError err;
+		Receiver scope(frame.instance, err, &frame);
+		const R result = invoke(args.data(), std::index_sequence_for<Args...>{});
+		if (err.error != Callable::CallError::CALL_OK) {
+			frame.error = "Scalar method call failed.";
+		}
+		if (!frame.error.is_empty()) {
+			return -1;
+		}
+		frame.result = boxed(result);
+		trace(frame.function);
+		return 0;
+	}
+
+	static bool call(GDScriptFunction *fn, GDScriptInstance *self, const Variant **args, int, Callable::CallError &err, GDScriptFunction::CallState *, Variant &out) {
+		if constexpr (Wide != nullptr) {
+			if (!accepts(args, std::index_sequence_for<Args...>{})) {
+				return false;
+			}
+		}
+		R result;
+		if constexpr (UsesSelf) {
+			Receiver scope(self, err);
+			result = invoke(args, std::index_sequence_for<Args...>{});
+			if (err.error != Callable::CallError::CALL_OK) {
+				out = Variant();
+				return true;
+			}
+		} else {
+			result = invoke(args, std::index_sequence_for<Args...>{});
+		}
+		trace(fn);
+		out = boxed(result);
+		return true;
+	}
+};
+#endif
+} // namespace GodotLLVM

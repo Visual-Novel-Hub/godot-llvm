@@ -1,0 +1,46 @@
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -2295,7 +2295,9 @@
+ 	r_error = OK;
+ 	CodeGen codegen;
+ 	const int lambda_id = p_for_lambda && p_func && (aot_generator || aot_resolver) ? ++aot_lambda_counts[p_func->start_line] : 0;
+-	codegen.generator = (aot_generator && p_func) ? aot_generator(p_script, lambda_id) : nullptr;
++	// Field and @onready initializers have no FunctionNode, but otherwise
++	// use the same generator and function layout as explicit methods.
++	codegen.generator = aot_generator ? aot_generator(p_script, lambda_id) : nullptr;
+ 	if (!codegen.generator) {
+ 		codegen.generator = memnew(GDScriptByteCodeGenerator);
+ 	}
+@@ -2545,8 +2547,8 @@
+ 	}
+ 
+ 	gd_function->method_info = method_info;
+-	if (aot_resolver && p_func) {
+-		aot_resolver(gd_function, p_func->start_line, lambda_id);
++	if (aot_resolver) {
++		aot_resolver(gd_function, p_func ? p_func->start_line : 0, lambda_id);
+ 	}
+ 
+ 	if (!is_implicit_initializer && !is_implicit_ready && !p_for_lambda) {
+@@ -2561,7 +2563,10 @@
+ GDScriptFunction *GDScriptCompiler::_make_static_initializer(Error &r_error, GDScript *p_script, const GDScriptParser::ClassNode *p_class) {
+ 	r_error = OK;
+ 	CodeGen codegen;
+-	codegen.generator = memnew(GDScriptByteCodeGenerator);
++	codegen.generator = aot_generator ? aot_generator(p_script, 0) : nullptr;
++	if (!codegen.generator) {
++		codegen.generator = memnew(GDScriptByteCodeGenerator);
++	}
+ 
+ 	codegen.class_node = p_class;
+ 	codegen.script = p_script;
+@@ -2686,6 +2691,9 @@
+ 	codegen.generator->set_initial_line(p_class->start_line);
+ 
+ 	GDScriptFunction *gd_function = codegen.generator->write_end();
++	if (aot_resolver) {
++		aot_resolver(gd_function, p_class->start_line, 0);
++	}
+ 
+ 	memdelete(codegen.generator);
+ 

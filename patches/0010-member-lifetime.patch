@@ -1,0 +1,58 @@
+--- a/modules/gdscript/gdscript_function.h
++++ b/modules/gdscript/gdscript_function.h
+@@ -154,6 +154,9 @@
+ 	// false declines the fast path before any user code has executed.
+ 	using NativeCall = bool (*)(GDScriptFunction *, GDScriptInstance *, const Variant **, int, Callable::CallError &, CallState *, Variant &);
+ 	using NativeBody = int32_t (*)(void *, uint32_t);
++	// An unchanged epoch means no GDScriptInstance has lost its backing
++	// storage since the frame was validated. Only invalidation writes it.
++	static inline SafeNumeric<uint64_t> aot_member_epoch;
+ 	struct NativeFrame {
+ 		GDScriptFunction *function;
+ 		GDScriptInstance *instance;
+@@ -167,6 +170,7 @@
+ 		int &line;
+ 		Signal signal;
+ 		String error;
++		uint64_t member_epoch = aot_member_epoch.get();
+ 	};
+ 	void set_native_body(NativeBody body) { native_body = body; }
+ 	int aot_temp_base() const { return aot_temporaries; }
+--- a/modules/gdscript/gdscript.h
++++ b/modules/gdscript/gdscript.h
+@@ -352,6 +352,8 @@
+ 	Object *owner = nullptr;
+ 	Ref<GDScript> script;
+ 	TightLocalVector<Variant> members;
++	// Reject an old frame even if a replacement instance reuses our address.
++	uint64_t aot_storage_epoch = GDScriptFunction::aot_member_epoch.get();
+ 
+ 	SelfList<GDScriptFunctionState>::List pending_func_states;
+ 
+@@ -361,6 +363,9 @@
+ 	void _call_implicit_ready_recursively(GDScript *p_script);
+ 
+ public:
++	bool aot_owns_members(uint64_t p_epoch, const Variant *p_members) const {
++		return aot_storage_epoch <= p_epoch && members.ptr() == p_members;
++	}
+ 	virtual Object *get_owner() override { return owner; }
+ 
+ 	virtual bool set(const StringName &p_name, const Variant &p_value) override;
+--- a/modules/gdscript/gdscript.cpp
++++ b/modules/gdscript/gdscript.cpp
+@@ -2076,12 +2076,14 @@
+ 			new_members[E.value.index] = GDScriptHelper::construct_empty_value_for_data_type(E.value.data_type);
+ 		}
+ 	}
++	aot_storage_epoch = GDScriptFunction::aot_member_epoch.increment();
+ 	members = std::move(new_members);
+ 
+ #endif
+ }
+ 
+ GDScriptInstance::~GDScriptInstance() {
++	GDScriptFunction::aot_member_epoch.increment();
+ 	MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
+ 
+ 	while (SelfList<GDScriptFunctionState> *E = pending_func_states.first()) {

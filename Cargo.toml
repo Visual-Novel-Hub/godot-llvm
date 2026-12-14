@@ -1,0 +1,11 @@
+[package]
+name = "godot-llvm"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+inkwell = { version = "=0.11.0", features = ["llvm23-1-prefer-dynamic"] }
+self_cell = "=1.3.0"

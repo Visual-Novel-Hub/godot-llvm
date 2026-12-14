@@ -1,0 +1,8 @@
+* text=auto
+*.py text eol=lf
+*.rs text eol=lf
+vendor/rust/** -text linguist-vendored
+*.crate binary
+*.patch text eol=lf
+*.tar.gz binary
+*.whl binary

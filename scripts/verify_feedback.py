@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Exercise whole-project optimization and both feedback passes on a real template."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+from verify import ARCH, DEST, FLAGS, PRESET, PROJECT, SYSTEM, binary, build, execute, prepare, require
+
+
+def check_arm64(folder, obj):
+    prefix = os.environ.get("LLVM_SYS_231_PREFIX")
+    tool = Path(prefix) / "bin/llvm-objdump" if prefix else "llvm-objdump"
+    asm = subprocess.check_output([tool, "-dr", "--no-show-raw-insn", obj], text=True)
+    registry = (folder / "bindings.gen.cpp").read_text()
+
+    def body(method):
+        symbol = re.search(rf"::{method}:\d+.*?&Adapter<(godot_llvm_fn_\w+),", registry)
+        require(symbol, f"missing typed adapter for {method}")
+        return asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0]
+
+    for method in ("frozen_read", "frozen_contains", "frozen_index"):
+        symbol = re.search(rf"::{method}:\d+.*?&invoke_frame<(godot_llvm_fn_\w+)>", registry)
+        require(symbol and "cmeq.16b" in asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0], method)
+    require("_godot_llvm_rt_dict_payload" in asm, "missing typed dictionary read")
+    linked = body("linked_math")
+    require("fmadd" in linked and not re.search(r"\b(bl|blr|b)\s", linked), linked)
+    for method in ("typed_sum", "typed_energy"):
+        typed = body(method)
+        require("_godot_llvm_array_data" in typed and "_godot_llvm_rt_iterate" not in typed, typed)
+    packed = body("packed_energy")
+    require(packed.count("_godot_llvm_packed_data") == 1 and "_godot_llvm_rt_" not in packed, packed)
+
+
+def main():
+    prepare()
+    (DEST / "home").mkdir(parents=True, exist_ok=True)
+    build(*FLAGS, "target=editor")
+    folder = PROJECT / ".godot/godot-llvm" / SYSTEM / ARCH / "release"
+    profile = DEST / "training.prof"
+    profile.unlink(missing_ok=True)
+    for training, mode in [(True, "train"), (False, "optimized")]:
+        game = DEST / mode
+        log = execute("export-" + mode, [binary("editor"), "--headless", "--path", PROJECT,
+                                        "--export-pack", PRESET, game.with_suffix(".pck")],
+                      GODOT_LLVM_LTO="1", GODOT_LLVM_PROFILE_GENERATE=str(int(training)),
+                      GODOT_LLVM_PROFILE_USE="" if training else str(profile))
+        require("godot-llvm VM " not in log and "in 1 objects" in log, log[-1200:])
+        files = (folder / "godot_llvm.objects").read_text().splitlines()[7:]
+        require(len(files) == 1, files)
+        data = (folder / files[0]).read_bytes()
+        for symbol in (b"godot_llvm_profile_branch", b"godot_llvm_rt_profile_tags"):
+            require((symbol in data) == training, str(symbol))
+        require(b"godot_llvm_rt_line" not in data and b"godot_llvm_inline_" not in data, "unmerged frame operations")
+        if not training and (SYSTEM, ARCH) == ("macos", "arm64"):
+            check_arm64(folder, folder / files[0])
+        build(*FLAGS, "target=template_release", f"godot_llvm_generated={folder}")
+        shutil.copy2(binary("template_release"), game)
+        log = execute(mode, [game, "--headless", "--quit-after", "10"], GODOT_LLVM_DISABLE="0",
+                      GODOT_LLVM_TRACE="0", GODOT_LLVM_PROFILE_OUT=str(profile) if training else "")
+        require("GODOT_LLVM_PASS 343 11 4" in log and "fingerprint mismatch" not in log, log[-1200:])
+        rows = profile.read_text().splitlines()
+        require(files[0].startswith(rows[0][:24]) and len(rows[0]) == 64, "profile fingerprint mismatch")
+        sites = {int(row.split()[0]) >> 31 for row in rows[1:]}
+        require(sites == {0, 1}, "missing Variant or branch counters")
+        print(f"{mode} passed with one LTO object and {len(rows) - 1} profile counters", flush=True)
+
+
+if __name__ == "__main__":
+    main()

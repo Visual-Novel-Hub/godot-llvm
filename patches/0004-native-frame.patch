@@ -1,0 +1,248 @@
+--- a/modules/gdscript/gdscript_compiler.h
++++ b/modules/gdscript/gdscript_compiler.h
+@@ -176,8 +176,8 @@
+ public:
+ 	// Optional editor observer and template resolver. Normal compilation
+ 	// uses the stock bytecode generator when the observer returns null.
+-	static inline thread_local GDScriptCodeGenerator *(*aot_generator)(GDScript *, bool) = nullptr;
+-	static inline GDScriptFunction::NativeCall (*aot_resolver)(GDScriptFunction *, int) = nullptr;
++	static inline thread_local GDScriptCodeGenerator *(*aot_generator)(GDScript *, int) = nullptr;
++	static inline void (*aot_resolver)(GDScriptFunction *, int, int) = nullptr;
+ 
+ 	static void convert_to_initializer_type(Variant &p_variant, const GDScriptParser::VariableNode *p_node);
+ 	static void make_scripts(GDScript *p_script, const GDScriptParser::ClassNode *p_class, bool p_keep_state);
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -2288,7 +2288,7 @@
+ GDScriptFunction *GDScriptCompiler::_parse_function(Error &r_error, GDScript *p_script, const GDScriptParser::ClassNode *p_class, const GDScriptParser::FunctionNode *p_func, bool p_for_ready, bool p_for_lambda) {
+ 	r_error = OK;
+ 	CodeGen codegen;
+-	codegen.generator = (aot_generator && p_func) ? aot_generator(p_script, p_for_lambda) : nullptr;
++	codegen.generator = (aot_generator && p_func) ? aot_generator(p_script, p_for_lambda ? p_func->start_column : 0) : nullptr;
+ 	if (!codegen.generator) {
+ 		codegen.generator = memnew(GDScriptByteCodeGenerator);
+ 	}
+@@ -2538,8 +2538,8 @@
+ 	}
+ 
+ 	gd_function->method_info = method_info;
+-	if (aot_resolver && p_func && !p_for_lambda && !p_func->is_vararg() && !optional_parameters) {
+-		gd_function->set_native_call(aot_resolver(gd_function, p_func->start_line));
++	if (aot_resolver && p_func) {
++		aot_resolver(gd_function, p_func->start_line, p_for_lambda ? p_func->start_column : 0);
+ 	}
+ 
+ 	if (!is_implicit_initializer && !is_implicit_ready && !p_for_lambda) {
+--- a/modules/gdscript/gdscript.h
++++ b/modules/gdscript/gdscript.h
+@@ -261,6 +261,9 @@
+ 
+ 	bool is_tool() const override { return tool; }
+ 	bool is_abstract() const override { return _is_abstract; }
++	Variant *aot_static_slot(int index) {
++		return index >= 0 && index < static_variables.size() ? &static_variables.write[index] : nullptr;
++	}
+ 	Ref<GDScript> get_base() const;
+ 
+ 	const HashMap<StringName, MemberInfo> &debug_get_member_indices() const { return member_indices; }
+--- a/modules/gdscript/gdscript_byte_codegen.h
++++ b/modules/gdscript/gdscript_byte_codegen.h
+@@ -449,6 +449,10 @@
+ 	}
+ 
+ public:
++	int aot_counter() const { return for_counter_variables.back()->get().address; }
++	int aot_lambda(GDScriptFunction *fn) { return lambdas_map[fn]; }
++	const HashSet<int> &aot_pending() const { return temporaries_pending_clear; }
++
+ 	virtual uint32_t add_parameter(const StringName &p_name, bool p_is_optional, const GDScriptDataType &p_type) override;
+ 	virtual uint32_t add_local(const StringName &p_name, const GDScriptDataType &p_type) override;
+ 	virtual uint32_t add_local_constant(const StringName &p_name, const Variant &p_constant) override;
+--- a/modules/gdscript/gdscript_byte_codegen.cpp
++++ b/modules/gdscript/gdscript_byte_codegen.cpp
+@@ -182,6 +182,7 @@
+ 	}
+ #endif
+ 	append_opcode(GDScriptFunction::OPCODE_END);
++	function->aot_temporaries = max_locals + GDScriptFunction::FIXED_ADDRESSES_MAX;
+ 
+ 	for (int i = 0; i < temporaries.size(); i++) {
+ 		int stack_index = i + max_locals + GDScriptFunction::FIXED_ADDRESSES_MAX;
+--- a/modules/gdscript/gdscript_function.h
++++ b/modules/gdscript/gdscript_function.h
+@@ -152,6 +152,34 @@
+ public:
+ 	struct CallState;
+ 	using NativeCall = Variant (*)(GDScriptFunction *, GDScriptInstance *, const Variant **, int, Callable::CallError &, CallState *);
++	using NativeBody = int32_t (*)(void *, uint32_t);
++	struct NativeFrame {
++		GDScriptFunction *function;
++		GDScriptInstance *instance;
++		GDScript *script;
++		Variant *stack;
++		Variant *members;
++		int member_count;
++		Variant &result;
++		Variant *resumed;
++		int missing;
++		int &line;
++		Signal signal;
++		String error;
++	};
++	void set_native_body(NativeBody body) { native_body = body; }
++	int aot_temp_base() const { return aot_temporaries; }
++	Variant *aot_constant(int index) const { return index >= 0 && index < _constant_count ? &_constants_ptr[index] : nullptr; }
++	GDScriptFunction *aot_lambda(int index) const { return index >= 0 && index < _lambdas_count ? _lambdas_ptr[index] : nullptr; }
++	String aot_signature() const {
++		String sig = _static ? "S" : "I";
++		sig += itos(return_type.builtin_type);
++		for (const GDScriptDataType &arg : argument_types) {
++			sig += "," + itos(arg.builtin_type);
++		}
++		return sig + "/" + itos(_default_arg_count) + "/" + itos(_stack_size) + "/" + itos(_constant_count) + "/" + itos(aot_temporaries);
++	}
++	const GDScriptDataType &aot_result_type() const { return return_type; }
+ 	void set_native_call(NativeCall p_call) { native_call = p_call; }
+ 
+ 	enum Opcode {
+@@ -407,6 +435,8 @@
+ 	int _methods_count = 0;
+ 	int _lambdas_count = 0;
+ 
++	NativeBody native_body = nullptr;
++	int aot_temporaries = 0;
+ 	NativeCall native_call = nullptr;
+ 	int *_code_ptr = nullptr;
+ 	const int *_default_arg_ptr = nullptr;
+--- a/modules/gdscript/gdscript_vm.cpp
++++ b/modules/gdscript/gdscript_vm.cpp
+@@ -729,6 +729,74 @@
+ 	bool awaited = false;
+ 	Variant *variant_addresses[ADDR_TYPE_MAX] = { stack, _constants_ptr, p_instance ? p_instance->members.ptr() : nullptr };
+ 
++	auto suspend = [&](Signal &sig, int resume_ip) -> bool {
++		Ref<GDScriptFunctionState> gdfs = memnew(GDScriptFunctionState);
++		gdfs->function = this;
++
++		gdfs->state.stack.resize(alloca_size);
++
++		// First `FIXED_ADDRESSES_MAX` stack addresses are special, so we just skip them here.
++		for (int i = FIXED_ADDRESSES_MAX; i < _stack_size; i++) {
++			memnew_placement(&gdfs->state.stack.write[sizeof(Variant) * i], Variant(stack[i]));
++		}
++		gdfs->state.stack_size = _stack_size;
++		gdfs->state.ip = resume_ip;
++		gdfs->state.line = line;
++		gdfs->state.script = _script;
++		{
++			MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
++			_script->pending_func_states.add(&gdfs->scripts_list);
++			if (p_instance) {
++				gdfs->state.instance = p_instance;
++				p_instance->pending_func_states.add(&gdfs->instances_list);
++			} else {
++				gdfs->state.instance = nullptr;
++			}
++		}
++#ifdef DEBUG_ENABLED
++		gdfs->state.function_name = name;
++		gdfs->state.script_path = _script->get_script_path();
++#endif
++		gdfs->state.defarg = defarg;
++		gdfs->function = this;
++
++		if (p_state) {
++			// Pass down the signal from the first state.
++			gdfs->state.completed = p_state->completed;
++		} else {
++			gdfs->state.completed = Signal(gdfs.ptr(), SNAME("completed"));
++		}
++
++		retvalue = gdfs;
++
++		Error err = sig.connect(Callable(gdfs.ptr(), "_signal_callback").bind(retvalue), Object::CONNECT_ONE_SHOT);
++		if (err != OK) {
++#ifdef DEBUG_ENABLED
++			err_text = "Error connecting to signal: " + sig.get_name() + " during await.";
++#endif
++			return false;
++		}
++
++		return true;
++	};
++
++	if (native_body) {
++		NativeFrame frame{ this, p_instance, script, stack, variant_addresses[ADDR_TYPE_MEMBER],
++			p_instance ? int(p_instance->members.size()) : 0, retvalue, p_state ? &p_state->result : nullptr,
++			defarg, line, Signal(), String() };
++		const int32_t next = native_body(&frame, p_state ? p_state->ip : 0);
++		if (next > 0) {
++			awaited = suspend(frame.signal, next);
++			if (!awaited) {
++				frame.error = "Unable to connect awaited signal.";
++			}
++		}
++		if (next < 0 || !frame.error.is_empty()) {
++			_err_print_error(String(name).utf8().get_data(), String(source).utf8().get_data(), line,
++					frame.error.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
++			retvalue = GDScriptHelper::construct_empty_value_for_data_type(return_type);
++		}
++	} else
+ #ifdef DEBUG_ENABLED
+ 	OPCODE_WHILE(ip < _code_size) {
+ 		int last_opcode = _code_ptr[ip];
+@@ -2616,53 +2684,9 @@
+ 				}
+ 
+ 				if (is_signal) {
+-					Ref<GDScriptFunctionState> gdfs = memnew(GDScriptFunctionState);
+-					gdfs->function = this;
+-
+-					gdfs->state.stack.resize(alloca_size);
+-
+-					// First `FIXED_ADDRESSES_MAX` stack addresses are special, so we just skip them here.
+-					for (int i = FIXED_ADDRESSES_MAX; i < _stack_size; i++) {
+-						memnew_placement(&gdfs->state.stack.write[sizeof(Variant) * i], Variant(stack[i]));
+-					}
+-					gdfs->state.stack_size = _stack_size;
+-					gdfs->state.ip = ip + 2;
+-					gdfs->state.line = line;
+-					gdfs->state.script = _script;
+-					{
+-						MutexLock lock(GDScriptLanguage::get_singleton()->mutex);
+-						_script->pending_func_states.add(&gdfs->scripts_list);
+-						if (p_instance) {
+-							gdfs->state.instance = p_instance;
+-							p_instance->pending_func_states.add(&gdfs->instances_list);
+-						} else {
+-							gdfs->state.instance = nullptr;
+-						}
+-					}
+-#ifdef DEBUG_ENABLED
+-					gdfs->state.function_name = name;
+-					gdfs->state.script_path = _script->get_script_path();
+-#endif
+-					gdfs->state.defarg = defarg;
+-					gdfs->function = this;
+-
+-					if (p_state) {
+-						// Pass down the signal from the first state.
+-						gdfs->state.completed = p_state->completed;
+-					} else {
+-						gdfs->state.completed = Signal(gdfs.ptr(), SNAME("completed"));
+-					}
+-
+-					retvalue = gdfs;
+-
+-					Error err = sig.connect(Callable(gdfs.ptr(), "_signal_callback").bind(retvalue), Object::CONNECT_ONE_SHOT);
+-					if (err != OK) {
+-#ifdef DEBUG_ENABLED
+-						err_text = "Error connecting to signal: " + sig.get_name() + " during await.";
+-#endif
++					if (!suspend(sig, ip + 2)) {
+ 						OPCODE_BREAK;
+ 					}
+-
+ 					awaited = true;
+ 
+ #ifdef DEBUG_ENABLED

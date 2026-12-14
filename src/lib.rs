@@ -1,0 +1,680 @@
+//! Synchronous exporter API. See modules/godot_llvm/editor/backend.h for the
+//! lifetime, ownership and status contract of the opaque handle.
+mod dictionary;
+mod frame;
+mod function;
+mod llvm;
+mod math;
+mod native;
+mod profile;
+
+use function::{Address, Function};
+use inkwell::{
+    OptimizationLevel,
+    builder::BuilderError,
+    context::Context,
+    module::Module,
+    passes::PassBuilderOptions,
+    support::LLVMString,
+    targets::{
+        CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
+    },
+};
+use std::{
+    ffi::{CStr, CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    sync::Once,
+};
+
+#[derive(Debug)]
+enum Error {
+    Unsupported(String),
+    Fatal(String),
+}
+type Result<T> = std::result::Result<T, Error>;
+fn unsupported<T>(reason: impl Into<String>) -> Result<T> {
+    Err(Error::Unsupported(reason.into()))
+}
+fn fatal(reason: impl ToString) -> Error {
+    Error::Fatal(reason.to_string())
+}
+impl From<BuilderError> for Error {
+    fn from(e: BuilderError) -> Self {
+        fatal(e)
+    }
+}
+impl From<LLVMString> for Error {
+    fn from(e: LLVMString) -> Self {
+        fatal(e)
+    }
+}
+
+fn module<'c>(ctx: &'c Context, machine: &TargetMachine, name: &str) -> Module<'c> {
+    let m = ctx.create_module(name);
+    m.set_triple(&machine.get_triple());
+    m.set_data_layout(&machine.get_target_data().get_data_layout());
+    m
+}
+
+struct Frame<'c> {
+    function: std::result::Result<Function<'c>, String>,
+    native: Option<native::Native<'c>>,
+    line: u32,
+}
+impl<'c> Frame<'c> {
+    fn apply(&mut self, emit: impl FnOnce(&mut Function<'c>) -> Result<()>) -> Result<()> {
+        if let Ok(f) = &mut self.function {
+            match emit(f) {
+                Err(Error::Unsupported(reason)) => self.function = Err(reason),
+                result => return result,
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Script<'c> {
+    module: Module<'c>,
+    stack: Vec<Frame<'c>>,
+    symbols: Vec<String>,
+}
+
+// Context is pinned and outlives every module, builder and value it owns.
+self_cell::self_cell! {
+    struct OwnedScript {
+        owner: Context,
+        #[not_covariant]
+        dependent: Script,
+    }
+}
+
+struct Export {
+    machine: Option<TargetMachine>,
+    release: bool,
+    profile: std::rc::Rc<profile::Profile>,
+    use_lto: bool,
+    lto: Vec<inkwell::memory_buffer::MemoryBuffer<'static>>,
+    script: Option<OwnedScript>,
+    message: CString,
+    line: u32,
+    symbols: CString,
+    failed: bool,
+    uses_frame: bool,
+}
+
+impl Export {
+    fn script<T>(
+        &mut self,
+        cb: impl for<'c> FnOnce(&'c Context, &mut Script<'c>) -> Result<T>,
+    ) -> Result<T> {
+        self.script
+            .as_mut()
+            .ok_or_else(|| fatal("no active script"))?
+            .with_dependent_mut(cb)
+    }
+
+    fn frame(&mut self, cb: impl FnOnce(&mut Frame<'_>) -> Result<()>) -> Result<()> {
+        self.script(|_, s| {
+            cb(s.stack
+                .last_mut()
+                .ok_or_else(|| fatal("no active function"))?)
+        })
+    }
+
+    fn finish_function(&mut self) -> Result<()> {
+        let machine = self.machine.as_ref().unwrap();
+        let script = self
+            .script
+            .as_mut()
+            .ok_or_else(|| fatal("no active script"))?;
+        let (line, uses_frame, result) = script.with_dependent_mut(|_, s| {
+            let mut frame = s
+                .stack
+                .pop()
+                .ok_or_else(|| fatal("unbalanced finish_function"))?;
+            frame.apply(|f| f.finish())?;
+            let (module, symbol, uses_frame) = match (frame.function, frame.native) {
+                (Ok(f), native) => {
+                    // A Variant can hold any i64, even for an enum parameter.
+                    // Publish the original full-width body as a guarded fallback.
+                    if f.guarded {
+                        let mut wide = native.ok_or_else(|| fatal("missing guarded frame"))?;
+                        wide.finish()?;
+                        wide.module.get_function(&wide.symbol).unwrap().as_global_value().set_name(&format!("{}_wide", wide.symbol));
+                        s.module.link_in_module(wide.module)?;
+                    }
+                    if f.module.get_function("llvm.assume").is_some() {
+                        // Promote slots to SSA so the predicate can simplify
+                        // subsequent uses even in a debug export.
+                        const PASSES: &str = "function(mem2reg,instcombine,early-cse,correlated-propagation,instcombine,simplifycfg)";
+                        f.module.run_passes(PASSES, machine, PassBuilderOptions::create())?;
+                        f.module.verify()?;
+                    }
+                    (f.module, f.symbol, false)
+                },
+                (Err(_), Some(mut f)) => {
+                    f.finish()?;
+                    (f.module, f.symbol, true)
+                }
+                (Err(reason), None) => {
+                    return Ok((frame.line, false, Err(Error::Unsupported(reason))));
+                }
+            };
+            if s.module.get_function(&symbol).is_some_and(|f| f.count_basic_blocks()!=0) {
+                return Err(fatal("duplicate native symbol"));
+            }
+            s.module.link_in_module(module)?;
+            s.symbols.push(symbol.clone());
+            Ok((frame.line, uses_frame, Ok(symbol)))
+        })?;
+        self.uses_frame = uses_frame;
+        self.line = line;
+        self.message = c_string(result?);
+        Ok(())
+    }
+
+    fn finish_script(&mut self, path: &str) -> Result<()> {
+        let script = self
+            .script
+            .take()
+            .ok_or_else(|| fatal("no active script"))?;
+        let machine = self.machine.as_ref().unwrap();
+        script.with_dependent(|_, s| {
+            if !s.stack.is_empty() {
+                return Err(fatal("unfinished function"));
+            }
+            if s.symbols.is_empty() {
+                self.message = CString::default();
+                return Ok(());
+            }
+            let m = &s.module;
+            m.verify()?;
+            let path = Path::new(path);
+            if self.use_lto {
+                self.lto.push(m.write_bitcode_to_memory());
+            } else {
+                write_object(machine, m, path, self.release)?;
+            }
+            self.message = c_string(path.to_string_lossy());
+            self.symbols = c_string(s.symbols.join("\n"));
+            Ok(())
+        })
+    }
+}
+
+fn write_object(machine: &TargetMachine, m: &Module<'_>, path: &Path, release: bool) -> Result<()> {
+    m.verify()?;
+    let passes = if release {
+        frame::link(m)?;
+        math::allow_contract(m)?;
+        "default<O2>"
+    } else {
+        "default<O0>"
+    };
+    m.run_passes(passes, machine, PassBuilderOptions::create())?;
+    m.verify()?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if let Err(e) = machine
+        .write_to_file(m, FileType::Object, &tmp)
+        .map_err(Error::from)
+        .and_then(|_| std::fs::rename(&tmp, path).map_err(fatal))
+    {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_profile(ptr: *mut Export, digest: *const c_char, lto: bool) -> i32 {
+    invoke(ptr, |e| {
+        e.use_lto = e.release && lto;
+        e.profile = std::rc::Rc::new(profile::Profile::load(&input(digest)?)?);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_discard_script(ptr: *mut Export) -> i32 {
+    invoke(ptr, |e| {
+        e.script
+            .take()
+            .ok_or_else(|| fatal("missing discovery module"))?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_link_project(ptr: *mut Export, path: *const c_char) -> i32 {
+    invoke(ptr, |e| {
+        if e.lto.is_empty() || e.script.is_some() {
+            return Err(fatal("empty or incomplete LTO project"));
+        }
+        let c = Context::create();
+        let machine = e.machine.as_ref().unwrap();
+        let m = module(&c, machine, "godot-llvm.project");
+        for bitcode in e.lto.drain(..) {
+            m.link_in_module(Module::parse_bitcode_from_buffer(&bitcode, &c)?)?;
+        }
+        write_object(machine, &m, Path::new(&input(path)?), true)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_direct(
+    ptr: *mut Export,
+    dst: Address,
+    symbol: *const c_char,
+    base: u32,
+    method: u32,
+    script: u32,
+    args: *const Address,
+    n: u32,
+) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            let name = input(symbol)?;
+            let args = if n == 0 {
+                &[][..]
+            } else {
+                if args.is_null() {
+                    return Err(fatal("null direct arguments"));
+                }
+                // The input slice is valid only during this call.
+                unsafe { std::slice::from_raw_parts(args, n as usize) }
+            };
+            if let Some(native) = &mut fr.native {
+                native.direct(dst, &name, base, method, script, args)?;
+            }
+            fr.apply(|f| {
+                if script != u32::MAX {
+                    return unsupported("guarded instance dispatch");
+                }
+                f.start()?;
+                f.direct(dst, &name, args)
+            })
+        })
+    })
+}
+
+fn c_string(v: impl AsRef<str>) -> CString {
+    CString::new(v.as_ref().replace('\0', "?")).unwrap()
+}
+
+// All input strings are borrowed for one synchronous call and copied before use.
+fn input(ptr: *const c_char) -> Result<String> {
+    if ptr.is_null() {
+        return Err(fatal("null string"));
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map(String::from)
+        .map_err(fatal)
+}
+
+fn invoke(ptr: *mut Export, cb: impl FnOnce(&mut Export) -> Result<()>) -> i32 {
+    let Some(e) = (unsafe { ptr.as_mut() }) else {
+        return -1;
+    };
+    if e.failed {
+        return -1;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| cb(e)))
+        .unwrap_or_else(|_| Err(fatal("panic in godot_llvm")));
+    match result {
+        Ok(()) => 0,
+        Err(Error::Unsupported(reason)) => {
+            e.message = c_string(reason);
+            1
+        }
+        Err(Error::Fatal(reason)) => {
+            e.message = c_string(reason);
+            e.failed = true;
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_begin_export(
+    triple: *const c_char,
+    cpu: *const c_char,
+    features: *const c_char,
+    pic: u32,
+    release: u32,
+) -> *mut Export {
+    let mut e = Box::new(Export {
+        machine: None,
+        release: release != 0,
+        use_lto: false,
+        lto: vec![],
+        profile: Default::default(),
+        script: None,
+        message: CString::default(),
+        symbols: CString::default(),
+        line: 0,
+        failed: false,
+        uses_frame: false,
+    });
+    invoke(&mut *e, |e| {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
+        let triple = TargetTriple::create(&input(triple)?);
+        let target = Target::from_triple(&triple)?;
+        let level = if e.release {
+            OptimizationLevel::Default
+        } else {
+            OptimizationLevel::None
+        };
+        let reloc = if pic != 0 {
+            RelocMode::PIC
+        } else {
+            RelocMode::Static
+        };
+        e.machine = Some(
+            target
+                .create_target_machine(
+                    &triple,
+                    &input(cpu)?,
+                    &input(features)?,
+                    level,
+                    reloc,
+                    CodeModel::Default,
+                )
+                .ok_or_else(|| fatal("LLVM target machine creation failed"))?,
+        );
+        Ok(())
+    });
+    Box::into_raw(e)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_begin_script(ptr: *mut Export, name: *const c_char) -> i32 {
+    invoke(ptr, |e| {
+        if e.script.is_some() {
+            return Err(fatal("script already open"));
+        }
+        let name = input(name)?;
+        e.message = CString::default();
+        e.symbols = CString::default();
+        e.script = Some(OwnedScript::new(Context::create(), |c| Script {
+            module: module(c, e.machine.as_ref().unwrap(), &name),
+            stack: vec![],
+            symbols: vec![],
+        }));
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_begin_function(ptr: *mut Export, name: *const c_char, result: u32) -> i32 {
+    invoke(ptr, |e| {
+        let symbol = input(name)?;
+        if !symbol.starts_with("godot_llvm_fn_")
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(fatal("invalid native symbol"));
+        }
+        let machine = e.machine.as_ref().unwrap();
+        e.script
+            .as_mut()
+            .ok_or_else(|| fatal("no active script"))?
+            .with_dependent_mut(|c, s| {
+                // Both candidates consume live compiler events. Only the selected
+                // module is linked, so no event stream needs to be recorded.
+                let mut native =
+                    native::Native::new(c, module(c, machine, &symbol), symbol.clone())?;
+                native.inline = e.release && frame::bitcode(&native.module).is_some();
+                native.profile = e.profile.clone();
+                let f = match Function::new(c, module(c, machine, &symbol), symbol, result) {
+                    Ok(f) => Ok(f),
+                    Err(Error::Unsupported(r)) => Err(r),
+                    Err(err) => return Err(err),
+                };
+                s.stack.push(Frame {
+                    function: f,
+                    native: Some(native),
+                    line: 0,
+                });
+                Ok(())
+            })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_parameter(ptr: *mut Export, a: Address) -> i32 {
+    invoke(ptr, |e| e.frame(|fr| fr.apply(|f| f.parameter(a))))
+}
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_line(ptr: *mut Export, line: u32) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            if fr.function.is_ok() || fr.native.is_some() {
+                fr.line = line
+            }
+            Ok(())
+        })
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_reject(ptr: *mut Export, reason: *const c_char) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| fr.apply(|_| unsupported(input(reason)?)))
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_call_self(ptr: *mut Export, dst: Address, name: *const c_char) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            fr.apply(|f| {
+                f.start()?;
+                f.call_self(dst, &input(name)?)
+            })
+        })
+    })
+}
+
+// Both LLVM builders receive the same compiler callbacks synchronously.
+// Only the scalar specialization or the frame body is linked, never both.
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_uses_frame(ptr: *const Export) -> u32 {
+    unsafe { ptr.as_ref() }.is_some_and(|e| e.uses_frame).into()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_vm_only(ptr: *mut Export, reason: *const c_char) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            if fr.native.take().is_some() || fr.function.is_ok() {
+                fr.function = Err(input(reason)?);
+            }
+            Ok(())
+        })
+    })
+}
+
+#[repr(C)]
+struct AotCase {
+    key: i64,
+    arm: u32,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_switch(
+    ptr: *mut Export,
+    src: u32,
+    cases: *const AotCase,
+    count: u32,
+    arms: u32,
+    fallback: u32,
+) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            if let Some(f) = &mut fr.native {
+                if cases.is_null() || count == 0 || arms == 0 || arms > count.saturating_add(1) {
+                    return Err(fatal("invalid match table"));
+                }
+                // The editor keeps this array alive for the synchronous call.
+                let cases = unsafe { std::slice::from_raw_parts(cases, count as usize) };
+                f.integer_match(src, cases, arms, fallback)?;
+            }
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_control(ptr: *mut Export, action: *const c_char, dst: u32) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            if let Some(f) = &mut fr.native {
+                f.control(&input(action)?, dst)?;
+            }
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_emit(
+    ptr: *mut Export,
+    helper: *const c_char,
+    fixed: *const u32,
+    count: u32,
+    args: *const u32,
+    argc: i32,
+) -> i32 {
+    // The generator owns both arrays for the duration of this call. A
+    // negative argc distinguishes non-variadic helpers from a zero-arg call.
+    fn copy(ptr: *const u32, n: u32) -> Result<Vec<u32>> {
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        if ptr.is_null() {
+            return Err(fatal("null arguments"));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec())
+    }
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            if let Some(f) = &mut fr.native {
+                let args = (argc >= 0).then(|| copy(args, argc as u32)).transpose()?;
+                f.emit(&input(helper)?, &copy(fixed, count)?, args.as_deref())?;
+            }
+            Ok(())
+        })
+    })
+}
+
+macro_rules! event {
+    ($name:ident($($arg:ident:$t:ty),*) => $f:ident.$method:ident($($val:expr),*)) => {
+        #[unsafe(no_mangle)]
+        extern "C" fn $name(ptr:*mut Export,$($arg:$t),*)->i32{
+            invoke(ptr,|e|e.frame(|fr|fr.apply(|$f|{ $f.start()?; $f.$method($($val),*) })))
+        }
+    };
+}
+event!(godot_llvm_vector_constant(index:u32,tag:u32,x:f64,y:f64,z:f64,w:f64)=>f.vector_constant(index,tag,&[x,y,z,w]));
+event!(godot_llvm_component(vector:Address,lane:u32,scalar:Address,write:u32)=>f.component(vector,lane,scalar,write));
+event!(godot_llvm_for_list(list:Address)=>f.for_list(list));
+event!(godot_llvm_for_body(var:Address)=>f.for_body(var));
+event!(godot_llvm_declare(a:Address)=>f.declare(a));
+event!(godot_llvm_pop_temporary()=>f.pop());
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_constant(ptr: *mut Export, index: u32, tag: u32, bits: u64) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            if let Some(native) = &mut fr.native {
+                native.constant(index, tag, bits);
+            }
+            fr.apply(|f| {
+                f.start()?;
+                f.constant(index, tag, bits)
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_math(
+    ptr: *mut Export,
+    dst: Address,
+    name: *const c_char,
+    index: u32,
+    method: u32,
+    args: *const Address,
+    count: u32,
+) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            let name = input(name)?;
+            let args = if count == 0 {
+                &[][..]
+            } else {
+                if args.is_null() {
+                    return Err(fatal("null math arguments"));
+                }
+                // The editor keeps the argument array alive for this call.
+                unsafe { std::slice::from_raw_parts(args, count as usize) }
+            };
+            if let Some(native) = &mut fr.native {
+                native.math(dst, method != 0, &name, index, args)?;
+            }
+            fr.apply(|f| {
+                f.start()?;
+                f.math(dst, method != 0, &name, args)
+            })
+        })
+    })
+}
+event!(godot_llvm_assert(test:Address,message:u32,line:u32)=>f.assertion(test,message,line));
+event!(godot_llvm_assign(dst:Address,src:Address)=>f.assign(dst,src));
+event!(godot_llvm_zero(dst:Address)=>f.zero(dst));
+event!(godot_llvm_boolean(dst:Address,v:u32)=>f.boolean(dst,v!=0));
+event!(godot_llvm_unary(dst:Address,op:u32,a:Address)=>f.unary(dst,op,a));
+event!(godot_llvm_binary(dst:Address,op:u32,a:Address,b:Address)=>f.binary(dst,op,a,b));
+event!(godot_llvm_return_value(a:Address)=>f.return_value(a));
+event!(godot_llvm_if_begin(a:Address)=>f.if_begin(a));
+event!(godot_llvm_else_begin()=>f.else_begin());
+event!(godot_llvm_if_end()=>f.if_end());
+event!(godot_llvm_while_condition()=>f.while_condition());
+event!(godot_llvm_while_body(a:Address)=>f.while_body(a));
+event!(godot_llvm_while_end()=>f.while_end());
+event!(godot_llvm_loop_jump(again:u32)=>f.loop_jump(again!=0));
+event!(godot_llvm_logic_begin(a:Address,or:u32)=>f.logic_begin(a,or!=0));
+event!(godot_llvm_logic_right(a:Address)=>f.logic_right(a));
+event!(godot_llvm_logic_end(dst:Address)=>f.logic_end(dst));
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_finish_function(ptr: *mut Export) -> i32 {
+    invoke(ptr, Export::finish_function)
+}
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_finish_script(ptr: *mut Export, path: *const c_char) -> i32 {
+    invoke(ptr, |e| e.finish_script(&input(path)?))
+}
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_message(ptr: *const Export) -> *const c_char {
+    unsafe { ptr.as_ref() }.map_or(c"null export".as_ptr(), |e| e.message.as_ptr())
+}
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_error_line(ptr: *const Export) -> u32 {
+    unsafe { ptr.as_ref() }.map_or(0, |e| e.line)
+}
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_symbols(ptr: *const Export) -> *const c_char {
+    unsafe { ptr.as_ref() }.map_or(c"".as_ptr(), |e| e.symbols.as_ptr())
+}
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_end_export(ptr: *mut Export) {
+    if !ptr.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(ptr) })));
+    }
+}
+
+#[cfg(test)]
+mod tests;

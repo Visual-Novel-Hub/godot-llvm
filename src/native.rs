@@ -1,0 +1,1639 @@
+//! LLVM lowering for functions that use a Godot Variant stack. The only
+//! persistent data crossing suspension points is in that stack. The entry
+//! switch selects a continuation, including on repeated awaits in loops.
+use crate::{
+    AotCase, Result, fatal,
+    function::{self, Address, BOOL, FLOAT, INT},
+    math, profile,
+};
+use inkwell::{
+    IntPredicate,
+    basic_block::BasicBlock,
+    builder::Builder,
+    context::Context,
+    module::{Linkage, Module},
+    types::{BasicMetadataTypeEnum, BasicTypeEnum},
+    values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue},
+};
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
+};
+
+struct Lookup {
+    base: u32,
+    key: u32,
+    shape: u32,
+    // None is indexing. Methods carry the original operands for deopt.
+    method: Option<(u32, u32, Vec<u32>)>,
+}
+
+enum Operation {
+    Contains {
+        array: Vec<u32>,
+        items: Vec<u32>,
+    },
+    Lookup(Lookup),
+    Assign,
+    Component {
+        index: u32,
+        lane: u32,
+    },
+    Construct,
+    Direct {
+        symbol: String,
+        base: u32,
+        method: u32,
+        script: u32,
+    },
+    Binary(u32),
+    Unary(u32),
+    Builtin {
+        method: bool,
+        name: String,
+        index: u32,
+    },
+}
+
+struct Expression {
+    dst: u32,
+    tag: u32,
+    dynamic: bool,
+    op: Operation,
+    inputs: Vec<(u32, u32)>,
+}
+
+fn id(a: Address) -> u32 {
+    a.kind << 28 | a.index
+}
+
+fn binary_type(op: u32, left: u32, right: u32) -> Option<u32> {
+    if op == 8
+        && math::transform_width(left).is_some()
+        && right
+            == if left == math::TRANSFORM2D {
+                function::VECTOR2
+            } else {
+                function::VECTOR3
+            }
+    {
+        return Some(right);
+    }
+    let number = |t| matches!(t, INT | FLOAT);
+    if number(left) && number(right) {
+        let both = left == INT && right == INT;
+        return match op {
+            0..=5 => Some(BOOL),
+            6..=9 | 13 => Some(if both { INT } else { FLOAT }),
+            12 | 14..=18 if both => Some(INT),
+            _ => None,
+        };
+    }
+    if function::lanes(left).is_some()
+        && (left == right && matches!(op, 6..=9) || number(right) && matches!(op, 8 | 9))
+    {
+        Some(left)
+    } else if op == 8 && number(left) && function::lanes(right).is_some() {
+        Some(right)
+    } else {
+        None
+    }
+}
+
+// Typed locals are mirrored in the frame for diagnostics and resumption.
+// An SSA value is usable only on paths where its assignment was specialized.
+type Locals<'c> = std::collections::BTreeMap<(u32, u32), (BasicValueEnum<'c>, IntValue<'c>)>;
+
+enum Scope<'c> {
+    Branch(
+        Option<BasicBlock<'c>>,
+        BasicBlock<'c>,
+        Locals<'c>,
+        BasicBlock<'c>,
+    ),
+    Loop(BasicBlock<'c>, BasicBlock<'c>),
+    For(BasicBlock<'c>, BasicBlock<'c>, BasicBlock<'c>),
+    Logic(bool, BasicBlock<'c>),
+    Match(Vec<BasicBlock<'c>>, BasicBlock<'c>),
+}
+
+pub struct Native<'c> {
+    pub profile: std::rc::Rc<profile::Profile>,
+    pub inline: bool,
+    required: [Cell<u32>; 2],
+    limits: Option<[u32; 2]>,
+    branches: u32,
+    expressions: u32,
+    ctx: &'c Context,
+    pub module: Module<'c>,
+    pub symbol: String,
+    fun: FunctionValue<'c>,
+    b: Builder<'c>,
+    error: BasicBlock<'c>,
+    scopes: Vec<Scope<'c>>,
+    entries: Vec<(IntValue<'c>, BasicBlock<'c>)>,
+    status: Option<IntValue<'c>>,
+    locals: Locals<'c>,
+    // SROA promotes these private cells even across loop backedges.
+    // Allocate from the entry block, including uses before a loop's first
+    // assignment. Resume enters with all private tags invalid.
+    private: RefCell<BTreeMap<u32, PointerValue<'c>>>,
+    suspension: Vec<inkwell::values::InstructionValue<'c>>,
+    // Forward single-consumer temporaries and typed local assignments.
+    // A callback or suspension always terminates the current expression.
+    chain: Vec<Expression>,
+    // Source locations are restored in order on the diagnostic path.
+    lines: Vec<(usize, u32)>,
+    constants: HashMap<u32, (u32, BasicValueEnum<'c>)>,
+    frozen: HashMap<u32, (u32, PointerValue<'c>)>,
+    // Only the next operator may consume an anonymous array literal.
+    literal_array: Option<(Vec<u32>, Vec<u32>)>,
+}
+
+impl<'c> Native<'c> {
+    pub fn new(ctx: &'c Context, module: Module<'c>, symbol: String) -> Result<Self> {
+        let i = ctx.i32_type();
+        let ptr = ctx.ptr_type(Default::default());
+        let ft = i.fn_type(
+            &[ptr.into(), i.into(), ptr.into(), ptr.into(), ptr.into()],
+            false,
+        );
+        let fun = module.add_function(&symbol, ft, None);
+        ctx.append_basic_block(fun, "entry");
+        let error = ctx.append_basic_block(fun, "error");
+        let first = ctx.append_basic_block(fun, "start");
+        let b = ctx.create_builder();
+        b.position_at_end(error);
+        b.build_return(Some(&i.const_all_ones()))?;
+        b.position_at_end(first);
+        Ok(Self {
+            profile: Default::default(),
+            inline: false,
+            required: Default::default(),
+            limits: None,
+            branches: 0,
+            expressions: 0,
+            ctx,
+            module,
+            symbol,
+            fun,
+            b,
+            error,
+            scopes: vec![],
+            entries: vec![(i.const_zero(), first)],
+            status: None,
+            locals: Locals::new(),
+            private: Default::default(),
+            suspension: Vec::new(),
+            chain: Vec::new(),
+            lines: Vec::new(),
+            constants: HashMap::new(),
+            frozen: HashMap::new(),
+            literal_array: None,
+        })
+    }
+
+    fn int(&self, v: u32) -> IntValue<'c> {
+        self.ctx.i32_type().const_int(v.into(), false)
+    }
+    fn block(&self, name: &str) -> BasicBlock<'c> {
+        self.ctx.append_basic_block(self.fun, name)
+    }
+    fn at(&self, bb: BasicBlock<'c>) {
+        self.b.position_at_end(bb)
+    }
+    fn jump(&self, to: BasicBlock<'c>) -> Result<()> {
+        self.b.build_unconditional_branch(to)?;
+        Ok(())
+    }
+    fn test(&mut self, yes: BasicBlock<'c>, no: BasicBlock<'c>) -> Result<()> {
+        let value = self
+            .status
+            .take()
+            .ok_or_else(|| fatal("missing branch predicate"))?;
+        let flag = self
+            .b
+            .build_int_compare(IntPredicate::NE, value, self.int(0), "test")?;
+        let site = profile::site(&self.symbol, self.branches, true);
+        self.branches += 1;
+        if self.profile.generate {
+            let i = self.ctx.i32_type();
+            let name = "godot_llvm_profile_branch";
+            let fun = crate::llvm::function(
+                &self.module,
+                name,
+                self.ctx.void_type().fn_type(&[i.into(), i.into()], false),
+            )?;
+            self.b
+                .build_call(fun, &[self.int(site).into(), value.into()], "")?;
+        }
+        let branch = self.b.build_conditional_branch(flag, yes, no)?;
+        if let Some((yes, no)) = self.profile.weights(site) {
+            let weights = self.ctx.metadata_node(&[
+                self.ctx.metadata_string("branch_weights").into(),
+                self.int(yes).into(),
+                self.int(no).into(),
+            ]);
+            branch
+                .set_metadata(weights, self.ctx.get_kind_id("prof"))
+                .map_err(|_| fatal("invalid branch weights"))?;
+        }
+        Ok(())
+    }
+
+    pub fn constant(&mut self, index: u32, tag: u32, bits: u64) {
+        let v = match tag {
+            INT => self.ctx.i64_type().const_int(bits, false).into(),
+            FLOAT => crate::llvm::double(self.ctx, bits).into(),
+            _ => return,
+        };
+        self.constants
+            .insert(function::CONSTANT << 28 | index, (tag, v));
+    }
+
+    fn hint(&self, slot: u32, tag: u32) -> u32 {
+        if tag != 0 {
+            return tag;
+        }
+        if let Some(last) = self.chain.last()
+            && last.dst == slot
+        {
+            return last.tag;
+        }
+        // Untyped inputs such as delta are speculative. payload() always
+        // checks the actual tag before reading an unpacked value.
+        self.constants.get(&slot).map_or(FLOAT, |v| v.0)
+    }
+
+    pub fn direct(
+        &mut self,
+        dst: Address,
+        name: &str,
+        base: u32,
+        method: u32,
+        script: u32,
+        args: &[Address],
+    ) -> Result<()> {
+        self.enqueue(
+            Expression {
+                dst: id(dst),
+                tag: dst.ty,
+                dynamic: false,
+                inputs: args.iter().map(|&a| (id(a), a.ty)).collect(),
+                op: Operation::Direct {
+                    symbol: name.to_owned(),
+                    base,
+                    method,
+                    script,
+                },
+            },
+            dst.ty,
+        )
+    }
+
+    pub fn math(
+        &mut self,
+        dst: Address,
+        method: bool,
+        name: &str,
+        index: u32,
+        args: &[Address],
+    ) -> Result<()> {
+        let mut inputs = args
+            .iter()
+            .map(|&a| (id(a), self.hint(id(a), a.ty)))
+            .collect::<Vec<_>>();
+        // A dynamic target point normally has the same width as its receiver.
+        // read() guards the actual Variant before we use any vector lanes.
+        if method
+            && args.len() >= 2
+            && args[1].ty == 0
+            && function::lanes(inputs[0].1).is_some()
+            && matches!(
+                name,
+                "direction_to" | "dot" | "distance_to" | "distance_squared_to" | "move_toward"
+            )
+        {
+            inputs[1].1 = inputs[0].1;
+        }
+        let tags = inputs.iter().map(|a| a.1).collect::<Vec<_>>();
+        let tag = math::result(method, name, &tags);
+        self.enqueue(
+            Expression {
+                dst: id(dst),
+                dynamic: dst.ty == 0,
+                tag: tag.unwrap_or(0),
+                inputs,
+                op: Operation::Builtin {
+                    method,
+                    name: name.to_owned(),
+                    index,
+                },
+            },
+            dst.ty,
+        )
+    }
+
+    pub fn emit(&mut self, helper: &str, fixed: &[u32], operands: Option<&[u32]>) -> Result<()> {
+        if let Some((array, items)) = self.literal_array.take() {
+            if let ("math_binary", &[dst, 24, lhs, rhs, expected, left, right]) = (helper, fixed)
+                && rhs == array[0]
+                && lhs != rhs
+                && dst != rhs
+            {
+                // Preserve the expression numbering used by the training pass.
+                if left == 0 || right == 0 {
+                    self.expressions += 1;
+                }
+                self.call("reset", &[rhs, 0], None)?;
+                return self.enqueue(
+                    Expression {
+                        dst,
+                        tag: BOOL,
+                        dynamic: expected == 0,
+                        inputs: vec![(lhs, INT)],
+                        op: Operation::Contains { array, items },
+                    },
+                    expected,
+                );
+            }
+            self.call("container", &array, Some(&items))?;
+        }
+        match (helper, fixed) {
+            ("container", &[dst, 0, 0, 0, 0, 0, _, _])
+                if self.inline
+                    && !self.profile.generate
+                    && dst >> 28 == function::TEMPORARY
+                    && let Some(items) = operands
+                    && (1..=16).contains(&items.len())
+                    && items
+                        .iter()
+                        .all(|id| matches!(self.constants.get(id), Some((INT, _)))) =>
+            {
+                self.flush(false)?;
+                self.literal_array = Some((fixed.to_vec(), items.to_vec()));
+                Ok(())
+            }
+            ("frozen", &[slot]) => {
+                let base = function::CONSTANT << 28 | slot;
+                if self.inline && !self.frozen.contains_key(&base) {
+                    let (cap, bytes) = crate::dictionary::build(
+                        operands.ok_or_else(|| fatal("missing dictionary entries"))?,
+                    )?;
+                    let data = self.ctx.const_string(&bytes, false);
+                    let global = self
+                        .module
+                        .add_global(data.get_type(), None, "swiss.groups");
+                    global.set_constant(true);
+                    global.set_linkage(Linkage::Private);
+                    global.set_alignment(16);
+                    global.set_initializer(&data);
+                    self.frozen.insert(base, (cap, global.as_pointer_value()));
+                }
+                Ok(())
+            }
+            ("dict_get", &[dst, base, key, shape])
+                if self.inline
+                    && dst >> 28 == function::TEMPORARY
+                    && (self.frozen.contains_key(&base)
+                        || matches!(shape & 255, INT | FLOAT | 5 | 9 | 12)) =>
+            {
+                self.flush(false)?;
+                let tag = if self.frozen.contains_key(&base) {
+                    INT
+                } else {
+                    shape & 255
+                };
+                self.enqueue(
+                    Expression {
+                        dst,
+                        dynamic: true,
+                        tag,
+                        op: Operation::Lookup(Lookup {
+                            base,
+                            key,
+                            shape,
+                            method: None,
+                        }),
+                        inputs: vec![],
+                    },
+                    tag,
+                )
+            }
+            ("dict_method", &[dst, base, op @ (1 | 2), name, shape])
+                if self.frozen.contains_key(&base) && dst >> 28 == function::TEMPORARY =>
+            {
+                self.flush(false)?;
+                let ids = operands.ok_or_else(|| fatal("missing dictionary key"))?;
+                let key = *ids.first().ok_or_else(|| fatal("missing dictionary key"))?;
+                let tag = if op == 1 { BOOL } else { INT };
+                self.enqueue(
+                    Expression {
+                        dst,
+                        dynamic: op == 2,
+                        tag,
+                        op: Operation::Lookup(Lookup {
+                            base,
+                            key,
+                            shape,
+                            method: Some((op, name, ids.to_vec())),
+                        }),
+                        inputs: vec![],
+                    },
+                    tag,
+                )
+            }
+            ("layout", &[temps, size]) => {
+                self.limits = Some([
+                    temps,
+                    size.checked_sub(temps)
+                        .ok_or_else(|| fatal("invalid temporary base"))?,
+                ]);
+                Ok(())
+            }
+            ("line", &[line])
+                if self
+                    .chain
+                    .last()
+                    .is_some_and(|e| matches!(e.op, Operation::Assign)) =>
+            {
+                self.lines.push((self.chain.len(), line));
+                Ok(())
+            }
+            ("typed_assign", &[dst, src, tag]) => {
+                if (matches!(tag, INT | FLOAT) || function::lanes(tag).is_some())
+                    && ((self.inline
+                        && dst >> 28 == function::LOCAL
+                        && matches!(
+                            src >> 28,
+                            function::PARAMETER | function::CONSTANT | function::LOCAL
+                        ))
+                        || self
+                            .chain
+                            .last()
+                            .is_some_and(|e| e.dst == src && e.tag == tag))
+                {
+                    return self.enqueue(
+                        Expression {
+                            dst,
+                            tag,
+                            dynamic: false,
+                            op: Operation::Assign,
+                            inputs: vec![(src, tag)],
+                        },
+                        tag,
+                    );
+                }
+                self.flush(false)?;
+                self.call("assign", &[dst, src, 0], None)
+            }
+            ("component", &[dst, src, index, tag, lane])
+                if function::lanes(tag).is_some_and(|n| lane < n) =>
+            {
+                self.enqueue(
+                    Expression {
+                        dst,
+                        tag: FLOAT,
+                        dynamic: false,
+                        op: Operation::Component { index, lane },
+                        inputs: vec![(src, tag)],
+                    },
+                    FLOAT,
+                )
+            }
+            ("component", &[dst, src, index, _, _]) => {
+                self.flush(false)?;
+                self.call("get_named", &[dst, src, index], None)
+            }
+            ("vector_init", &[dst, tag, tags]) => {
+                let ids = operands.ok_or_else(|| fatal("missing constructor args"))?;
+                if ids.len() > 4 {
+                    return Err(fatal("invalid vector arguments"));
+                }
+                let inputs = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &slot)| (slot, self.hint(slot, (tags >> (8 * i)) & 255)))
+                    .collect::<Vec<_>>();
+                if (ids.is_empty() || function::lanes(tag) == Some(ids.len() as u32))
+                    && inputs.iter().all(|&(_, t)| matches!(t, INT | FLOAT))
+                {
+                    self.enqueue(
+                        Expression {
+                            dst,
+                            tag,
+                            dynamic: false,
+                            op: Operation::Construct,
+                            inputs,
+                        },
+                        tag,
+                    )
+                } else {
+                    self.flush(false)?;
+                    self.call("construct", &[dst, tag], operands)
+                }
+            }
+            ("math_binary", &[dst, op, lhs, rhs, expected, left, right]) => {
+                let mut hints = (self.hint(lhs, left), self.hint(rhs, right));
+                if left == 0 || right == 0 {
+                    let site = profile::site(&self.symbol, self.expressions, false);
+                    self.expressions += 1;
+                    if self.profile.generate {
+                        self.flush(false)?;
+                        self.call("profile_tags", &[site, lhs, rhs], None)?;
+                    }
+                    if let Some((a, b)) = self.profile.tags(site) {
+                        if left == 0 {
+                            hints.0 = a;
+                        }
+                        if right == 0 {
+                            hints.1 = b;
+                        }
+                    }
+                }
+                let (l, r) = hints;
+                let tag = binary_type(op, l, r).unwrap_or(0);
+                self.enqueue(
+                    Expression {
+                        dst,
+                        dynamic: expected == 0,
+                        tag,
+                        op: Operation::Binary(op),
+                        inputs: vec![(lhs, l), (rhs, r)],
+                    },
+                    expected,
+                )
+            }
+            ("math_unary", &[dst, op, source, expected, input]) => {
+                let t = self.hint(source, input);
+                let tag = match (op, t) {
+                    (10 | 11, INT | FLOAT) | (19, INT) => t,
+                    (10, _) if function::lanes(t).is_some() => t,
+                    _ => 0,
+                };
+                self.enqueue(
+                    Expression {
+                        dst,
+                        dynamic: expected == 0,
+                        tag,
+                        op: Operation::Unary(op),
+                        inputs: vec![(source, t)],
+                    },
+                    expected,
+                )
+            }
+            ("truth", &[src])
+                if self.chain.last().is_some_and(|e| {
+                    e.dst == src && e.tag == BOOL && src >> 28 == function::TEMPORARY
+                }) =>
+            {
+                self.flush(true)
+            }
+            _ => {
+                self.flush(false)?;
+                self.call(helper, fixed, operands)
+            }
+        }
+    }
+
+    fn enqueue(&mut self, e: Expression, expected: u32) -> Result<()> {
+        let eligible =
+            e.tag != 0 && (expected == 0 || expected == e.tag) && matches!(e.dst >> 28, 2 | 4..=6);
+        if self.literal_array.is_some()
+            || !eligible
+            || self
+                .chain
+                .last()
+                .is_some_and(|prev| !e.inputs.contains(&(prev.dst, prev.tag)))
+        {
+            self.flush(false)?;
+        }
+        if !eligible {
+            return self.fallback(&e);
+        }
+        let local = matches!(e.op, Operation::Assign)
+            && e.dst >> 28 == function::LOCAL
+            && self.chain.len() < 24;
+        let commit = e.dst >> 28 != function::TEMPORARY && !local;
+        self.chain.push(e);
+        if commit {
+            self.flush(false)?;
+        }
+        Ok(())
+    }
+
+    fn fallback(&mut self, e: &Expression) -> Result<()> {
+        let ids = e.inputs.iter().map(|i| i.0).collect::<Vec<_>>();
+        match &e.op {
+            Operation::Contains { array, items } => {
+                self.call("container", array, Some(items))?;
+                self.call("binary", &[e.dst, 24, ids[0], array[0]], None)
+            }
+            Operation::Lookup(q) => {
+                if let Some((op, name, ids)) = &q.method {
+                    self.call(
+                        "dict_method",
+                        &[e.dst, q.base, *op, *name, q.shape],
+                        Some(ids),
+                    )
+                } else {
+                    self.call("dict_get", &[e.dst, q.base, q.key, q.shape], None)
+                }
+            }
+            Operation::Assign => self.call("assign", &[e.dst, ids[0], 0], None),
+            Operation::Component { index, .. } => {
+                self.call("get_named", &[e.dst, ids[0], *index], None)
+            }
+            Operation::Construct => self.call("construct", &[e.dst, e.tag], Some(&ids)),
+            Operation::Direct { base, method, .. } => {
+                self.call("call", &[e.dst, *base, *method], Some(&ids))
+            }
+            Operation::Binary(op) => self.call("binary", &[e.dst, *op, ids[0], ids[1]], None),
+            Operation::Unary(op) => self.call("unary", &[e.dst, *op, ids[0]], None),
+            Operation::Builtin {
+                method: true,
+                index,
+                ..
+            } => self.call("call", &[e.dst, ids[0], *index], Some(&ids[1..])),
+            Operation::Builtin {
+                method: false,
+                index,
+                ..
+            } => self.call("utility", &[e.dst, *index], Some(&ids)),
+        }
+    }
+
+    fn base(&self, address: u32) -> Option<PointerValue<'c>> {
+        if !self.inline {
+            return None;
+        }
+        let param = match address >> 28 {
+            function::PARAMETER | function::LOCAL => 2,
+            function::TEMPORARY => 3,
+            _ => return None,
+        };
+        let required = &self.required[(param - 2) as usize];
+        required.set(required.get().max((address & 0x0fff_ffff) + 1));
+        Some(self.fun.get_nth_param(param).unwrap().into_pointer_value())
+    }
+
+    fn private_slot(&self, id: u32) -> Result<Option<PointerValue<'c>>> {
+        if !self.inline || id >> 28 != function::LOCAL {
+            return Ok(None);
+        }
+        let mut slots = self.private.borrow_mut();
+        if let Some(&v) = slots.get(&id) {
+            return Ok(Some(v));
+        }
+        let entry = self.fun.get_first_basic_block().unwrap();
+        let init = self.ctx.create_builder();
+        init.position_at_end(entry);
+        let ptr = init.build_alloca(self.ctx.i64_type().array_type(3), "local.slot")?;
+        init.build_store(ptr, self.ctx.i64_type().array_type(3).const_zero())?;
+        slots.insert(id, ptr);
+        Ok(Some(ptr))
+    }
+
+    fn publish(&self, id: u32) -> Result<()> {
+        let Some(local) = self.private_slot(id)? else {
+            return Ok(());
+        };
+        let ptr = self.ctx.ptr_type(Default::default());
+        let name = "godot_llvm_inline_publish";
+        let fun = crate::llvm::function(
+            &self.module,
+            name,
+            self.ctx
+                .void_type()
+                .fn_type(&[ptr.into(), self.ctx.i32_type().into(), ptr.into()], false),
+        )?;
+        let base = self.base(id).unwrap();
+        self.b.build_call(
+            fun,
+            &[base.into(), self.int(id & 0x0fff_ffff).into(), local.into()],
+            "",
+        )?;
+        Ok(())
+    }
+
+    fn payload(
+        &self,
+        id: u32,
+        tag: u32,
+        slow: BasicBlock<'c>,
+        output: bool,
+    ) -> Result<PointerValue<'c>> {
+        let p = self.ctx.ptr_type(Default::default());
+        let i = self.ctx.i32_type();
+        let inline = self
+            .base(id)
+            .filter(|_| matches!(tag & 255, 0..=3 | 5 | 9 | 12));
+        let (name, args): (_, Vec<BasicMetadataValueEnum>) = if let Some(base) = inline {
+            (
+                "godot_llvm_inline_payload",
+                vec![
+                    base.into(),
+                    self.int(id & 0x0fff_ffff).into(),
+                    self.int(tag).into(),
+                    self.int(output.into()).into(),
+                    self.private_slot(id)?
+                        .unwrap_or_else(|| p.const_null())
+                        .into(),
+                ],
+            )
+        } else {
+            (
+                if output {
+                    "godot_llvm_rt_output"
+                } else {
+                    "godot_llvm_rt_payload"
+                },
+                vec![
+                    self.fun.get_first_param().unwrap().into(),
+                    self.int(id).into(),
+                    self.int(tag).into(),
+                ],
+            )
+        };
+        let mut params = vec![p.into(), i.into(), i.into()];
+        if inline.is_some() {
+            params.push(i.into());
+            params.push(p.into());
+        }
+        let reader = crate::llvm::function(&self.module, name, p.fn_type(&params, false))?;
+        let ptr = self
+            .b
+            .build_call(reader, &args, "payload")?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_pointer_value();
+        let ok = self.b.build_is_not_null(ptr, "typed")?;
+        let next = self.block("typed");
+        self.b.build_conditional_branch(ok, next, slow)?;
+        self.at(next);
+        Ok(ptr)
+    }
+
+    fn read(&self, id: u32, tag: u32, slow: BasicBlock<'c>) -> Result<BasicValueEnum<'c>> {
+        if let Some(&(t, value)) = self.constants.get(&id)
+            && t == tag
+        {
+            return Ok(value);
+        }
+        if let Some(&(value, valid)) = self.locals.get(&(id, tag)) {
+            let cached = self.block("cached");
+            self.b.build_conditional_branch(valid, cached, slow)?;
+            self.at(cached);
+            return Ok(value);
+        }
+        let ptr = self.payload(id, tag, slow, false)?;
+        self.load_numeric(ptr, tag)
+    }
+
+    fn lookup(&self, query: &Lookup, tag: u32, slow: BasicBlock<'c>) -> Result<BasicValueEnum<'c>> {
+        let p = self.ctx.ptr_type(Default::default());
+        let i = self.ctx.i32_type();
+        let data = if let Some(&(capacity, table)) = self.frozen.get(&query.base) {
+            let key = self.read(query.key, INT, slow)?;
+            let name = "godot_llvm_inline_lookup";
+            let callee = crate::llvm::function(
+                &self.module,
+                name,
+                p.fn_type(&[p.into(), i.into(), self.ctx.i64_type().into()], false),
+            )?;
+            let hit = self
+                .b
+                .build_call(
+                    callee,
+                    &[table.into(), self.int(capacity).into(), key.into()],
+                    "bucket",
+                )?
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_pointer_value();
+            if let Some((op, _, args)) = &query.method {
+                if *op == 1 {
+                    return Ok(self.b.build_is_not_null(hit, "present")?.into());
+                }
+                if let Some(&fallback) = args.get(1) {
+                    let default = self.read(fallback, INT, slow)?;
+                    let present = self.b.build_is_not_null(hit, "present")?;
+                    let safe = self
+                        .b
+                        .build_select(present, hit, table, "nonnull")?
+                        .into_pointer_value();
+                    let found = self.load_numeric(safe, INT)?;
+                    return Ok(self.b.build_select(present, found, default, "value")?);
+                }
+            }
+            hit
+        } else {
+            // The helper performs exactly one lookup. No call or write can
+            // intervene before the resulting payload has been loaded.
+            self.publish(query.key)?;
+            self.publish(query.base)?;
+            let name = "godot_llvm_rt_dict_payload";
+            let callee = crate::llvm::function(
+                &self.module,
+                name,
+                p.fn_type(&[p.into(), i.into(), i.into(), i.into()], false),
+            )?;
+            self.b
+                .build_call(
+                    callee,
+                    &[
+                        self.fun.get_first_param().unwrap().into(),
+                        self.int(query.base).into(),
+                        self.int(query.key).into(),
+                        self.int(query.shape).into(),
+                    ],
+                    "item",
+                )?
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_pointer_value()
+        };
+        let ok = self.b.build_is_not_null(data, "present")?;
+        let next = self.block("found");
+        self.b.build_conditional_branch(ok, next, slow)?;
+        self.at(next);
+        self.load_numeric(data, tag)
+    }
+
+    fn load_numeric(&self, ptr: PointerValue<'c>, tag: u32) -> Result<BasicValueEnum<'c>> {
+        let ty: BasicTypeEnum = match tag {
+            INT => self.ctx.i64_type().into(),
+            FLOAT => self.ctx.f64_type().into(),
+            _ => self
+                .ctx
+                .f32_type()
+                .vec_type(
+                    function::lanes(tag)
+                        .or_else(|| math::transform_width(tag))
+                        .ok_or_else(|| fatal("invalid math tag"))?,
+                )
+                .into(),
+        };
+        let value = self.b.build_load(ty, ptr, "operand")?;
+        if let BasicValueEnum::VectorValue(v) = value {
+            v.as_instruction()
+                .unwrap()
+                .set_alignment(4)
+                .map_err(fatal)?;
+        }
+        Ok(value)
+    }
+
+    // Bound code growth to short dynamic arithmetic chains. The primary
+    // (possibly profile-selected) pair has already been tried. Dispatch
+    // remaining common pairs by the actual tags, then use ordinary Godot
+    // evaluation on a miss. No copy of the dynamic tail per specialization.
+    fn alternatives(&mut self, chain: &[Expression], done: BasicBlock<'c>) -> Result<()> {
+        use function::{VECTOR2, VECTOR3, VECTOR4};
+        if !(2..=4).contains(&chain.len())
+            || !chain.iter().all(|e| {
+                e.dynamic
+                    && e.dst >> 28 == function::TEMPORARY
+                    && matches!(e.op, Operation::Binary(6..=9))
+            })
+        {
+            return Ok(());
+        }
+        let first = &chain[0];
+        let fallback = self.block("generic");
+        for e in &chain[..chain.len() - 1] {
+            self.payload(e.dst, 0, fallback, false)?;
+        }
+        self.call("pair", &[first.inputs[0].0, first.inputs[1].0], None)?;
+        let dispatch = self.b.get_insert_block().unwrap();
+        let key = self.status.take().unwrap();
+        let mut cases = Vec::new();
+        for (x, y) in [
+            (INT, INT),
+            (FLOAT, INT),
+            (INT, FLOAT),
+            (FLOAT, FLOAT),
+            (VECTOR2, VECTOR2),
+            (VECTOR3, VECTOR3),
+            (VECTOR4, VECTOR4),
+        ] {
+            if (x, y) == (first.inputs[0].1, first.inputs[1].1) {
+                continue;
+            }
+            let mut types = Vec::new();
+            for (i, e) in chain.iter().enumerate() {
+                let Operation::Binary(op) = e.op else {
+                    unreachable!()
+                };
+                let inputs = if i == 0 {
+                    [x, y]
+                } else {
+                    let tag = |j: usize| {
+                        if e.inputs[j].0 == chain[i - 1].dst {
+                            types[i - 1]
+                        } else {
+                            e.inputs[j].1
+                        }
+                    };
+                    [tag(0), tag(1)]
+                };
+                if !inputs
+                    .iter()
+                    .all(|&t| matches!(t, INT | FLOAT | VECTOR2 | VECTOR3 | VECTOR4))
+                {
+                    break;
+                }
+                let Some(t) = binary_type(op, inputs[0], inputs[1]) else {
+                    break;
+                };
+                types.push(t);
+            }
+            if types.len() != chain.len() {
+                continue;
+            }
+            let block = self.block("pair");
+            cases.push((self.int((x << 8) | y), block));
+            self.at(block);
+            let mut prev = None;
+            for (i, e) in chain.iter().enumerate() {
+                let Operation::Binary(op) = e.op else {
+                    unreachable!()
+                };
+                let operand = |j: usize| {
+                    let (id, tag) = e.inputs[j];
+                    if let Some((slot, v)) = prev
+                        && id == slot
+                    {
+                        return Ok(v);
+                    }
+                    self.read(id, if i == 0 { [x, y][j] } else { tag }, fallback)
+                };
+                let math = math::Math::new(self.ctx, &self.b, &self.module);
+                prev = Some((
+                    e.dst,
+                    math.binary(types[i], op, operand(0)?, operand(1)?, Some(fallback))?,
+                ));
+            }
+            let (dst, value) = prev.unwrap();
+            let out = self.payload(dst, *types.last().unwrap(), fallback, true)?;
+            self.b
+                .build_store(out, value)?
+                .set_alignment(4)
+                .map_err(fatal)?;
+            self.jump(done)?;
+        }
+        self.at(dispatch);
+        self.b.build_switch(key, fallback, &cases)?;
+        self.at(fallback);
+        Ok(())
+    }
+
+    fn flush(&mut self, branch: bool) -> Result<()> {
+        if let Some((array, items)) = self.literal_array.take() {
+            self.call("container", &array, Some(&items))?;
+        }
+        let chain = std::mem::take(&mut self.chain);
+        let lines = std::mem::take(&mut self.lines);
+        let Some(last) = chain.last() else {
+            return Ok(());
+        };
+        // Isolated cheap operators cost less as a single runtime call.
+        if chain.len() == 1
+            && !branch
+            && matches!(last.op, Operation::Unary(_) | Operation::Binary(0..=8 | 16..=18))
+            && math::transform_width(last.inputs[0].1).is_none()
+        {
+            return self.fallback(last);
+        }
+        let slow = self.block("dynamic");
+        let done = self.block("math.end");
+
+        let mut values = HashMap::new();
+        let mut writes = Vec::new();
+        for (i, e) in chain.iter().enumerate() {
+            if matches!(e.op, Operation::Assign) && i + 1 < chain.len() {
+                // Deferred writes may only target scalar or vector locals.
+                // Preflight them before modifying any externally visible slot.
+                self.payload(e.dst, e.tag | 0x100, slow, false)?;
+                if !writes.contains(&(e.dst, e.tag)) {
+                    writes.push((e.dst, e.tag));
+                }
+            }
+            if e.dynamic && (i + 1 < chain.len() || branch) {
+                self.payload(e.dst, 0, slow, false)?;
+            }
+            if let Operation::Direct { base, script, .. } = &e.op
+                && *script != u32::MAX
+            {
+                self.call("exact_script", &[*base, *script], None)?;
+                let checked = self.block("receiver");
+                self.test(checked, slow)?;
+                self.at(checked);
+            }
+            let mut args = Vec::new();
+            for &(slot, tag) in &e.inputs {
+                let key = (slot, tag);
+                let v = if let Some(&v) = values.get(&key) {
+                    v
+                } else {
+                    let v = self.read(slot, tag, slow)?;
+                    values.insert(key, v);
+                    v
+                };
+                args.push(v);
+            }
+            let math = math::Math::new(self.ctx, &self.b, &self.module);
+            let out = match &e.op {
+                Operation::Contains { items, .. } => {
+                    let mut found = self.ctx.bool_type().const_zero();
+                    for item in items {
+                        let hit = self.b.build_int_compare(
+                            IntPredicate::EQ,
+                            args[0].into_int_value(),
+                            self.constants[item].1.into_int_value(),
+                            "contains",
+                        )?;
+                        found = self.b.build_or(found, hit, "any")?;
+                    }
+                    found.into()
+                }
+                Operation::Lookup(query) => self.lookup(query, e.tag, slow)?,
+                Operation::Assign => args[0],
+                Operation::Component { lane, .. } => {
+                    let value = self
+                        .b
+                        .build_extract_element(
+                            args[0].into_vector_value(),
+                            self.int(*lane),
+                            "component",
+                        )?
+                        .into_float_value();
+                    self.b
+                        .build_float_ext(value, self.ctx.f64_type(), "scalar")?
+                        .into()
+                }
+                Operation::Construct => {
+                    let n = function::lanes(e.tag).unwrap();
+                    let mut v = self.ctx.f32_type().vec_type(n).const_zero();
+                    for (i, &arg) in args.iter().enumerate() {
+                        let x = function::real(self.ctx, &self.b, arg)?;
+                        v = self
+                            .b
+                            .build_insert_element(v, x, self.int(i as u32), "coordinate")?;
+                    }
+                    v.into()
+                }
+                Operation::Direct { symbol, .. } => {
+                    function::call_leaf(self.ctx, &self.module, &self.b, symbol, e.tag, &args)?
+                }
+
+                Operation::Binary(8) if math::transform_width(e.inputs[0].1).is_some() => {
+                    math.transform(args[0], args[1])?
+                }
+                Operation::Binary(op) => math.binary(e.tag, *op, args[0], args[1], Some(slow))?,
+                Operation::Unary(op) => math.unary(*op, e.tag, args[0])?,
+                Operation::Builtin {
+                    method: true, name, ..
+                } => math.vector(name, &args)?,
+                Operation::Builtin {
+                    method: false,
+                    name,
+                    ..
+                } => math.utility(name, &args)?,
+            };
+            values.insert((e.dst, e.tag), out);
+        }
+
+        // No callback can invalidate the preflighted locals between
+        // checking the last destination and committing those locals.
+        let mut value = values[&(last.dst, last.tag)];
+        let predicate = if branch {
+            Some(self.b.build_int_z_extend(
+                value.into_int_value(),
+                self.ctx.i32_type(),
+                "predicate",
+            )?)
+        } else {
+            let out = self.payload(last.dst, last.tag, slow, true)?;
+            if last.tag == BOOL {
+                value = self
+                    .b
+                    .build_int_z_extend(value.into_int_value(), self.ctx.i8_type(), "bool")?
+                    .into();
+            }
+            self.b
+                .build_store(out, value)?
+                .set_alignment(if last.tag == BOOL { 1 } else { 4 })
+                .map_err(fatal)?;
+            None
+        };
+        for key in writes {
+            if key != (last.dst, last.tag) {
+                let out = self.payload(key.0, key.1, self.error, true)?;
+                self.b
+                    .build_store(out, values[&key])?
+                    .set_alignment(4)
+                    .map_err(fatal)?;
+            }
+        }
+        if let Some(&(_, line)) = lines.last() {
+            self.call("line", &[line], None)?;
+        }
+        let fast_block = self.b.get_insert_block().unwrap();
+        self.jump(done)?;
+        self.at(slow);
+        let mut before = std::mem::take(&mut self.locals);
+        if !branch {
+            self.alternatives(&chain, done)?;
+        }
+        let mut locations = lines.into_iter().peekable();
+        for (i, e) in chain.iter().enumerate() {
+            while let Some((_, line)) = locations.next_if(|&(at, _)| at == i) {
+                self.call("line", &[line], None)?;
+            }
+            self.fallback(e)?;
+        }
+        for (_, line) in locations {
+            self.call("line", &[line], None)?;
+        }
+        if branch {
+            self.call("truth", &[last.dst], None)?;
+        }
+        let slow_block = self.b.get_insert_block().unwrap();
+        self.jump(done)?;
+        self.at(done);
+        for e in &chain {
+            if e.dst >> 28 != function::LOCAL {
+                continue;
+            }
+            before.retain(|&(slot, _), _| slot != e.dst);
+            if !matches!(e.op, Operation::Assign) {
+                continue;
+            }
+            let key = (e.dst, e.tag);
+            let value = values[&key];
+            let cached = self.b.build_phi(value.get_type(), "local")?;
+            cached.add_incoming(&[
+                (&value, fast_block),
+                (&value.get_type().const_zero(), slow_block),
+            ]);
+            let valid = self.b.build_phi(self.ctx.bool_type(), "available")?;
+            valid.add_incoming(&[
+                (&self.ctx.bool_type().const_int(1, false), fast_block),
+                (&self.ctx.bool_type().const_zero(), slow_block),
+            ]);
+            before.insert(
+                key,
+                (
+                    cached.as_basic_value(),
+                    valid.as_basic_value().into_int_value(),
+                ),
+            );
+        }
+        self.locals = before;
+        self.status = if let Some(flag) = predicate {
+            let phi = self.b.build_phi(self.ctx.i32_type(), "condition")?;
+            phi.add_incoming(&[(&flag, fast_block), (&self.status.unwrap(), slow_block)]);
+            Some(phi.as_basic_value().into_int_value())
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    // Each operation becomes a direct call with its own C prototype. Variadic
+    // Godot calls use a private constant array of operand addresses.
+    fn call(&mut self, helper: &str, fixed: &[u32], operands: Option<&[u32]>) -> Result<()> {
+        if !matches!(helper, "line" | "truth" | "profile_tags" | "exact_script") {
+            self.locals.clear();
+        }
+        if self.inline && helper != "line" {
+            // Calls read or replace exactly the slots in the ABI operands.
+            // Iterator and range counters also use adjacent hidden locals.
+            let skip = usize::from(helper == "profile_tags");
+            for &id in fixed[skip..].iter().chain(operands.unwrap_or_default()) {
+                self.publish(id)?;
+            }
+            if matches!(helper, "iterate" | "range") {
+                self.publish(fixed[0] + 1)?;
+                if helper == "range" {
+                    self.publish(fixed[0] + 2)?;
+                    self.publish(fixed[0] + 3)?;
+                }
+            }
+        }
+        let mut args: Vec<BasicMetadataValueEnum> =
+            vec![self.fun.get_first_param().unwrap().into()];
+        let mut inline = false;
+        match (helper, fixed) {
+            ("line", &[line]) if self.inline => {
+                let ptr = self.fun.get_nth_param(4).unwrap().into_pointer_value();
+                self.b.build_store(ptr, self.int(line))?;
+                return Ok(());
+            }
+            ("assign", &[dst, src, _]) => {
+                if let (Some(a), Some(b)) = (self.base(dst), self.base(src)) {
+                    args.extend([BasicMetadataValueEnum::from(a), b.into()]);
+                    inline = true;
+                }
+            }
+            ("reset", &[dst, _]) | ("truth", &[dst]) => {
+                if let Some(a) = self.base(dst) {
+                    args.push(a.into());
+                    inline = true;
+                }
+            }
+            _ => {}
+        }
+        args.extend(
+            fixed
+                .iter()
+                .map(|&v| BasicMetadataValueEnum::from(self.int(v))),
+        );
+        if let Some(ids) = operands {
+            let ptr = if ids.is_empty() {
+                self.ctx.ptr_type(Default::default()).const_null()
+            } else {
+                let values = ids.iter().map(|&v| self.int(v)).collect::<Vec<_>>();
+                let array = self.ctx.i32_type().const_array(&values);
+                let global = self.module.add_global(array.get_type(), None, "args");
+                global.set_linkage(Linkage::Private);
+                global.set_constant(true);
+                global.set_initializer(&array);
+                global.as_pointer_value()
+            };
+            args.push(ptr.into());
+            args.push(self.int(ids.len() as u32).into());
+        }
+        let types: Vec<BasicMetadataTypeEnum> = args
+            .iter()
+            .map(|arg| match arg {
+                BasicMetadataValueEnum::PointerValue(p) => p.get_type().into(),
+                BasicMetadataValueEnum::IntValue(i) => i.get_type().into(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let symbol = if inline {
+            format!("godot_llvm_inline_{helper}")
+        } else {
+            format!("godot_llvm_rt_{helper}")
+        };
+        let ty = self.ctx.i32_type().fn_type(&types, false);
+        let callee = crate::llvm::function(&self.module, &symbol, ty)?;
+        let status = self
+            .b
+            .build_call(callee, &args, "status")?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        if helper == "await" && self.inline {
+            use inkwell::values::BasicValue;
+            self.suspension.push(status.as_instruction_value().unwrap());
+        }
+        // The source location setter is infallible. Keep the write for
+        // diagnostics without branching to the error exit at every line.
+        if helper == "line" {
+            return Ok(());
+        }
+        let ok = self
+            .b
+            .build_int_compare(IntPredicate::SGE, status, self.int(0), "ok")?;
+        let next = self.block("next");
+        self.b.build_conditional_branch(ok, next, self.error)?;
+        self.at(next);
+        self.status = Some(status);
+        Ok(())
+    }
+
+    // A compact consecutive range can directly index a constant table of
+    // block addresses. Leave small and sparse switches to target lowering.
+    pub fn integer_match(
+        &mut self,
+        src: u32,
+        cases: &[AotCase],
+        arms: u32,
+        fallback: u32,
+    ) -> Result<()> {
+        self.flush(false)?;
+        self.locals.clear();
+        let exit = self.block("match.end");
+        let blocks: Vec<_> = (0..arms).map(|_| self.block("case")).collect();
+        let arm = |i: u32| {
+            blocks
+                .get(i as usize)
+                .copied()
+                .ok_or_else(|| fatal("invalid case index"))
+        };
+        let default = if fallback == arms {
+            exit
+        } else {
+            arm(fallback)?
+        };
+        let ty = self.ctx.i64_type();
+        let mut keys = std::collections::HashSet::new();
+        let mut labels = Vec::with_capacity(cases.len());
+        for case in cases {
+            if case.arm == fallback {
+                return Err(fatal("case targets the default arm"));
+            }
+            if !keys.insert(case.key) {
+                return Err(fatal("duplicate match key"));
+            }
+            labels.push((ty.const_int(case.key as u64, false), arm(case.arm)?));
+        }
+        // Non-integers go to the default, including floats equal to a key.
+        // Choose an unused value without reserving any part of the i64 domain.
+        let mut miss = i64::MIN;
+        while keys.contains(&miss) {
+            miss += 1;
+        }
+        let ptr = self.ctx.ptr_type(Default::default());
+        let signature = ty.fn_type(&[ptr.into(), self.ctx.i32_type().into(), ty.into()], false);
+        self.publish(src)?;
+        let name = "godot_llvm_rt_match_int";
+        let reader = crate::llvm::function(&self.module, name, signature)?;
+        let args = [
+            self.fun.get_first_param().unwrap().into(),
+            self.int(src).into(),
+            ty.const_int(miss as u64, false).into(),
+        ];
+        let value = self
+            .b
+            .build_call(reader, &args, "key")?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        let minimum = *keys.iter().min().ok_or_else(|| fatal("empty match"))?;
+        let maximum = *keys.iter().max().unwrap();
+        if cases.len() >= 4 && maximum.abs_diff(minimum) == cases.len() as u64 - 1 {
+            let mut sorted = cases.iter().collect::<Vec<_>>();
+            sorted.sort_unstable_by_key(|case| case.key);
+            let mut addresses = Vec::with_capacity(cases.len());
+            for case in sorted {
+                // All targets are non-entry blocks in this function. Their
+                // addresses are consumed only by the indirect branch below.
+                let address = unsafe { arm(case.arm)?.get_address() };
+                addresses.push(address.ok_or_else(|| fatal("invalid case address"))?);
+            }
+            let table = ptr.const_array(&addresses);
+            let global = self
+                .module
+                .add_global(table.get_type(), None, "match.table");
+            global.set_linkage(Linkage::Private);
+            global.set_constant(true);
+            global.set_initializer(&table);
+
+            // Wrapping subtraction followed by one unsigned test also rejects
+            // values below minimum, even for ranges touching i64::MIN/MAX.
+            let index =
+                self.b
+                    .build_int_sub(value, ty.const_int(minimum as u64, false), "index")?;
+            let valid = self.b.build_int_compare(
+                IntPredicate::ULT,
+                index,
+                ty.const_int(cases.len() as u64, false),
+                "in.range",
+            )?;
+            let dispatch = self.block("dispatch");
+            self.b.build_conditional_branch(valid, dispatch, default)?;
+            self.at(dispatch);
+            // The unsigned guard dominates this load and the table is constant.
+            let entry = unsafe {
+                self.b.build_in_bounds_gep(
+                    table.get_type(),
+                    global.as_pointer_value(),
+                    &[self.int(0), index],
+                    "entry",
+                )?
+            };
+            let address = self
+                .b
+                .build_load(ptr, entry, "target")?
+                .into_pointer_value();
+            let targets = blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &bb)| (i != fallback as usize).then_some(bb))
+                .collect::<Vec<_>>();
+            self.b.build_indirect_branch(address, &targets)?;
+        } else {
+            self.b.build_switch(value, default, &labels)?;
+        }
+        self.scopes.push(Scope::Match(blocks, exit));
+        Ok(())
+    }
+
+    pub fn control(&mut self, action: &str, dst: u32) -> Result<()> {
+        self.flush(false)?;
+        if !matches!(action, "if" | "unless" | "else" | "endif") {
+            self.locals.clear();
+        }
+        let bad = || fatal(format!("invalid control flow at {action}"));
+        match action {
+            "case" => {
+                let Some(Scope::Match(blocks, exit)) = self.scopes.last() else {
+                    return Err(bad());
+                };
+                if dst != 0 {
+                    self.jump(*exit)?;
+                }
+                self.at(*blocks.get(dst as usize).ok_or_else(bad)?);
+            }
+            "endmatch" => {
+                let Some(Scope::Match(_, exit)) = self.scopes.pop() else {
+                    return Err(bad());
+                };
+                self.jump(exit)?;
+                self.at(exit);
+            }
+            "if" | "unless" => {
+                let (yes, no) = (self.block("then"), self.block("else"));
+                if action == "if" {
+                    self.test(yes, no)?
+                } else {
+                    self.test(no, yes)?
+                }
+                self.scopes.push(Scope::Branch(
+                    Some(no),
+                    self.block("join"),
+                    self.locals.clone(),
+                    no,
+                ));
+                self.at(yes);
+            }
+            "else" => {
+                let Some(Scope::Branch(Some(no), end, entry, _)) = self.scopes.pop() else {
+                    return Err(bad());
+                };
+                let from = self.b.get_insert_block().unwrap();
+                self.jump(end)?;
+                self.at(no);
+                let then = std::mem::replace(&mut self.locals, entry);
+                self.scopes.push(Scope::Branch(None, end, then, from));
+            }
+            "endif" => {
+                let Some(Scope::Branch(no, end, other, from)) = self.scopes.pop() else {
+                    return Err(bad());
+                };
+                let here = self.b.get_insert_block().unwrap();
+                self.jump(end)?;
+                if let Some(no) = no {
+                    self.at(no);
+                    self.jump(end)?
+                }
+                self.at(end);
+                for (key, (v, ok)) in std::mem::take(&mut self.locals) {
+                    if let Some(&(alt, available)) = other.get(&key) {
+                        let merged = self.b.build_phi(v.get_type(), "local.join")?;
+                        merged.add_incoming(&[(&v, here), (&alt, from)]);
+                        let valid = self.b.build_phi(self.ctx.bool_type(), "valid.join")?;
+                        valid.add_incoming(&[(&ok, here), (&available, from)]);
+                        self.locals.insert(
+                            key,
+                            (
+                                merged.as_basic_value(),
+                                valid.as_basic_value().into_int_value(),
+                            ),
+                        );
+                    }
+                }
+            }
+            "for" => {
+                let (check, body, exit) = (
+                    self.block("advance"),
+                    self.block("body"),
+                    self.block("exit"),
+                );
+                self.test(body, exit)?;
+                self.scopes.push(Scope::For(check, body, exit));
+                self.at(check);
+            }
+            "for_next" => {
+                let Some(Scope::For(check, body, exit)) = self.scopes.pop() else {
+                    return Err(bad());
+                };
+                self.test(body, exit)?;
+                self.scopes.push(Scope::Loop(check, exit));
+                self.at(body);
+            }
+            "loop" => {
+                let check = self.block("check");
+                self.jump(check)?;
+                self.scopes.push(Scope::Loop(check, self.block("exit")));
+                self.at(check);
+            }
+            "body" => {
+                let Some(&Scope::Loop(_, exit)) = self.scopes.last() else {
+                    return Err(bad());
+                };
+                let body = self.block("body");
+                self.test(body, exit)?;
+                self.at(body);
+            }
+            "endloop" => {
+                let Some(Scope::Loop(check, exit)) = self.scopes.pop() else {
+                    return Err(bad());
+                };
+                self.jump(check)?;
+                self.at(exit);
+            }
+            "break" | "continue" => {
+                let Some(Scope::Loop(check, exit)) = self
+                    .scopes
+                    .iter()
+                    .rev()
+                    .find(|s| matches!(s, Scope::Loop(..)))
+                else {
+                    return Err(bad());
+                };
+                self.jump(if action == "break" { *exit } else { *check })?;
+                self.at(self.block("dead"));
+            }
+            "and" | "or" => {
+                let or = action == "or";
+                let (rhs, short) = (self.block("rhs"), self.block("short"));
+                if or {
+                    self.test(short, rhs)?
+                } else {
+                    self.test(rhs, short)?
+                }
+                self.scopes.push(Scope::Logic(or, short));
+                self.at(rhs);
+            }
+            "logic_end" => {
+                let Some(Scope::Logic(or, short)) = self.scopes.pop() else {
+                    return Err(bad());
+                };
+                let end = self.block("join");
+                self.jump(end)?;
+                self.at(short);
+                self.emit("boolean", &[dst, or.into()], None)?;
+                self.jump(end)?;
+                self.at(end);
+            }
+            "assert" => {
+                let (pass, fail) = (self.block("assert.pass"), self.block("assert.fail"));
+                self.test(pass, fail)?;
+                self.at(fail);
+                self.emit("assert_failed", &[dst], None)?;
+                self.jump(self.error)?;
+                self.at(pass);
+            }
+            "return" => {
+                self.b.build_return(Some(&self.int(0)))?;
+                self.at(self.block("dead"));
+            }
+            "await" => {
+                let (pause, next, resume) = (
+                    self.block("suspend"),
+                    self.block("ready"),
+                    self.block("resume"),
+                );
+                self.test(pause, next)?;
+                self.at(pause);
+                let id = self.int(self.entries.len() as u32);
+                self.b.build_return(Some(&id))?;
+                self.entries.push((id, resume));
+                self.at(resume);
+                self.emit("resume", &[dst], None)?;
+                self.jump(next)?;
+                self.at(next);
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        self.flush(false)?;
+        if !self.scopes.is_empty() {
+            return Err(fatal("unclosed native control flow"));
+        }
+        self.b.build_return(Some(&self.int(0)))?;
+        // A loop may assign a local after its first await in source order.
+        // Insert these barriers only when all local addresses are known.
+        let slots: Vec<_> = self.private.borrow().keys().copied().collect();
+        for &suspend in &self.suspension {
+            self.b.position_before(&suspend);
+            for &id in &slots {
+                self.publish(id)?;
+            }
+        }
+        self.at(self.fun.get_first_basic_block().unwrap());
+        let pc = self.fun.get_nth_param(1).unwrap().into_int_value();
+        self.b.build_switch(pc, self.error, &self.entries)?;
+        if let Some(limits) = self.limits {
+            for (required, available) in self.required.iter().zip(limits) {
+                if required.get() > available {
+                    return Err(fatal(format!(
+                        "{} needs {} frame slots but has {available}",
+                        self.symbol,
+                        required.get()
+                    )));
+                }
+            }
+        }
+        self.module.verify()?;
+        Ok(())
+    }
+}

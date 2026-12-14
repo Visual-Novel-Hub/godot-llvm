@@ -1,0 +1,57 @@
+--- a/modules/gdscript/gdscript_codegen.h
++++ b/modules/gdscript/gdscript_codegen.h
+@@ -78,6 +78,9 @@
+ 
+ 	// Optional structured notifications. The bytecode generator still receives
+ 	// the original comparison chain so frame layout and constants stay identical.
++	// The lowered signature represents enums as plain INT. Let the exporter
++	// inspect their declared domains before write_start erases this distinction.
++	virtual void aot_function(const GDScriptParser::FunctionNode *) {}
+ 	virtual bool aot_begin_match(const Address &, const GDScriptParser::MatchNode *) { return false; }
+ 	virtual void aot_begin_case(uint32_t) {}
+ 	virtual void aot_end_case() {}
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -2376,6 +2376,9 @@
+ 		method_info.flags |= METHOD_FLAG_STATIC;
+ 	}
+ 
++	if (p_func) {
++		codegen.generator->aot_function(p_func);
++	}
+ 	codegen.generator->write_start(p_script, func_name, is_static, rpc_config, return_type);
+ 
+ 	int optional_parameters = 0;
+--- a/modules/gdscript/gdscript_function.h
++++ b/modules/gdscript/gdscript_function.h
+@@ -151,7 +151,8 @@
+ class GDScriptFunction {
+ public:
+ 	struct CallState;
+-	using NativeCall = Variant (*)(GDScriptFunction *, GDScriptInstance *, const Variant **, int, Callable::CallError &, CallState *);
++	// false declines the fast path before any user code has executed.
++	using NativeCall = bool (*)(GDScriptFunction *, GDScriptInstance *, const Variant **, int, Callable::CallError &, CallState *, Variant &);
+ 	using NativeBody = int32_t (*)(void *, uint32_t);
+ 	struct NativeFrame {
+ 		GDScriptFunction *function;
+--- a/modules/gdscript/gdscript_vm.cpp
++++ b/modules/gdscript/gdscript_vm.cpp
+@@ -542,15 +542,14 @@
+ 		if (native_call && p_argcount == _argument_count) {
+ 			bool exact = true;
+ 			for (int i = 0; i < p_argcount; ++i) {
+-				if (argument_types[i].builtin_type != p_args[i]->get_type()) {
++				if (argument_types[i].has_type() && argument_types[i].builtin_type != p_args[i]->get_type()) {
+ 					exact = false;
+ 					break;
+ 				}
+ 			}
+-			if (exact) {
+-				Variant result = native_call(this, p_instance, p_args, p_argcount, r_err, p_state);
++			if (exact && native_call(this, p_instance, p_args, p_argcount, r_err, p_state, retvalue)) {
+ 				--call_depth;
+-				return result;
++				return retvalue;
+ 			}
+ 		}
+ 

@@ -1,0 +1,114 @@
+//! Optional AOT feedback. Counts guide branch placement and speculative
+//! Variant tags. A profile is never evidence that a runtime guard can go away.
+use crate::{Result, fatal};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct Profile {
+    pub generate: bool,
+    sites: HashMap<u32, HashMap<u32, u32>>,
+}
+
+impl Profile {
+    pub fn load(digest: &str) -> Result<Self> {
+        let generate = std::env::var("GODOT_LLVM_PROFILE_GENERATE").as_deref() == Ok("1");
+        let Some(path) = std::env::var_os("GODOT_LLVM_PROFILE_USE").filter(|s| !s.is_empty())
+        else {
+            return Ok(Self {
+                generate,
+                ..Self::default()
+            });
+        };
+        if generate {
+            return Err(fatal("select either profile generation or use"));
+        }
+        let text = std::fs::read_to_string(path).map_err(fatal)?;
+        Self::parse(digest, &text)
+    }
+
+    fn parse(digest: &str, text: &str) -> Result<Self> {
+        let mut lines = text.lines();
+        if lines.next() != Some(digest) {
+            return Err(fatal("profile does not match project fingerprint"));
+        }
+        let mut profile = Self::default();
+        for row in lines {
+            let mut numbers = row.split_whitespace().map(str::parse::<u32>);
+            let (Some(Ok(site)), Some(Ok(value)), Some(Ok(count)), None) = (
+                numbers.next(),
+                numbers.next(),
+                numbers.next(),
+                numbers.next(),
+            ) else {
+                return Err(fatal("invalid profile counter"));
+            };
+            profile.sites.entry(site).or_default().insert(value, count);
+        }
+        Ok(profile)
+    }
+
+    pub fn weights(&self, site: u32) -> Option<(u32, u32)> {
+        let counts = self.sites.get(&site)?;
+        let weight = |n| counts.get(&n).copied().unwrap_or(0).saturating_add(1);
+        Some((weight(1), weight(0)))
+    }
+    pub fn tags(&self, site: u32) -> Option<(u32, u32)> {
+        let counts = self.sites.get(&site)?;
+        let (&pair, _) = counts.iter().max_by_key(|&(key, count)| (*count, *key))?;
+        let (l, r) = (pair >> 8, pair & 255);
+        (l > 0 && r > 0 && l <= 38 && r <= 38).then_some((l, r))
+    }
+}
+
+// Stable across processes and target CPUs. Branch and operand sites have
+// disjoint namespaces, even if the script contains no numeric expressions.
+pub fn site(symbol: &str, ordinal: u32, branch: bool) -> u32 {
+    let hash = symbol
+        .bytes()
+        .chain(ordinal.to_le_bytes())
+        .fold(2166136261u32, |h, x| {
+            (h ^ u32::from(x)).wrapping_mul(16777619)
+        });
+    (hash & 0x7fff_ffff) | (u32::from(branch) << 31)
+}
+
+#[test]
+fn feedback_is_bound_to_source_and_retains_cold_edges() {
+    let p = Profile::parse("a", "a\n1 1 43\n2 515 17\n2 771 2\n").unwrap();
+    assert_eq!(p.weights(1), Some((44, 1)));
+    assert_eq!(p.tags(2), Some((2, 3)));
+    assert!(Profile::parse("b", "a\n").is_err());
+    assert!(Profile::parse("a", "a\n2 3\n").is_err());
+}
+
+#[test]
+fn feedback_reorders_numeric_guards_and_weights_llvm_branches() {
+    use crate::{function::INT, native::Native};
+    use inkwell::context::Context;
+
+    let ctx = Context::create();
+    let mut f = Native::new(&ctx, ctx.create_module("pgo"), "pgo".into()).unwrap();
+    let pair = site("pgo", 0, false);
+    let branch = site("pgo", 0, true);
+    let counts = format!("digest\n{pair} 514 7\n{branch} 1 32\n{branch} 0 3\n");
+    f.profile = Profile::parse("digest", &counts).unwrap().into();
+    // With no feedback the untyped operands would be predicted as doubles.
+    f.emit(
+        "math_binary",
+        &[0x60000000, 6, 0x50000003, 0x50000004, INT, 0, 0],
+        None,
+    )
+    .unwrap();
+    f.emit("typed_assign", &[0x40000006, 0x60000000, INT], None)
+        .unwrap();
+    f.emit("truth", &[0x50000005], None).unwrap();
+    f.control("if", 0).unwrap();
+    f.control("endif", 0).unwrap();
+    f.finish().unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert!(ir.contains("add i64"));
+    assert!(ir.contains("branch_weights\", i32 33, i32 4"));
+    assert!(ir.contains("@godot_llvm_rt_payload") && ir.contains("@godot_llvm_rt_binary"));
+    assert!(!ir.contains("@godot_llvm_profile_branch"));
+}
