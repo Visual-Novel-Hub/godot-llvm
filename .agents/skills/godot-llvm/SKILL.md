@@ -1,15 +1,15 @@
 ---
 name: godot-llvm
-description: Build the patched Godot 4.8 editor and compile GDScript ahead of time with godot-llvm. Use for installation, game exports, custom templates, AOT verification and build errors on macOS, Linux, Windows, Android or Web.
+description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT exports, custom templates, verification and build errors on macOS, Linux, Windows, Android or Web.
 ---
 
 # Build a Godot game with godot-llvm
 
 ## Identify the game and build host
 
-Find the godot-llvm checkout that contains `scripts/build.py`. This skill lives three directories below its root.
-If the checkout is absent, clone `https://github.com/Visual-Novel-Hub/godot-llvm.git` outside the game.
-Run the build commands from that checkout. Resolve the game directory separately.
+Choose an editor for the host OS and architecture, independently of the export target.
+Reuse a compatible editor if available. For an editor-only install, verify the executable and report its path and version.
+Game exports and template builds need the project and preset details below.
 
 Read `project.godot` and `export_presets.cfg` in the requested game.
 Match the preset name, enabled architectures, profile and renderer to the requested artifact.
@@ -17,23 +17,40 @@ Use `tests/project` only for a smoke test or an explicit sample build.
 Keep generated packages outside the game. Preserve existing presets and signing settings.
 Keep signing credentials out of logs and version control.
 
-## Build or reuse the desktop editor
+## Install from a release
 
-Read [installation](../../../docs/src/install.md) for the host tools.
-Check Python 3.12+, venv, patch, Rust 2024, LLVM 23.1 with its shared library, Clang 23 and the target backends.
+Follow [release installation](../../../docs/src/install.md). Check the requested tag or the latest stable
+[GitHub release](https://github.com/Visual-Novel-Hub/godot-llvm/releases) for a matching asset.
+For example, `v0.1.0-480` pairs godot-llvm 0.1.0 with Godot 4.8.0.
+Extract into a separate directory and preserve any existing Godot installation.
+
+- Apple Silicon on macOS 26+ uses `godot-llvm-macos-arm64.zip`. Keep the app bundle intact. Set `editor` to its `Contents/MacOS/Godot`.
+- Windows x86-64 uses `godot-llvm-windows-x86_64.zip`. Keep both executables beside `LLVM-C.dll`. Use the `.console.exe` wrapper for commands.
+
+Run the selected executable with `--headless --version`. Record the release tag separately because the version output identifies only Godot.
+The packaged editor includes LLVM. Rust, Clang and an LLVM installation are unnecessary for running it.
+If the asset is missing or the game requires other modules or renderers, check the source build option.
+
+## Build from source
+
+Follow [source installation](../../../docs/src/build-from-source.md) for the host commands.
+Use the checkout containing `scripts/build.py`, three directories above this skill, or clone
+`https://github.com/Visual-Novel-Hub/godot-llvm.git` outside the game.
+Check Python 3.14 with Zstandard, venv, patch, Rust 2024, LLVM 23.1, Clang 23 and the target backends.
+For Python 3.12 or 3.13 install `zstandard` in the build venv. On Windows follow the MSVC section for `LLVM-C.dll`.
 Set `LLVM_SYS_231_PREFIX` to the LLVM installation root when necessary.
 Use `GODOT_LLVM_CLANG` for a separate Clang 23 executable.
 
-Choose the host platform and architecture. This example uses Apple Silicon.
-Use `linuxbsd` and `x86_64` on Linux x86-64.
+## Prepare the game and template
+
+Run template builds from the same revision as the editor. For a release, use a checkout of the exact tag
+as shown in [release installation](../../../docs/src/install.md#build-a-game-with-the-downloaded-editor).
+Preserve unrelated work in existing checkouts. Templates require Python, `patch` and the target SDK.
+Keep the `editor` path from the selected installation. Use [Windows](../../../docs/src/desktop.md#windows) for PowerShell.
 
 ```sh
-host=macos
-host_arch=arm64
 set -o pipefail
 engine=$(python3 scripts/build.py --prepare | tail -1)
-python3 scripts/build.py platform="$host" arch="$host_arch" target=editor
-editor="$engine/bin/godot.$host.editor.$host_arch"
 project="/absolute/path/to/game"
 out="$PWD/target/game"
 gen="$project/.godot/godot-llvm"

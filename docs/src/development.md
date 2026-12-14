@@ -2,7 +2,7 @@
 
 ## Choose a check
 
-Run the commands from the repository root with the [host tools](install.md).
+Run the commands from the repository root with the [host tools](build-from-source.md#2-install-the-host-tools).
 
 | Command | What it checks |
 |---|---|

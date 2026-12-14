@@ -4,7 +4,8 @@
 
 # Start here
 
-- [Install the compiler](install.md)
+- [Install from a release](install.md)
+- [Build from source](build-from-source.md)
 - [Run the first game](first-game.md)
 - [Prepare your project](project.md)
 

@@ -3,33 +3,23 @@
 An **export preset** selects the target and its options. An **export template** contains Godot and your compiled functions.
 The **pack** contains the game data and the script fingerprint. Keep the template and pack together.
 
-## 1. Build the host editor
+## 1. Choose the host editor
 
-Choose one command for the machine that runs the editor. The target device can use a different CPU and operating system.
-
-```sh
-# Apple Silicon
-python3 scripts/build.py platform=macos arch=arm64 target=editor
-```
-
-```sh
-# Linux x86-64
-python3 scripts/build.py platform=linuxbsd arch=x86_64 target=editor
-```
+[Install from a release](install.md) or [build from source](build-from-source.md). Keep the `editor` variable
+from the chosen instructions. Run the following commands in the checkout that matches the editor.
+For a Windows host using PowerShell, follow the [Windows steps](desktop.md#windows).
 
 Keep the modules and renderers that your game uses. The build script passes extra options to SCons.
 A custom module or precision change can require the same option on the template.
 
 ## 2. Set the paths
 
-Keep the same shell for the platform chapters.
-For Linux, replace `godot.macos.editor.arm64` with `godot.linuxbsd.editor.x86_64`.
+Use the same Bash or Zsh session for the platform chapters.
 Use the absolute path of the folder that contains `project.godot`.
 
 ```sh
 set -o pipefail
 engine=$(python3 scripts/build.py --prepare | tail -1)
-editor="$engine/bin/godot.macos.editor.arm64"
 project="$PWD/tests/project"
 out="$PWD/target/game"
 gen="$project/.godot/godot-llvm"

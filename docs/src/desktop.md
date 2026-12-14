@@ -18,6 +18,7 @@ Select one row. The preset name and architecture must match the game.
 preset=macOS
 platform=macos
 arch=arm64
+vulkan=no
 ```
 
 ```sh
@@ -25,6 +26,7 @@ arch=arm64
 preset=Linux
 platform=linuxbsd
 arch=x86_64
+vulkan=yes
 ```
 
 Export the pack. Check the first seven lines of the manifest against the [build settings](settings.md).
@@ -37,10 +39,11 @@ game="$out/$platform/game"
 head -n 7 "$dir/godot_llvm.objects"
 ```
 
-Link the template. Copy the executable beside `game.pck` before another build replaces it.
+Link the template. The Apple Silicon example uses Metal and OpenGL, like the release editor.
+Copy the executable beside `game.pck` before another build replaces it.
 
 ```sh
-python3 scripts/build.py platform="$platform" arch="$arch" target=template_release \
+python3 scripts/build.py platform="$platform" arch="$arch" vulkan="$vulkan" target=template_release \
   godot_llvm_generated="$dir"
 cp "$engine/bin/godot.$platform.template_release.$arch" "$game"
 GODOT_LLVM_TRACE=1 "$game" --headless --quit-after 10
@@ -54,14 +57,25 @@ For a universal preset, build each architecture with its own manifest before you
 ## Windows
 
 Create a Windows Desktop preset named `Windows` with architecture `x86_64`.
-Export on the desktop host that has the custom editor.
+If you [installed the Windows editor](install.md#windows-x86-64), use the same PowerShell session and your game's path.
+
+```powershell
+$project = 'C:\path\to\game'
+$out = 'C:\build\game'
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+& $editor --headless --path $project --import
+& $editor --headless --path $project --export-pack Windows "$out\game.pck"
+Copy-Item "$project\.godot\godot-llvm\windows\x86_64\release" -Destination $out -Recurse -Force
+```
+
+If you export on macOS or Linux, use the following commands instead.
 
 ```sh
 "$editor" --headless --path "$project" --export-pack Windows "$out/game.pck"
 ls "$gen/windows/x86_64/release"
 ```
 
-Copy `game.pck` and the entire `release` directory to the Windows build host.
+For a separate Windows build host, copy `game.pck` and the entire `release` directory to it.
 Use the same godot-llvm revision there. Install Python, `patch` and the [Windows build tools](https://docs.godotengine.org/en/stable/engine_details/development/compiling/compiling_for_windows.html).
 Open a Developer PowerShell with MSVC and the Windows SDK.
 This example assumes you copied the files to `C:\build\game`.
@@ -69,7 +83,7 @@ This example assumes you copied the files to `C:\build\game`.
 ```powershell
 $engine = python scripts/build.py --prepare | Select-Object -Last 1
 $out = 'C:\build\game'
-python scripts/build.py platform=windows arch=x86_64 target=template_release "godot_llvm_generated=$out\release"
+python scripts/build.py platform=windows arch=x86_64 target=template_release d3d12=no "godot_llvm_generated=$out\release"
 Copy-Item "$engine\bin\godot.windows.template_release.x86_64.exe" "$out\game.exe"
 & "$out\game.exe" --headless --quit-after 10
 ```

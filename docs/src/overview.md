@@ -38,7 +38,8 @@ You can compare the same executable and pack with AOT on and off.
 
 ## Choose a path
 
-- **Try the toolchain.** [Install the compiler](install.md) and [run the sample](first-game.md).
+- **Use a prebuilt editor.** [Install from a release](install.md) on Apple Silicon or Windows x86-64.
+- **Test a source build.** [Install the build tools](build-from-source.md) and [run the sample](first-game.md).
 - **Build a game.** [Prepare your project](project.md), then select [desktop](desktop.md), [Android](android.md) or [Web](web.md).
 - **Check the numbers.** [Read the vector benchmark](vectors.md) and [compare native and VM execution](troubleshooting.md).
 - **Work on the compiler.** Follow the [architecture diagrams](architecture.md) from export to runtime.

@@ -5,7 +5,8 @@ Can the editor compile GDScript? Does the exported game produce the same results
 
 ## Build and run
 
-[Install the tools](install.md) on Apple Silicon or Linux x86-64.
+[Install the source build tools](build-from-source.md) on Apple Silicon or Linux x86-64.
+This test compiles its own editor even if you have a release installed.
 Run the test from the repository root.
 
 ```sh

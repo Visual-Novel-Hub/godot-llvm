@@ -2,7 +2,7 @@
 
 **Compile GDScript to native code when you export a Godot 4.8 game.** Keep your scripts in GDScript. Let LLVM turn typed math loops into CPU instructions or WebAssembly.
 
-[Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install](docs/src/install.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
+[Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
 
 ## What changes in a vector loop?
 
@@ -32,17 +32,22 @@ Rendering, physics and engine calls still cost time. In the [Metal demo](benchma
 
 ## How it works
 
-1. Build the custom Godot editor. The build patches a local copy under `target/`.
+1. Download the custom Godot editor or build it from source.
 2. Export your game. The editor compiles eligible functions ahead of time (AOT) and writes the game pack.
 3. Link the compiled functions into a custom Godot template for each target. Ship it with the matching game data.
 
 Godot keeps bytecode for functions that need the virtual machine (VM). You can run the same game with AOT disabled for comparison.
 Players need neither LLVM nor Rust. After script changes, export again and relink the template.
 
-## Quick start
+## Install from a release
 
-[Install the build tools](docs/src/install.md) on Apple Silicon or Linux x86-64.
-The test needs Python 3.12+, Rust 2024, LLVM 23.1 with the shared library, Clang 23, `patch` and Godot's build tools.
+Choose your host's editor ZIP under [Releases](https://github.com/Visual-Novel-Hub/godot-llvm/releases).
+Follow the [installation instructions](docs/src/install.md) and use the same release tag for your export templates.
+
+## Build from source
+
+[Install the build tools and compile the editor](docs/src/build-from-source.md).
+To test the compiler on Apple Silicon or Linux x86-64, run the following commands with the build tools installed.
 
 ```sh
 git clone https://github.com/Visual-Novel-Hub/godot-llvm.git
@@ -55,7 +60,7 @@ Check for `debug passed` and `release passed`. [Read the traces](docs/src/first-
 
 ## Export your own game
 
-[Build the full editor](docs/src/project.md), then choose the target.
+[Prepare your project](docs/src/project.md), then choose the target.
 
 | Target | Guide |
 |---|---|

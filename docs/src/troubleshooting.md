@@ -24,7 +24,7 @@ Tracing can change dispatch and timing. Disable it for [measurements](vectors.md
 
 | Symptom | Action |
 |---|---|
-| `LLVM 23.1 required` or Clang error | Check [host tools](install.md#3-check-the-installation). System Clang and the compiler for frame bitcode can differ. |
+| `LLVM 23.1 required` or Clang error | Check [host tools](build-from-source.md#3-check-the-installation). System Clang and the compiler for frame bitcode can differ. |
 | `Save before export` | Save all scripts in the editor. Repeat the export. |
 | No `godot-llvm … emitted` line | Check that the custom editor ran. Check the project setting and selected preset architectures. |
 | `incomplete export` | Check the first export's exit status. Point SCons at the directory containing both the manifest and `bindings.gen.cpp`. |
