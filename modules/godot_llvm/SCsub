@@ -41,7 +41,15 @@ elif generated:
     lines = manifest.read_text(encoding="utf-8").splitlines()
     if len(lines) < 6 or lines[:3] != [env["platform"], env["arch"], env["target"]]:
         fail("export platform, architecture or profile does not match template")
-    if lines[4:6] != [env["godot_llvm_cpu"], env["godot_llvm_features"]]:
+    features = env["godot_llvm_features"]
+    if env["platform"] == "web":
+        if lines[3] != "wasm32-unknown-emscripten":
+            fail("expected a wasm32 Emscripten export")
+        thread_features = "+atomics,+bulk-memory" if env["threads"] else "-atomics"
+        features = f"{features},{thread_features}" if features else thread_features
+        if not lines[5].endswith(thread_features):
+            fail("Web preset variant/thread_support differs from the template threads setting")
+    if lines[4:6] != [env["godot_llvm_cpu"], features]:
         fail("CPU/features differ from the template configuration")
     if env["platform"] == "android":
         api = re.search(r"[0-9]+$", lines[3])

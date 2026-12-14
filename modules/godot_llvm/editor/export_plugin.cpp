@@ -4,8 +4,15 @@
 
 #include "core/config/project_settings.h"
 
+static PackedStringArray architectures(const String &os) {
+	if (os == "web") {
+		return { "wasm32" };
+	}
+	return { "arm64", "arm32", "x86_64", "x86_32" };
+}
+
 void AotExportPlugin::_get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options) const {
-	for (const String &arch : { "arm64", "arm32", "x86_64", "x86_32" }) {
+	for (const String &arch : architectures(p_platform->get_os_name().to_lower())) {
 		r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::STRING, "godot_llvm/" + arch + "/cpu"), "generic"));
 		r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::STRING, "godot_llvm/" + arch + "/features"), ""));
 	}
@@ -25,7 +32,7 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		os = "linuxbsd";
 	}
 	String fingerprint;
-	for (const String &arch : { "arm64", "arm32", "x86_64", "x86_32" }) {
+	for (const String &arch : architectures(os)) {
 		if (!p_features.has(arch)) {
 			continue;
 		}
@@ -33,12 +40,21 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		target.debug = p_debug;
 		target.arch = arch;
 		target.platform = os;
-		target.directory = root.path_join(os).path_join(arch).path_join(p_debug ? "debug" : "release");
+		target.directory = root.path_join(os).path_join(arch);
 		target.cpu = get_option("godot_llvm/" + arch + "/cpu");
 		target.features = get_option("godot_llvm/" + arch + "/features");
 		ERR_FAIL_COND_V_MSG(target.cpu == "native" || target.cpu.is_empty() || target.cpu.contains("\n") || target.features.contains("\n"), ERR_INVALID_PARAMETER, "godot-llvm requires explicit target settings.");
 		const String cpu_arch = arch == "arm64" ? "aarch64" : arch == "arm32" ? "armv7a" : arch == "x86_32" ? "i686" : "x86_64";
-		if (os == "macos" && (arch == "arm64" || arch == "x86_64")) {
+		if (os == "web") {
+			target.triple = "wasm32-unknown-emscripten";
+			const bool threads = get_export_preset()->get("variant/thread_support");
+			target.directory = target.directory.path_join(threads ? "threads" : "nothreads");
+			// Match Emscripten's -pthread requirements after user CPU features.
+			if (!target.features.is_empty()) {
+				target.features += ",";
+			}
+			target.features += threads ? "+atomics,+bulk-memory" : "-atomics";
+		} else if (os == "macos" && (arch == "arm64" || arch == "x86_64")) {
 			target.triple = arch == "arm64" ? "arm64-apple-macosx13.0" : "x86_64-apple-macosx11.0";
 		} else if (os == "android") {
 			String api = get_export_preset()->get("gradle_build/min_sdk");
@@ -54,6 +70,7 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		} else {
 			ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Unsupported godot-llvm target " + os + "/" + arch);
 		}
+		target.directory = target.directory.path_join(p_debug ? "debug" : "release");
 		String digest;
 		Error err = compile_project(target, digest);
 		ERR_FAIL_COND_V(err != OK, err);

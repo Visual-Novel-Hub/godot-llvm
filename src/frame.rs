@@ -9,6 +9,9 @@ use inkwell::{
 pub fn bitcode(m: &Module<'_>) -> Option<&'static [u8]> {
     let triple = m.get_triple();
     let t = triple.as_str().to_str().ok()?;
+    if t == "wasm32-unknown-emscripten" {
+        return Some(include_bytes!(concat!(env!("OUT_DIR"), "/web.bc")));
+    }
     let arm = t.starts_with("arm64-") || t.starts_with("aarch64-");
     if !arm && !t.starts_with("x86_64-") {
         return None;

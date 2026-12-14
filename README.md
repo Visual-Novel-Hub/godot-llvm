@@ -16,7 +16,7 @@ This command builds a test editor, exports the [test project](tests/project/main
 
 The test compares AOT and VM results. It checks native call traces, including 343 calls to `mul_add` at `int64` boundaries and one call with an argument conversion. It also checks lambdas on the same line, side effects in short-circuit expressions and two coroutine resumptions inside a loop.
 
-[Additional cases](tests/project/features.gd) cover collections, objects, math, inheritance, autoloads and class state. [Conversion and debugging tests](tests/project/checks.gd) compare AOT and VM behavior for NaN, infinities and `int64` limits. They check error messages and line numbers, local debugger stops and resumption. Separate checks cover division by zero, project fingerprint mismatches and ELF headers for two Android API 24 ABIs. The tests do not install an APK on a device.
+[Additional cases](tests/project/features.gd) cover collections, objects, math, inheritance, autoloads and class state. [Conversion and debugging tests](tests/project/checks.gd) compare AOT and VM behavior for NaN, infinities and `int64` limits. They check error messages and line numbers, local debugger stops and resumption. Separate checks cover division by zero, project fingerprint mismatches and ELF headers for two Android API 24 ABIs. They also verify relocatable WebAssembly objects and their thread features for both debug and release. These cross-export checks require neither an Android device nor Emscripten.
 
 To check just the Rust backend on Apple Silicon, run the following commands.
 
@@ -62,7 +62,29 @@ For debugging, use `--export-pack-debug`, `template_debug` and the `debug` direc
 | `GODOT_LLVM_TRACE_BINDINGS=1` | Prints bindings when a script loads. With `GODOT_LLVM_TRACE=1`, adds the path and class to each completed function's name. |
 | `GODOT_LLVM_DISABLE=1` | Runs the same pack on the VM. |
 
-The target manager supports macOS, Linux, Windows and Android. It creates a separate `TargetMachine` for each selected architecture and emits position-independent code. For Android, set `gradle_build/min_sdk` in the preset and the matching `ndk_platform=android-<API>` in SCons. The default API level is 24. The `godot_llvm.objects` manifest lists only the objects emitted for the build. SCons checks the platform, architecture, build profile, CPU, features and Android API level.
+The target manager supports macOS, Linux, Windows, Android and Web. It creates a separate `TargetMachine` for each selected architecture and emits position-independent code. For Android, set `gradle_build/min_sdk` in the preset and the matching `ndk_platform=android-<API>` in SCons. The default API level is 24. The `godot_llvm.objects` manifest lists only the objects emitted for the build. SCons checks the platform, architecture, build profile, CPU, features and Android API level.
+
+### WebAssembly
+
+Use a desktop editor built with LLVM's WebAssembly backend. Both Web presets target `wasm32-unknown-emscripten`. Rust runs on the editor host. Emscripten is required only when building the Godot Web template. Activate the SDK in your shell before building the template (tested with Emscripten 6.0.13).
+
+| Test preset | `variant/thread_support` | SCons | Directory under `web/wasm32/` |
+|---|---|---|---|
+| `Web` | Off | `threads=no` | `nothreads/release` |
+| `Web Threads` | On | `threads=yes` | `threads/release` |
+
+Using the editor and paths from the macOS example above, build the single-threaded template with these commands.
+
+```sh
+editor="$engine/bin/godot.macos.editor.arm64"
+"$editor" --headless --path "$project" --export-pack Web "$PWD/target/game/web.pck"
+python3 scripts/build.py platform=web arch=wasm32 target=template_release threads=no \
+  godot_llvm_generated="$project/.godot/godot-llvm/web/wasm32/nothreads/release"
+```
+
+Set `custom_template/release` in the Web preset to `$engine/bin/godot.web.template_release.wasm32.nothreads.zip` using the absolute path. Run `"$editor" --headless --path "$project" --export-release Web "$PWD/target/game/index.html"` and serve the output over HTTP. Keep the Web display driver active in the browser. The `--headless` flag in these commands applies only to the desktop editor. For debug builds, use `--export-pack-debug`, `template_debug`, the `debug` directory, `custom_template/debug` and `--export-debug`.
+
+For the threaded build, use `"Web Threads"` for both exports, the matching settings in the table and `godot.web.template_release.wasm32.zip`. Serve the game with cross-origin isolation enabled for shared memory. The exporter appends `+atomics,+bulk-memory` for threaded builds and `-atomics` otherwise. SCons checks the mode automatically. Pass only your additional CPU features in `godot_llvm_features`.
 
 ### Whole-project optimization and profiling
 
@@ -149,10 +171,10 @@ Compiled code can call runtime functions without executing bytecode. The [integr
 
 ### Frames and local values in ABI 12
 
-[Clang](build.rs) precompiles [frame slot operations](src/frame.cpp) to bitcode for macOS, Linux, Android and Windows on ARM64 and x86-64. The [backend](src/frame.rs) selects the target module and links it before O2 even when whole-project LTO is disabled. The wrappers use integer and vector operations without platform headers. The target export profile supplies the CPU settings.
+[Clang](build.rs) precompiles [frame slot operations](src/frame.cpp) to bitcode for macOS, Linux, Android and Windows on ARM64 and x86-64, and for Web on wasm32. The [backend](src/frame.rs) selects the target module and links it before O2 even when whole-project LTO is disabled. The wrappers use integer and vector operations without platform headers. The target export profile supplies the CPU settings.
 
 - For validated calls to built-in methods, utilities and accessors, the editor passes the type, operation kind and name index. The template resolves pointers at load time. The runtime checks actual types before the call. Object files contain no addresses from the editor process.
-- Direct stack access requires the expected `Variant` layout. The compiler and loader check stack sizes and the base of the temporary storage area at export and binding time. Godot handles reference values and incompatible types. On 32-bit targets the compiler uses the general frame wrappers.
+- Direct stack access requires the expected `Variant` layout. The compiler and loader check stack sizes and the base of the temporary storage area at export and binding time. Godot handles reference values and incompatible types. The 32-bit ARM and x86 targets use the general frame wrappers.
 - In release builds, local scalars and vectors can stay in private LLVM slots. Scalar replacement of aggregates (SROA) and promotion to SSA eliminate memory accesses where possible, including across loop back edges. Generated code synchronizes affected slots before runtime access, flushes all pending writes before `await` and updates the line number with a direct store. Debug builds retain the standard debugger frame.
 - For `Array[int]`, `Array[float]` and arrays of `Vector2/3/4`, numeric loops without callbacks can fetch the data address and element stride once. Godot checks the element types of parameters first. If resizing or suspension is possible, the frame-based loop fetches the length and element again at each step.
 
@@ -160,13 +182,13 @@ Compiled code can call runtime functions without executing bytecode. The [integr
 
 The compiler propagates the key and value types of `Dictionary[K, V]` to indexing, `get`, `has`, `size` and `is_empty`. Reads of numbers and vectors can feed the next SSA expression directly. A slot pointer is used only up to the next load. Mutable dictionaries use a single Godot backing store. Writes go through `Dictionary::set` and iteration uses `Dictionary::next`, preserving insertion order, shared references and class type checks.
 
-For read-only constants available at export time with 16–65,536 integer key-value pairs, [Rust](src/dictionary.rs) builds a SwissTable-style index. In release builds on supported 64-bit targets, a lookup compares 16 seven-bit tags at once, checks the full key and probes the next group on collisions. Incompatible types and shared references use the standard path. The index increases object file size and serves only reads. The [dictionary benchmarks and separate hashbrown bitcode test](benchmarks/dictionaries/README.md) describe these constraints.
+For read-only constants available at export time with 16–65,536 integer key-value pairs, [Rust](src/dictionary.rs) builds a SwissTable-style index. In release builds with frame bitcode, a lookup compares 16 seven-bit tags at once, checks the full key and probes the next group on collisions. Incompatible types and shared references use the standard path. The index increases object file size and serves only reads. The [dictionary benchmarks and separate hashbrown bitcode test](benchmarks/dictionaries/README.md) describe these constraints.
 
 ### LLVM 23.1 and the Variant layout
 
-In release builds on supported 64-bit targets, a Godot slot occupies 24 bytes. The tag takes the first 4 bytes and the payload starts at offset 8. The [assignment code](src/frame.cpp) checks both tags and, when needed, the expected type. For `nil`, `bool`, numbers and `Vector2/3/4`, it writes the tag separately and copies [16 bytes using `b128`](src/payload.ll). This preserves partially initialized data such as `Vector3` payloads and skips the padding between the tag and payload. Strings, collections, objects and other types use `godot_llvm_rt_assign`. The engine manages reference counts.
+Release builds can inline slot operations when a Godot slot occupies 24 bytes. The tag takes the first 4 bytes and the payload starts at offset 8. The [assignment code](src/frame.cpp) checks both tags and, when needed, the expected type. For `nil`, `bool`, numbers and `Vector2/3/4`, it writes the tag separately and copies [16 bytes using `b128`](src/payload.ll). This preserves partially initialized data such as `Vector3` payloads and skips the padding between the tag and payload. Strings, collections, objects and other types use `godot_llvm_rt_assign`. The engine manages reference counts.
 
-The [LLVM Language Reference](https://releases.llvm.org/23.1.0/docs/LangRef.html#byte-type) recommends using a concrete type when known. Arithmetic uses `i64`, `double` and SIMD. In an experiment using `b128` to write a private slot back to the frame, `alloca b128` survived O2. With `memcpy`, LLVM splits the copy and keeps the loop value in a `phi i64`. [Regression tests](src/tests.rs) check both cases and object emission for eight OS and architecture combinations. Game execution was tested on macOS ARM64.
+The [LLVM Language Reference](https://releases.llvm.org/23.1.0/docs/LangRef.html#byte-type) recommends using a concrete type when known. Arithmetic uses `i64`, `double` and SIMD. In an experiment using `b128` to write a private slot back to the frame, `alloca b128` survived O2. With `memcpy`, LLVM splits the copy and keeps the loop value in a `phi i64`. [Regression tests](src/tests.rs) check both cases and object emission for nine OS and architecture combinations. Game execution was tested on macOS ARM64 and in Chromium with both Web threading modes.
 
 The [C API wrappers](src/llvm.rs) use [LLVMGetOrInsertFunction and LLVMConstFPFromBits](https://releases.llvm.org/22.1.0/docs/ReleaseNotes.html#changes-to-the-c-api). Repeated requests check the signature, and scalar `double` literals retain their exact bit patterns. Inkwell loads `payload.ll` with `LLVMParseIRInContext2`. Because [LLVM 23 checks target features](https://releases.llvm.org/23.1.0/docs/ReleaseNotes.html#changes-to-the-llvm-ir), portable frame operations use the exported project's CPU settings. They must use only operations available on all target CPUs for the architecture.
 

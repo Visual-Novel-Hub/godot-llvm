@@ -714,6 +714,7 @@ fn variant_copy_uses_byte_ssa_and_retains_managed_fallback() {
         c"x86_64-unknown-linux-gnu",
         c"aarch64-pc-windows-msvc",
         c"x86_64-pc-windows-msvc",
+        c"wasm32-unknown-emscripten",
     ] {
         let owner = session(triple, 1);
         let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();

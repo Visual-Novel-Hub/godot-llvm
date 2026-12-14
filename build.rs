@@ -37,6 +37,7 @@ fn main() {
         ("linux_x86", "x86_64-unknown-linux-gnu"),
         ("windows_arm", "aarch64-pc-windows-msvc"),
         ("windows_x86", "x86_64-pc-windows-msvc"),
+        ("web", "wasm32-unknown-emscripten"),
     ] {
         let status = Command::new(&clang)
             .args([

@@ -223,6 +223,26 @@ def check_mismatch():
         print("Stale template correctly used the VM")
 
 
+def check_web(threads, profile):
+    mode = "threads" if threads else "nothreads"
+    preset = "Web Threads" if threads else "Web"
+    log = export(f"web-{mode}-{profile}", preset, profile == "debug")
+    require("godot-llvm VM " not in log, log)
+    folder = PROJECT / ".godot/godot-llvm/web/wasm32" / mode / profile
+    manifest = (folder / "godot_llvm.objects").read_text().splitlines()
+    features = "+atomics,+bulk-memory" if threads else "-atomics"
+    require(manifest[:6] == ["web", "wasm32", f"template_{profile}", "wasm32-unknown-emscripten",
+                             "generic", features], manifest)
+    require(len(manifest[7:]) == 6, manifest)
+    for name in manifest[7:]:
+        data = (folder / name).read_bytes()
+        require(data.startswith(b"\0asm\x01\0\0\0") and b"linking" in data, name)
+        # Wasm target_features entries encode a prefix and a length-prefixed name.
+        require((b"+\x07atomics" in data) == threads, name)
+        require(not threads or b"+\x0bbulk-memory" in data, name)
+    print(f"Web {mode} {profile} objects verified")
+
+
 def main():
     require((MAC and platform.machine() == "arm64") or (sys.platform == "linux" and platform.machine() == "x86_64"),
             "The example presets target Apple Silicon or Linux x86_64")
@@ -241,6 +261,9 @@ def main():
         data = (folder / manifest[7]).read_bytes()
         require(data[:4] == b"\x7fELF" and int.from_bytes(data[18:20], "little") == machine, abi)
     print("Android API 24 ELF objects verified for arm64-v8a and x86_64")
+    for threads in (False, True):
+        for profile in ("debug", "release"):
+            check_web(threads, profile)
 
 
 if __name__ == "__main__":
