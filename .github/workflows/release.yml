@@ -20,6 +20,9 @@ jobs:
   release:
     name: Resolve release tag
     runs-on: ubuntu-latest
+    # GitHub hides draft releases from read-only tokens. No checkout in this job.
+    permissions:
+      contents: write
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       ref: ${{ steps.resolve.outputs.ref }}
@@ -35,14 +38,6 @@ jobs:
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq .sha)
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ steps.resolve.outputs.sha }}
-          persist-credentials: false
-      - name: Check release tag against both versions
-        env:
-          TAG: ${{ inputs.tag }}
-        run: python3 scripts/release_tag.py "$TAG"
 
   build:
     needs: release
@@ -71,6 +66,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Check release tag against both versions
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python scripts/release_tag.py "$TAG"
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal
       - name: Build Windows editor with MSVC
