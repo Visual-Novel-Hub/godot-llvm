@@ -24,7 +24,7 @@ use std::{
     ffi::{CStr, CString, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::Once,
+    sync::{LazyLock, Once},
 };
 
 #[derive(Debug)]
@@ -334,6 +334,18 @@ fn invoke(ptr: *mut Export, cb: impl FnOnce(&mut Export) -> Result<()>) -> i32 {
             -1
         }
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_host_cpu() -> *const c_char {
+    static CPU: LazyLock<LLVMString> = LazyLock::new(TargetMachine::get_host_cpu_name);
+    CPU.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_host_features() -> *const c_char {
+    static FEATURES: LazyLock<LLVMString> = LazyLock::new(TargetMachine::get_host_cpu_features);
+    FEATURES.as_ptr()
 }
 
 #[unsafe(no_mangle)]

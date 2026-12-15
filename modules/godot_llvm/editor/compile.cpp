@@ -176,7 +176,7 @@ struct LinkInputs {
 		err = publish(target.directory.path_join("bindings.gen.cpp"), source);
 		ERR_FAIL_COND_V(err != OK, err);
 		String header = target.platform + "\n" + target.arch + "\n" + (target.debug ? "template_debug" : "template_release") + "\n";
-		header += target.triple + "\n" + target.cpu + "\n" + target.features + "\ngodot-llvm/17";
+		header += target.triple + "\n" + (target.native ? "native:" : "") + target.cpu + "\n" + target.features + "\ngodot-llvm/17";
 		header += target.strict ? "-strict\n" : target.full_bytecode ? "-full\n" : "\n";
 		return publish(target.directory.path_join("godot_llvm.objects"), header + String("\n").join(objects) + "\n");
 	}

@@ -28,6 +28,27 @@ Pass the absolute leaf directory as `godot_llvm_generated` when you build a temp
 For a custom CPU or features, pass the same values as `godot_llvm_cpu` and `godot_llvm_features`.
 Set engine C++ flags separately. Use the same precision for both builds.
 
+## CPU features
+
+Set `GODOT_LLVM_FEATURES` before [exporting the pack and linking the template](desktop.md).
+Keep the same value for both steps and any final package export. It affects the AOT GDScript objects.
+An unset or empty variable keeps the preset settings.
+
+| Shell command | Effect |
+|---|---|
+| `export GODOT_LLVM_FEATURES=native` | LLVM uses the CPU model and features of the machine running the editor. This replaces both preset values. |
+| `export GODOT_LLVM_FEATURES='+avx2,+fma,-avx512f'` | Replace the feature list for an x86-64 export and keep the preset CPU. |
+| `export GODOT_LLVM_FEATURES='+crc,+aes'` | Replace the feature list for an ARM64 export and keep the preset CPU. |
+| `unset GODOT_LLVM_FEATURES` | Return to the preset for subsequent builds. |
+
+Use comma-separated LLVM flags without spaces. The list applies to every selected architecture.
+Omit `godot_llvm_features` when linking with the variable set. Pass `godot_llvm_cpu` only for an explicit list with a custom preset CPU.
+For Web, the exporter still appends the [thread settings](web.md).
+
+Use `native` for a single architecture matching the editor. Line 5 of the manifest records `native:<cpu>`.
+Line 6 lists any extra flags detected by LLVM and can be empty. Linking on another machine preserves the export CPU.
+Only run the game on CPUs that support the selected instructions. For distribution across different CPUs, keep a compatible baseline.
+
 ## Execution modes
 
 Every AOT template includes class declarations, fields, constants, signals and function metadata. The PCK keeps resource UIDs and global class names. It omits the selected `.gd` files, token buffers and script remaps. Script paths and literal strings can still be visible in the game.
@@ -82,6 +103,7 @@ Use only the listed files. The directory can contain objects from earlier export
 | Editor build | `LLVM_SYS_231_PREFIX` | Directory with `bin/llvm-config` and LLVM 23.1 |
 | Editor build | `GODOT_LLVM_CLANG` | Absolute path to `clang++` 23 |
 | Test build | `JOBS` | Limits parallel jobs in `verify.py` |
+| Export and template build | `GODOT_LLVM_FEATURES` | Selects [CPU features](#cpu-features) or `native` |
 | Release export | `GODOT_LLVM_LTO=1` | Merges script modules before optimization |
 | Release export | `GODOT_LLVM_PROFILE_GENERATE=1` | Adds training counters |
 | Training run | `GODOT_LLVM_PROFILE_OUT` | File for counters at normal exit |

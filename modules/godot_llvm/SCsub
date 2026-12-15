@@ -52,7 +52,18 @@ elif generated:
         fail(f"incomplete export at {directory}")
     if len(lines) < 6 or lines[:3] != [env["platform"], env["arch"], env["target"]]:
         fail("export platform, architecture or profile does not match template")
+    override = os.environ.get("GODOT_LLVM_FEATURES", "").strip()
     features = env["godot_llvm_features"]
+    if override == "native":
+        # LLVM resolved these values on the export host, which may differ from the linker host.
+        if env["platform"] == "web" or not re.fullmatch(r"native:[\w.-]+", lines[4]):
+            fail("GODOT_LLVM_FEATURES=native requires a native export")
+        if env["godot_llvm_cpu"] != "generic" or features:
+            fail("GODOT_LLVM_FEATURES=native replaces godot_llvm_cpu and godot_llvm_features")
+    elif override:
+        if features and features != override:
+            fail("godot_llvm_features differs from GODOT_LLVM_FEATURES")
+        features = override
     if env["platform"] == "web":
         if lines[3] != "wasm32-unknown-emscripten":
             fail("expected a wasm32 Emscripten export")
@@ -60,7 +71,7 @@ elif generated:
         features = f"{features},{thread_features}" if features else thread_features
         if not lines[5].endswith(thread_features):
             fail("Web preset variant/thread_support differs from the template threads setting")
-    if lines[4:6] != [env["godot_llvm_cpu"], features]:
+    if override != "native" and lines[4:6] != [env["godot_llvm_cpu"], features]:
         fail("CPU/features differ from the template configuration")
     if env["platform"] == "android":
         api = re.search(r"[0-9]+$", lines[3])

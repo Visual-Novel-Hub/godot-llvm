@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from build import ENGINE, OUT, ROOT, build, prepare
 
@@ -230,6 +231,43 @@ def check_statements(profile, command):
                 and "godot-llvm returned debug_stop" in output and "GODOT_LLVM_PASS" in output, output[-1500:])
 
 
+def check_cpu_features():
+    with tempfile.TemporaryDirectory(dir=DEST) as temp:
+        project = Path(temp) / "project"
+        shutil.copytree(PROJECT, project, ignore=shutil.ignore_patterns(".godot"))
+        editor = [binary("editor"), "--headless", "--path", project, "--export-pack"]
+        game = Path(temp) / "cpu"
+        pack = game.with_suffix(".pck")
+        generated = project / ".godot/godot-llvm"
+        folder = generated / SYSTEM / ARCH / "release"
+        manifest = folder / "godot_llvm.objects"
+        presets = project / "export_presets.cfg"
+        flags = "+crc,-aes" if MAC else "+sse4.2,-avx"
+        preset_flags = "+aes" if MAC else "+avx"
+        arch_option = f'binary_format/architecture="{ARCH}"'
+        presets.write_text(presets.read_text().replace(arch_option, f'{arch_option}\ngodot_llvm/{ARCH}/features="{preset_flags}"'))
+        for value, expected in [("", preset_flags), (flags, flags)]:
+            execute("cpu-flags", [*editor, PRESET, pack], GODOT_LLVM_FEATURES=value)
+            lines = manifest.read_text().splitlines()
+            require(lines[4:6] == ["generic", expected], lines)
+        with patch.dict(os.environ, GODOT_LLVM_FEATURES=flags):
+            build(*FLAGS, "target=template_release", f"godot_llvm_generated={folder}")
+        execute("cpu-invalid", [*editor, PRESET, pack], GODOT_LLVM_FEATURES="+avx,,+aes",
+                expected_failure="GODOT_LLVM_FEATURES expects")
+        execute("cpu-cross", [*editor, "Android", pack], GODOT_LLVM_FEATURES="native",
+                expected_failure="requires the editor architecture")
+        require(not (generated / "android").exists(), "partial native multi-architecture export")
+        with patch.dict(os.environ, GODOT_LLVM_FEATURES="native"):
+            execute("cpu-native", [*editor, PRESET, pack])
+            lines = manifest.read_text().splitlines()
+            require(lines[4].startswith("native:") and lines[4] != "native:", lines)
+            build(*FLAGS, "target=template_release", f"godot_llvm_generated={folder}")
+        shutil.copy2(binary("template_release"), game)
+        output = execute("cpu-run", [game, "--headless", "--quit-after", "10"], GODOT_LLVM_TRACE="1")
+        require("GODOT_LLVM_PASS 343 11 4" in output and "godot-llvm returned" in output, output[-1500:])
+        print(f"CPU features and {lines[4]} verified")
+
+
 def check_mismatch():
     # Keep method names and signatures identical while changing the digest.
     with tempfile.TemporaryDirectory(dir=DEST) as temp:
@@ -399,6 +437,7 @@ def main():
     build(*FLAGS, "target=editor")
     for profile in ("debug", "release"):
         check(profile)
+    check_cpu_features()
     check_mismatch()
     check_strict()
     export("cross", "Android")

@@ -1,14 +1,31 @@
 #include "export_plugin.h"
+#include "backend.h"
 #include "compile.h"
 #include "../runtime.h"
 
+#include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/os/os.h"
+#include "core/string/char_utils.h"
 
 static PackedStringArray architectures(const String &os) {
 	if (os == "web") {
 		return { "wasm32" };
 	}
 	return { "arm64", "arm32", "x86_64", "x86_32" };
+}
+
+static bool valid_feature(const String &feature) {
+	if (feature.length() < 2 || (feature[0] != '+' && feature[0] != '-') || !is_ascii_alphanumeric_char(feature[1])) {
+		return false;
+	}
+	for (int i = 2; i < feature.length(); ++i) {
+		const char32_t c = feature[i];
+		if (!is_ascii_alphanumeric_char(c) && c != '-' && c != '_' && c != '.') {
+			return false;
+		}
+	}
+	return true;
 }
 
 void AotExportPlugin::_get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options) const {
@@ -58,8 +75,24 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 	if (os == "linux") {
 		os = "linuxbsd";
 	}
+	const String features = OS::get_singleton()->get_environment("GODOT_LLVM_FEATURES").strip_edges();
+	const bool native = features == "native";
+	const PackedStringArray arches = architectures(os);
+	if (native) {
+		// Check the whole preset before writing the first architecture.
+		const String host = Engine::get_singleton()->get_architecture_name();
+		for (const String &arch : arches) {
+			ERR_FAIL_COND_V_MSG(p_features.has(arch) && arch != host, ERR_INVALID_PARAMETER,
+					"GODOT_LLVM_FEATURES=native requires the editor architecture " + host + ", got " + arch + ".");
+		}
+	} else if (!features.is_empty()) {
+		for (const String &feature : features.split(",")) {
+			ERR_FAIL_COND_V_MSG(!valid_feature(feature), ERR_INVALID_PARAMETER,
+					"GODOT_LLVM_FEATURES expects native or a comma-separated list of +feature and -feature flags.");
+		}
+	}
 	String fingerprint;
-	for (const String &arch : architectures(os)) {
+	for (const String &arch : arches) {
 		if (!p_features.has(arch)) {
 			continue;
 		}
@@ -70,9 +103,18 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		target.arch = arch;
 		target.platform = os;
 		target.directory = root.path_join(os).path_join(arch);
-		target.cpu = get_option("godot_llvm/" + arch + "/cpu");
-		target.features = get_option("godot_llvm/" + arch + "/features");
-		ERR_FAIL_COND_V_MSG(target.cpu == "native" || target.cpu.is_empty() || target.cpu.contains("\n") || target.features.contains("\n"), ERR_INVALID_PARAMETER, "godot-llvm requires explicit target settings.");
+		target.native = native;
+		if (native) {
+			target.cpu = String::utf8(godot_llvm_host_cpu());
+			target.features = String::utf8(godot_llvm_host_features());
+			ERR_FAIL_COND_V_MSG(target.cpu.is_empty() || (target.cpu == "generic" && target.features.is_empty()),
+					ERR_UNAVAILABLE, "GODOT_LLVM_FEATURES=native could not detect the host CPU.");
+		} else {
+			target.cpu = get_option("godot_llvm/" + arch + "/cpu");
+			target.features = features.is_empty() ? String(get_option("godot_llvm/" + arch + "/features")) : features;
+			ERR_FAIL_COND_V_MSG(target.cpu == "native" || target.cpu.begins_with("native:") || target.cpu.is_empty() || target.cpu.contains("\n") || target.features.contains("\n"),
+					ERR_INVALID_PARAMETER, "godot-llvm requires explicit preset settings. Use GODOT_LLVM_FEATURES=native for the host CPU.");
+		}
 		const String cpu_arch = arch == "arm64" ? "aarch64" : arch == "arm32" ? "armv7a" : arch == "x86_32" ? "i686" : "x86_64";
 		if (os == "web") {
 			target.triple = "wasm32-unknown-emscripten";
