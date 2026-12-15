@@ -5,12 +5,19 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/io/file_access.h"
+#include "core/io/image.h"
+#include "core/io/marshalls.h"
 #include "core/input/input.h"
 #include "core/os/mutex.h"
 #include "core/variant/variant_internal.h"
+#include "core/variant/variant_parser.h"
+#include "core/variant/variant_utility.h"
 #include "modules/gdscript/gdscript_lambda_callable.h"
 #include "modules/gdscript/gdscript_utility_functions.h"
 #include "scene/resources/material.h"
+#include "scene/resources/font.h"
+#include "scene/gui/control.h"
+#include "scene/gui/label.h"
 #ifndef _3D_DISABLED
 #include "scene/3d/camera_3d.h"
 #ifndef PHYSICS_3D_DISABLED
@@ -123,6 +130,15 @@ static int32_t store(Frame *f, Id dst, const Variant &value) {
 	return f->error.is_empty() ? 0 : -1;
 }
 
+// Only for fresh results. Move the owned reference into the frame without
+// incrementing and immediately decrementing its reference count.
+static int32_t store_owned(Frame *f, Id dst, Variant value) {
+	if (dst >> 28 != 7) {
+		slot(f, dst) = std::move(value);
+	}
+	return f->error.is_empty() ? 0 : -1;
+}
+
 static int32_t convert(Frame *f, Variant &dst, const Variant &src, Id type) {
 	if (type == Variant::NIL || type == uint32_t(src.get_type())) {
 		dst = src;
@@ -220,7 +236,9 @@ static _FORCE_INLINE_ int32_t store_inline(Frame *f, Id dst, T value) {
 	static_assert(VariantInternalAccessor<T>::is_local && std::is_trivially_destructible_v<T>);
 	if (dst >> 28 != 7) {
 		Variant &target = slot(f, dst);
-		VariantInternal::initialize(&target, GetTypeInfo<T>::VARIANT_TYPE);
+		if (target.get_type() != GetTypeInfo<T>::VARIANT_TYPE) {
+			VariantInternal::initialize(&target, GetTypeInfo<T>::VARIANT_TYPE);
+		}
 		VariantInternalAccessor<T>::set(&target, value);
 	}
 	return f->error.is_empty() ? 0 : -1;
@@ -228,6 +246,75 @@ static _FORCE_INLINE_ int32_t store_inline(Frame *f, Id dst, T value) {
 
 extern "C" int32_t godot_llvm_rt_typeof(Frame *f, Id dst, Id src) {
 	return store_inline(f, dst, int64_t(slot(f, src).get_type()));
+}
+
+// var_to_str uses multiline strings. Only quotes and backslashes are
+// escaped. Append runs of already valid UTF-32 directly to the result.
+static void append_quoted(String &out, const String &text) {
+	out += '"';
+	int start = 0;
+	for (int i = 0; i < text.length(); ++i) {
+		if (text[i] == '"' || text[i] == '\\') {
+			out.append_utf32_unchecked(Span(text.ptr() + start, i - start));
+			out += '\\';
+			start = i;
+		}
+	}
+	if (start < text.length()) {
+		out.append_utf32_unchecked(Span(text.ptr() + start, text.length() - start));
+	}
+	out += '"';
+}
+
+static Error append_token(void *data, const String &token) {
+	*static_cast<String *>(data) += token;
+	return OK;
+}
+
+static void append_variant(String &out, const Variant &value, int depth) {
+	if (value.get_type() == Variant::STRING) {
+		append_quoted(out, *VariantInternal::get_string(&value));
+		return;
+	}
+	if (depth <= MAX_RECURSION && value.get_type() == Variant::DICTIONARY) {
+		Dictionary dict = value;
+		if (!dict.is_typed()) {
+			LocalVector<Variant> keys = dict.get_key_list();
+			keys.sort_custom<StringLikeVariantOrder>();
+			out += "{";
+			for (uint32_t i = 0; i < keys.size(); ++i) {
+				out += i ? ",\n" : "\n";
+				append_variant(out, keys[i], depth + 1);
+				out += ": ";
+				append_variant(out, dict[keys[i]], depth + 1);
+			}
+			out += keys.is_empty() ? "}" : "\n}";
+			return;
+		}
+	}
+	if (depth <= MAX_RECURSION && value.get_type() == Variant::ARRAY) {
+		const Array array = value;
+		if (!array.is_typed()) {
+			out += "[";
+			for (int i = 0; i < array.size(); ++i) {
+				if (i) {
+					out += ", ";
+				}
+				append_variant(out, array[i], depth + 1);
+			}
+			out += "]";
+			return;
+		}
+	}
+	// Preserve Godot's typed containers, numeric formatting, resources and
+	// recursion limit, including when nested in a specialized container.
+	VariantWriter::write(value, append_token, &out, nullptr, nullptr, false, depth);
+}
+
+extern "C" int32_t godot_llvm_rt_var_to_str(Frame *f, Id dst, Id src) {
+	String result;
+	append_variant(result, slot(f, src), 0);
+	return store(f, dst, result);
 }
 
 extern "C" int32_t godot_llvm_rt_boolean(Frame *f, Id dst, Id value) {
@@ -390,6 +477,7 @@ static int32_t evaluate(Frame *f, Id dst, Variant::Operator op, const Variant &l
 			case Variant::VECTOR2: return vector_op<Vector2>(f, dst, op, lhs, rhs);
 			case Variant::VECTOR3: return vector_op<Vector3>(f, dst, op, lhs, rhs);
 			case Variant::VECTOR4: return vector_op<Vector4>(f, dst, op, lhs, rhs);
+			case Variant::COLOR: return vector_op<Color>(f, dst, op, lhs, rhs);
 			default: break;
 		}
 	}
@@ -410,6 +498,7 @@ static _FORCE_INLINE_ void *math_payload(Variant &v, Id tag) {
 		case Variant::VECTOR2: return VariantInternal::get_vector2(&v);
 		case Variant::VECTOR3: return VariantInternal::get_vector3(&v);
 		case Variant::VECTOR4: return VariantInternal::get_vector4(&v);
+		case Variant::COLOR: return VariantInternal::get_color(&v);
 		case Variant::TRANSFORM2D: return VariantInternal::get_transform2d(&v);
 		case Variant::BASIS: return VariantInternal::get_basis(&v);
 		case Variant::TRANSFORM3D: return VariantInternal::get_transform(&v);
@@ -454,22 +543,55 @@ extern "C" int32_t godot_llvm_rt_unary(Frame *f, Id dst, Id op, Id src) {
 }
 // The caller either loads immediately or runs a read-only typed loop.
 // No pointer survives a callback, a COW mutation or suspension.
-extern "C" const void *godot_llvm_packed_data(const Variant *value, int64_t *size) {
-	auto data = [size](const auto *array) -> const void * {
-		*size = array->size();
-		return array->ptr();
-	};
-	switch (value->get_type()) {
-		case Variant::PACKED_BYTE_ARRAY: return data(VariantInternal::get_byte_array(value));
-		case Variant::PACKED_INT32_ARRAY: return data(VariantInternal::get_int32_array(value));
-		case Variant::PACKED_INT64_ARRAY: return data(VariantInternal::get_int64_array(value));
-		case Variant::PACKED_FLOAT32_ARRAY: return data(VariantInternal::get_float32_array(value));
-		case Variant::PACKED_FLOAT64_ARRAY: return data(VariantInternal::get_float64_array(value));
-		case Variant::PACKED_VECTOR2_ARRAY: return data(VariantInternal::get_vector2_array(value));
-		case Variant::PACKED_VECTOR3_ARRAY: return data(VariantInternal::get_vector3_array(value));
-		case Variant::PACKED_VECTOR4_ARRAY: return data(VariantInternal::get_vector4_array(value));
-		default: *size = 0; return nullptr;
+template <class V, class F>
+static _FORCE_INLINE_ auto with_packed(V &v, F visit) {
+	switch (v.get_type()) {
+		case Variant::PACKED_BYTE_ARRAY: return visit(*VariantInternal::get_byte_array(&v));
+		case Variant::PACKED_INT32_ARRAY: return visit(*VariantInternal::get_int32_array(&v));
+		case Variant::PACKED_INT64_ARRAY: return visit(*VariantInternal::get_int64_array(&v));
+		case Variant::PACKED_FLOAT32_ARRAY: return visit(*VariantInternal::get_float32_array(&v));
+		case Variant::PACKED_FLOAT64_ARRAY: return visit(*VariantInternal::get_float64_array(&v));
+		case Variant::PACKED_STRING_ARRAY: return visit(*VariantInternal::get_string_array(&v));
+		case Variant::PACKED_VECTOR2_ARRAY: return visit(*VariantInternal::get_vector2_array(&v));
+		case Variant::PACKED_VECTOR3_ARRAY: return visit(*VariantInternal::get_vector3_array(&v));
+		case Variant::PACKED_COLOR_ARRAY: return visit(*VariantInternal::get_color_array(&v));
+		case Variant::PACKED_VECTOR4_ARRAY: return visit(*VariantInternal::get_vector4_array(&v));
+		default: CRASH_NOW();
 	}
+}
+
+static _FORCE_INLINE_ bool packed(const Variant &v) {
+	return v.get_type() >= Variant::PACKED_BYTE_ARRAY && v.get_type() <= Variant::PACKED_VECTOR4_ARRAY;
+}
+
+// A generated load or store consumes this pointer immediately. Keep the
+// bounds check and COW transition in Godot, without exposing Vector's layout.
+extern "C" const void *godot_llvm_rt_packed_at(Frame *f, Id base, Id tag, int64_t index, Id write) {
+	Variant &v = slot(f, base);
+	if (unlikely(v.get_type() != tag || !packed(v) || tag == Variant::PACKED_STRING_ARRAY || sizeof(real_t) != 4)) {
+		return nullptr;
+	}
+	return with_packed(v, [&](auto &array) -> const void * {
+		const int64_t size = array.size();
+		if (index < 0) {
+			index += size;
+		}
+		if (unlikely(index < 0 || index >= size)) {
+			return nullptr;
+		}
+		return (write ? array.ptrw() : array.ptr()) + index;
+	});
+}
+
+extern "C" const void *godot_llvm_packed_data(const Variant *value, int64_t *size) {
+	if (!packed(*value) || value->get_type() == Variant::PACKED_STRING_ARRAY) {
+		*size = 0;
+		return nullptr;
+	}
+	return with_packed(*value, [size](const auto &array) -> const void * {
+		*size = array.size();
+		return array.ptr();
+	});
 }
 
 // GDScriptDataType::is_type has already checked the typed array. Godot
@@ -481,9 +603,18 @@ extern "C" const void *godot_llvm_array_data(const Variant *value, int64_t *size
 	return array.is_empty() ? nullptr : VariantInternal::get_opaque_pointer(&array.get(0));
 }
 
-static bool packed_number(Variant::Type type) {
-	return (type >= Variant::PACKED_BYTE_ARRAY && type <= Variant::PACKED_FLOAT64_ARRAY) ||
-			type == Variant::PACKED_VECTOR2_ARRAY || type == Variant::PACKED_VECTOR3_ARRAY || type == Variant::PACKED_VECTOR4_ARRAY;
+// Copy before writing dst, including when dst aliases the container.
+template <class T>
+static _FORCE_INLINE_ int32_t store_packed(Frame *f, Id dst, T item) {
+	if constexpr (std::is_integral_v<T>) {
+		return store_inline(f, dst, int64_t(item));
+	} else if constexpr (std::is_floating_point_v<T>) {
+		return store_inline(f, dst, double(item));
+	} else if constexpr (std::is_same_v<T, String>) {
+		return store(f, dst, Variant(item));
+	} else {
+		return store_inline(f, dst, item);
+	}
 }
 
 // Read the element by value before touching a possibly aliased destination.
@@ -496,21 +627,15 @@ static _FORCE_INLINE_ int32_t store_element(Frame *f, Id dst, const Variant &ite
 		case Variant::VECTOR2: return store_inline(f, dst, *VariantInternal::get_vector2(&item));
 		case Variant::VECTOR3: return store_inline(f, dst, *VariantInternal::get_vector3(&item));
 		case Variant::VECTOR4: return store_inline(f, dst, *VariantInternal::get_vector4(&item));
+		case Variant::COLOR: return store_inline(f, dst, *VariantInternal::get_color(&item));
+		case Variant::VECTOR2I: return store_inline(f, dst, *VariantInternal::get_vector2i(&item));
+		case Variant::VECTOR3I: return store_inline(f, dst, *VariantInternal::get_vector3i(&item));
+		case Variant::VECTOR4I: return store_inline(f, dst, *VariantInternal::get_vector4i(&item));
+		case Variant::RECT2: return store_inline(f, dst, *VariantInternal::get_rect2(&item));
+		case Variant::RECT2I: return store_inline(f, dst, *VariantInternal::get_rect2i(&item));
+		case Variant::PLANE: return store_inline(f, dst, *VariantInternal::get_plane(&item));
+		case Variant::QUATERNION: return store_inline(f, dst, *VariantInternal::get_quaternion(&item));
 		default: return store(f, dst, Variant(item));
-	}
-}
-
-static Variant packed_item(Variant::Type type, const void *ptr, int64_t index) {
-	switch (type) {
-		case Variant::PACKED_BYTE_ARRAY: return static_cast<const uint8_t *>(ptr)[index];
-		case Variant::PACKED_INT32_ARRAY: return static_cast<const int32_t *>(ptr)[index];
-		case Variant::PACKED_INT64_ARRAY: return static_cast<const int64_t *>(ptr)[index];
-		case Variant::PACKED_FLOAT32_ARRAY: return static_cast<const float *>(ptr)[index];
-		case Variant::PACKED_FLOAT64_ARRAY: return static_cast<const double *>(ptr)[index];
-		case Variant::PACKED_VECTOR2_ARRAY: return static_cast<const Vector2 *>(ptr)[index];
-		case Variant::PACKED_VECTOR3_ARRAY: return static_cast<const Vector3 *>(ptr)[index];
-		case Variant::PACKED_VECTOR4_ARRAY: return static_cast<const Vector4 *>(ptr)[index];
-		default: return Variant();
 	}
 }
 
@@ -528,21 +653,30 @@ extern "C" int32_t godot_llvm_rt_get(Frame *f, Id dst, Id base, Id index) {
 			return store_element(f, dst, array.get(int(i)));
 		}
 	}
-	if (key.get_type() == Variant::INT && packed_number(container.get_type())) {
-		int64_t count;
-		const void *ptr = godot_llvm_packed_data(&container, &count);
-		int64_t i = *VariantInternal::get_int(&key);
-		if (i < 0) {
-			i += count;
-		}
-		if (i >= 0 && i < count) {
-			return store(f, dst, packed_item(container.get_type(), ptr, i));
-		}
+	if (key.get_type() == Variant::INT && packed(container)) {
+		return with_packed(container, [&](const auto &array) -> int32_t {
+			int64_t i = *VariantInternal::get_int(&key);
+			if (i < 0) {
+				i += array.size();
+			}
+			return i >= 0 && i < array.size() ? store_packed(f, dst, array[i]) : fail(f, "Invalid index.");
+		});
 	}
 	bool valid = false;
 	const Variant value = container.get(key, &valid);
 	return valid ? store(f, dst, value) : fail(f, "Invalid index.");
 }
+extern "C" int32_t godot_llvm_rt_array_index(Frame *f, Id dst, Id base, Id index, Id key) {
+	const Variant &v = slot(f, base);
+	if (likely(v.get_type() == Variant::ARRAY)) {
+		const Array &array = *VariantInternal::get_array(&v);
+		if (likely(index < uint32_t(array.size()))) {
+			return store_element(f, dst, array.get(index));
+		}
+	}
+	return godot_llvm_rt_get(f, dst, base, key);
+}
+
 #ifdef DEBUG_ENABLED
 static String dictionary_name(const Dictionary &map) {
 	if (!map.is_typed()) {
@@ -615,8 +749,29 @@ extern "C" int32_t godot_llvm_rt_dict_get(Frame *f, Id dst, Id base, Id index, I
 }
 
 extern "C" int32_t godot_llvm_rt_set(Frame *f, Id base, Id index, Id src) {
+	Variant &target = slot(f, base);
+	const Variant &key = slot(f, index);
+	const Variant &item = slot(f, src);
+	if (packed(target) && key.get_type() == Variant::INT) {
+		const bool written = with_packed(target, [&](auto &array) {
+			using T = std::decay_t<decltype(*array.ptr())>;
+			int64_t i = *VariantInternal::get_int(&key);
+			if (i < 0) {
+				i += array.size();
+			}
+			if (i < 0 || i >= array.size() || item.get_type() != GetTypeInfo<T>::VARIANT_TYPE) {
+				return false;
+			}
+			// Vector::set keeps Godot's copy-on-write and reference semantics.
+			array.set(i, VariantInternalAccessor<T>::get(&item));
+			return true;
+		});
+		if (written) {
+			return 0;
+		}
+	}
 	bool valid = false;
-	slot(f, base).set(slot(f, index), slot(f, src), &valid);
+	target.set(key, item, &valid);
 	return valid ? 0 : fail(f, "Invalid indexed assignment.");
 }
 extern "C" int32_t godot_llvm_rt_dict_set(Frame *f, Id src, Id base, Id index, Id shape) {
@@ -727,7 +882,7 @@ struct Accessor {
 		direct_get = [](Frame *f, Id dst, Object *obj) -> int32_t {
 			// Take the value before replacing any slot which may own the receiver.
 			const T value = (static_cast<C *>(obj)->*Getter)();
-			if constexpr (std::is_same_v<T, Vector3>) {
+			if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, Color> || std::is_same_v<T, Vector2> || std::is_same_v<T, Vector3>) {
 				return store_inline(f, dst, value);
 			} else {
 				static_assert(std::is_same_v<T, Basis> || std::is_same_v<T, Transform3D>);
@@ -801,6 +956,50 @@ static const Accessor *property(Object *object, Id name) {
 		}
 	}
 	a = { cls.data_unique_pointer(), name, get, set, read, write };
+	if (get && set && get->get_instance_class() == CanvasItem::get_class_static() &&
+			set->get_instance_class() == CanvasItem::get_class_static()) {
+		if (names[name] == SNAME("material") && get->get_argument_type(-1) == Variant::OBJECT) {
+			a.read_type = Variant::OBJECT;
+			a.direct_get = [](Frame *f, Id dst, Object *obj) {
+				return store_owned(f, dst, static_cast<CanvasItem *>(obj)->get_material());
+			};
+		} else if (names[name] == SNAME("visible")) {
+			a.specialize<CanvasItem, &CanvasItem::is_visible, &CanvasItem::set_visible>();
+		} else if (names[name] == SNAME("modulate")) {
+			a.specialize<CanvasItem, &CanvasItem::get_modulate, &CanvasItem::set_modulate>();
+		} else if (names[name] == SNAME("z_index") && write == Variant::INT) {
+			a.direct_set = [](Object *o, const Variant *v) { static_cast<CanvasItem *>(o)->set_z_index(*VariantInternal::get_int(v)); };
+		}
+		return &a;
+	}
+	if (get && set && get->get_instance_class() == Label::get_class_static() &&
+			set->get_instance_class() == Label::get_class_static()) {
+		if (names[name] == SNAME("text") && read == Variant::STRING) {
+			a.direct_get = [](Frame *f, Id dst, Object *obj) {
+				return store_owned(f, dst, static_cast<Label *>(obj)->get_text());
+			};
+		} else if (names[name] == SNAME("horizontal_alignment") && read == Variant::INT) {
+			a.direct_get = [](Frame *f, Id dst, Object *obj) {
+				return store_inline(f, dst, int64_t(static_cast<Label *>(obj)->get_horizontal_alignment()));
+			};
+		}
+		return &a;
+	}
+	if (get && set && get->get_instance_class() == Control::get_class_static() &&
+			set->get_instance_class() == Control::get_class_static()) {
+		if (names[name] == SNAME("size") && read == Variant::VECTOR2) {
+			a.direct_get = [](Frame *f, Id dst, Object *obj) {
+				return store_inline(f, dst, static_cast<Control *>(obj)->get_size());
+			};
+		} else if (names[name] == SNAME("scale")) {
+			a.specialize<Control, &Control::get_scale, &Control::set_scale>();
+		} else if (names[name] == SNAME("rotation") && write == Variant::FLOAT) {
+			a.direct_set = [](Object *o, const Variant *v) { static_cast<Control *>(o)->set_rotation(*VariantInternal::get_float(v)); };
+		} else if (names[name] == SNAME("position") && write == Variant::VECTOR2) {
+			a.direct_set = [](Object *o, const Variant *v) { static_cast<Control *>(o)->set_position(*VariantInternal::get_vector2(v)); };
+		}
+		return &a;
+	}
 #ifndef _3D_DISABLED
 	if (get && set && get->get_instance_class() == set->get_instance_class()) {
 		if (get->get_instance_class() == Node3D::get_class_static()) {
@@ -896,19 +1095,55 @@ static const Resolved *site_for(Id &name) {
 
 extern "C" int32_t godot_llvm_rt_get_named(Frame *f, Id dst, Id base, Id name) {
 	const Variant &v = slot(f, base);
-	Variant result;
 	const Resolved *r = site_for(name);
+	if (v.get_type() == Variant::DICTIONARY) {
+		if (const Variant *item = VariantInternal::get_dictionary(&v)->getptr(names[name])) {
+			return store_element(f, dst, *item);
+		}
+	}
+	if (v.get_type() == Variant::COLOR && names[name] == SNAME("a")) {
+		return store_inline(f, dst, double(VariantInternal::get_color(&v)->a));
+	}
+	Variant result;
 	if (r && r->get && v.get_type() == r->type) {
+		// A validated getter can reuse a typed temporary. Keep the copy
+		// when the destination aliases the receiver or changes type.
+		if (dst >> 28 == 6) {
+			Variant &target = slot(f, dst);
+			if (&target != &v && target.get_type() == r->result) {
+				r->get(&v, &target);
+				return f->error.is_empty() ? 0 : -1;
+			}
+		}
 		VariantInternal::initialize(&result, r->result);
 		r->get(&v, &result);
 		return store(f, dst, result);
 	}
 	if (v.get_type() == Variant::OBJECT) {
 		Object *obj = v.get_validated_object();
-		const Accessor *a = obj && !obj->get_script_instance() ? property(obj, name) : nullptr;
+		const Accessor *a = obj && (!obj->get_script_instance() || canvas_properties[name]) ? property(obj, name) : nullptr;
 		if (a && a->read_type != Variant::NIL) {
-			return a->read(f, dst, obj);
+			ScriptInstance *script = obj->get_script_instance();
+			if (!script) {
+				return a->read(f, dst, obj);
+			}
+			// Preserve Object::get's script-first order. A script hook can
+			// evict the cache entry or even free the original receiver.
+			if (auto read = a->direct_get) {
+				const ObjectID id = obj->get_instance_id();
+				if (script->get(names[name], result)) {
+					return store(f, dst, result);
+				}
+				return ObjectDB::get_instance(id) == obj ? read(f, dst, obj) : fail(f, "Freed property receiver.");
+			}
 		}
+		// Variant::get_named would repeat the ObjectDB lookup here. No
+		// script code has run on this branch, so the receiver is still valid.
+		bool valid = false;
+		if (obj) {
+			result = obj->get(names[name], &valid);
+		}
+		return valid ? store(f, dst, result) : fail(f, "Cannot read " + String(names[name]));
 	} else if (const BuiltinMember *a = member(v.get_type(), name); a && a->get) {
 		VariantInternal::initialize(&result, a->value);
 		a->get(&v, &result);
@@ -928,10 +1163,31 @@ extern "C" int32_t godot_llvm_rt_set_named(Frame *f, Id base, Id src, Id name) {
 	}
 	if (v.get_type() == Variant::OBJECT) {
 		Object *obj = v.get_validated_object();
-		const Accessor *a = obj && !obj->get_script_instance() ? property(obj, name) : nullptr;
-		if (a && a->write(obj, value)) {
-			return 0;
+		const Accessor *a = obj && (!obj->get_script_instance() || canvas_properties[name]) ? property(obj, name) : nullptr;
+		if (a && a->write_type != Variant::NIL && a->write_type == value->get_type()) {
+			ScriptInstance *script = obj->get_script_instance();
+			if (!script) {
+				a->write(obj, value);
+				return 0;
+			}
+			if (auto write = a->direct_set) {
+				const ObjectID id = obj->get_instance_id();
+				const Variant copy = *value;
+				if (script->set(names[name], copy)) {
+					return 0;
+				}
+				if (ObjectDB::get_instance(id) != obj) {
+					return fail(f, "Freed property receiver.");
+				}
+				write(obj, &copy);
+				return 0;
+			}
 		}
+		bool valid = false;
+		if (obj) {
+			obj->set(names[name], *value, &valid);
+		}
+		return valid ? 0 : fail(f, "Cannot write " + String(names[name]));
 	} else if (const BuiltinMember *a = member(v.get_type(), name); a && a->set && a->value == value->get_type()) {
 		a->set(&v, value);
 		return 0;
@@ -941,7 +1197,15 @@ extern "C" int32_t godot_llvm_rt_set_named(Frame *f, Id base, Id src, Id name) {
 	return valid ? 0 : fail(f, "Cannot write " + String(names[name]));
 }
 static Variant *static_slot(Frame *f, Id base, Id index) {
-	GDScript *script = Object::cast_to<GDScript>(slot(f, base).get_validated_object());
+	if (base >> 28 == 1) {
+		return f->function->get_script()->aot_static_slot(index);
+	}
+	// A script constant owns a reference. Never cache its storage pointer
+	// across calls, reloads or changes to the static variable array.
+	Variant &v = slot(f, base);
+	Object *obj = base >> 28 == 3 && v.get_type() == Variant::OBJECT && VariantInternal::get_object_id(&v).is_ref_counted()
+			? *VariantInternal::get_object(&v) : v.get_validated_object();
+	GDScript *script = Object::cast_to<GDScript>(obj);
 	return script ? script->aot_static_slot(index) : nullptr;
 }
 extern "C" int32_t godot_llvm_rt_get_static(Frame *f, Id dst, Id base, Id index) {
@@ -956,6 +1220,54 @@ extern "C" int32_t godot_llvm_rt_set_static(Frame *f, Id src, Id base, Id index)
 	*value = slot(f, src);
 	return 0;
 }
+// STORE_GLOBAL is emitted only for autoload singletons. Their slot is
+// reserved before instantiation and filled in place. Resolve on first use
+// since activation precedes registration and editor indices may differ.
+static _FORCE_INLINE_ const Variant *autoload_value(Id name) {
+	auto *lang = GDScriptLanguage::get_singleton();
+	uint32_t slot_plus_one = autoload_indices[name].get();
+	if (unlikely(!slot_plus_one)) {
+		const int *index = lang->get_global_map().getptr(names[name]);
+		if (!index || *index < 0) {
+			return nullptr;
+		}
+		slot_plus_one = uint32_t(*index) + 1;
+		autoload_indices[name].set(slot_plus_one);
+	}
+	if (unlikely(slot_plus_one > uint32_t(lang->get_global_array_size()))) {
+		return nullptr;
+	}
+	return &lang->get_global_array()[slot_plus_one - 1];
+}
+
+extern "C" int32_t godot_llvm_rt_autoload(Frame *f, Id dst, Id name) {
+	const Variant *value = autoload_value(name);
+	return value ? store(f, dst, *value) : fail(f, "Missing global " + String(names[name]));
+}
+
+extern "C" int32_t godot_llvm_rt_autoload_property(Frame *f, Id dst, Id receiver, Id name, Id property) {
+	const Variant *value = autoload_value(name);
+	if (!value) {
+		return fail(f, "Missing global " + String(names[name]));
+	}
+	// Autoload Nodes are non-owning. Hold no pointers into the global array
+	// across Object::get, which may call a script getter. A live temporary
+	// must be overwritten normally to preserve destruction order.
+	if (value->get_type() == Variant::OBJECT && !VariantInternal::get_object_id(value).is_ref_counted() &&
+			slot(f, receiver).get_type() == Variant::NIL) {
+		Object *obj = value->get_validated_object();
+		bool valid = false;
+		if (obj) {
+			const Variant result = obj->get(names[property], &valid);
+			return valid ? store(f, dst, result) : fail(f, "Cannot read " + String(names[property]));
+		}
+	}
+	if (store(f, receiver, *value) < 0) {
+		return -1;
+	}
+	return godot_llvm_rt_get_named(f, dst, receiver, property);
+}
+
 extern "C" int32_t godot_llvm_rt_global(Frame *f, Id dst, Id name) {
 	const StringName &key = names[name];
 	auto *lang = GDScriptLanguage::get_singleton();
@@ -997,7 +1309,14 @@ extern "C" int32_t godot_llvm_rt_cast(Frame *f, Id dst, Id src, Id type, Id scri
 	}
 #endif
 	if (type == Variant::OBJECT) {
-		return store(f, dst, matches_object(f, v, script, native) ? v : Variant());
+		// A temporary owns its RefCounted value. The self/class slots
+		// can be borrowed and must keep the normal lifetime check.
+		if (!script && src >> 28 == 6 && dst >> 28 == 6 && v.get_type() == Variant::OBJECT &&
+				VariantInternal::get_object_id(&v).is_ref_counted()) {
+			const Object *object = *VariantInternal::get_object(&v);
+			return object && object->is_class(names[native]) ? store(f, dst, v) : store(f, dst, Variant());
+		}
+		return matches_object(f, v, script, native) ? store(f, dst, v) : store(f, dst, Variant());
 	}
 	return convert(f, slot(f, dst), v, type);
 }
@@ -1032,7 +1351,9 @@ extern "C" int32_t godot_llvm_rt_iterate(Frame *f, Id base, Id dst, Id type, Id 
 		if (i >= array.size()) {
 			return 0;
 		}
-		VariantInternal::initialize(&counter, Variant::INT);
+		if (first) {
+			VariantInternal::initialize(&counter, Variant::INT);
+		}
 		*VariantInternal::get_int(&counter) = i;
 		const Variant &item = array.get(int(i));
 		if (!type || type == item.get_type()) {
@@ -1040,16 +1361,23 @@ extern "C" int32_t godot_llvm_rt_iterate(Frame *f, Id base, Id dst, Id type, Id 
 		}
 		return convert(f, slot(f, dst), Variant(item), type) == 0 ? 1 : -1;
 	}
-	if (packed_number(values.get_type()) && (first || counter.get_type() == Variant::INT)) {
-		int64_t count;
-		const void *ptr = godot_llvm_packed_data(&values, &count);
-		const int64_t i = first ? 0 : *VariantInternal::get_int(&counter) + 1;
-		if (i >= count) {
-			return 0;
-		}
-		counter = i;
-		const Variant item = packed_item(values.get_type(), ptr, i);
-		return convert(f, slot(f, dst), item, type) == 0 ? 1 : -1;
+	if (packed(values) && (first || counter.get_type() == Variant::INT)) {
+		// Reacquire after each body. A method call or await can resize the array.
+		return with_packed(values, [&](const auto &array) -> int32_t {
+			using T = std::decay_t<decltype(*array.ptr())>;
+			const int64_t i = first ? 0 : *VariantInternal::get_int(&counter) + 1;
+			if (i >= array.size()) {
+				return 0;
+			}
+			if (first) {
+				VariantInternal::initialize(&counter, Variant::INT);
+			}
+			*VariantInternal::get_int(&counter) = i;
+			if (!type || type == GetTypeInfo<T>::VARIANT_TYPE) {
+				return store_packed(f, dst, array[i]) == 0 ? 1 : -1;
+			}
+			return convert(f, slot(f, dst), Variant(array[i]), type) == 0 ? 1 : -1;
+		});
 	}
 	if (values.get_type() == Variant::INT && (!type || type == Variant::INT) && (first || counter.get_type() == Variant::INT)) {
 		const int64_t limit = *VariantInternal::get_int(&values);
@@ -1109,11 +1437,11 @@ extern "C" int32_t godot_llvm_rt_check_container(Frame *f, Id dst, Id src, Id as
 	const Variant &v = slot(f, src);
 	bool matches = false;
 	if (type == Variant::ARRAY && v.get_type() == Variant::ARRAY) {
-		const Array a = v;
+		const Array &a = *VariantInternal::get_array(&v);
 		matches = a.get_typed_builtin() == key && a.get_typed_class_name() == names[key_class]
 				&& a.get_typed_script() == script_ref(f, key_script);
 	} else if (type == Variant::DICTIONARY && v.get_type() == Variant::DICTIONARY) {
-		const Dictionary d = v;
+		const Dictionary &d = *VariantInternal::get_dictionary(&v);
 		matches = d.get_typed_key_builtin() == key && d.get_typed_key_class_name() == names[key_class]
 				&& d.get_typed_key_script() == script_ref(f, key_script) && d.get_typed_value_builtin() == value
 				&& d.get_typed_value_class_name() == names[value_class] && d.get_typed_value_script() == script_ref(f, value_script);
@@ -1128,11 +1456,21 @@ extern "C" int32_t godot_llvm_rt_container(Frame *f, Id dst, Id dict, Id key, Id
 		Id key_script, Id value_script, Id key_class, Id value_class, const Id *args, Id n) {
 	if (!dict) {
 		Array result;
+		// Untyped literals accept every element. Typed arrays still
+		// validate each insertion and perform implicit conversions.
 		if (key) {
 			result.set_typed(key, names[key_class], script_ref(f, key_script));
-		}
-		for (Id i = 0; i < n; ++i) {
-			result.push_back(slot(f, args[i]));
+			result.reserve(n);
+			for (Id i = 0; i < n; ++i) {
+				result.push_back(slot(f, args[i]));
+			}
+		} else {
+			if (result.resize(n) != OK) {
+				return fail(f, "Cannot allocate array literal.");
+			}
+			for (Id i = 0; i < n; ++i) {
+				result[i] = slot(f, args[i]);
+			}
 		}
 		return store(f, dst, result);
 	}
@@ -1144,6 +1482,10 @@ extern "C" int32_t godot_llvm_rt_container(Frame *f, Id dst, Id dict, Id key, Id
 		result[slot(f, args[i])] = slot(f, args[i + 1]);
 	}
 	return store(f, dst, result);
+}
+
+static int32_t call_failure(Frame *f, const String &method, const Callable::CallError &error) {
+	return fail(f, "Call to " + method + " failed (error " + itos(error.error) + ", argument " + itos(error.argument) + ").");
 }
 
 struct Arguments {
@@ -1176,8 +1518,46 @@ struct Arguments {
 		return true;
 	}
 
+	// Godot validated calls do not perform arity checks or supply defaults.
+	// Keep conversions, varargs and unexpected receivers on the regular path.
+	bool invoke(Frame *f, Id dst, Variant *receiver, const Resolved &site, Id n) {
+		const Id count = site.arguments.size();
+		if (!site.method || (!receiver && !site.is_static) || n > count ||
+				count - n > site.defaults.size() || (count > n && count > std::size(local))) {
+			return false;
+		}
+		for (Id i = 0; i < count; ++i) {
+			if (i >= n) {
+				values[i] = &site.defaults[site.defaults.size() - (count - i)];
+			}
+			const Variant::Type expected = site.arguments[i];
+			if (expected != values[i]->get_type() && !(expected == Variant::NIL &&
+					(site.type == Variant::ARRAY || site.type == Variant::DICTIONARY))) {
+				return false;
+			}
+		}
+		// Math methods have no script callbacks. A distinct pretyped
+		// temporary can receive the result without a second Variant copy.
+		if (dst >> 28 == 6 && site.type >= Variant::VECTOR2 && site.type <= Variant::COLOR &&
+				site.result != Variant::NIL && site.result <= Variant::COLOR && site.result != Variant::STRING) {
+			Variant *out = &slot(f, dst);
+			bool separate = out != receiver && out->get_type() == site.result;
+			for (Id i = 0; separate && i < n; ++i) {
+				separate = out != values[i];
+			}
+			if (separate) {
+				site.method(receiver, values, count, out);
+				return true;
+			}
+		}
+		VariantInternal::initialize(&result, site.result);
+		site.method(receiver, values, count, &result);
+		store(f, dst, result);
+		return true;
+	}
+
 	int32_t failure(Frame *f, const String &method) const {
-		return fail(f, "Call to " + method + " failed (error " + itos(error.error) + ", argument " + itos(error.argument) + ").");
+		return call_failure(f, method, error);
 	}
 
 	int32_t finish(Frame *f, Id dst, const StringName &method) const {
@@ -1186,6 +1566,38 @@ struct Arguments {
 };
 
 extern "C" int32_t godot_llvm_rt_construct(Frame *f, Id dst, Id type, const Id *args, Id n) {
+	if (n == 1) {
+		const Variant &v = slot(f, args[0]);
+		if (type == Variant::FLOAT && v.get_type() == Variant::INT) {
+			return store_inline(f, dst, double(*VariantInternal::get_int(&v)));
+		}
+		if (type == Variant::INT && v.get_type() == Variant::FLOAT) {
+			const double x = *VariantInternal::get_float(&v);
+			// Non-finite and out-of-range conversions belong to Godot.
+			if (x >= -0x1p63 && x < 0x1p63) {
+				return store_inline(f, dst, int64_t(x));
+			}
+		}
+	}
+	if (n == 2 && (type == Variant::RECT2 || type == Variant::COLOR || type == Variant::VECTOR2)) {
+		const Variant &x = slot(f, args[0]), &y = slot(f, args[1]);
+		if (type == Variant::RECT2 && x.get_type() == Variant::VECTOR2 && y.get_type() == Variant::VECTOR2) {
+			return store_inline(f, dst, Rect2(*VariantInternal::get_vector2(&x), *VariantInternal::get_vector2(&y)));
+		}
+		if (type == Variant::COLOR && x.get_type() == Variant::COLOR && numeric(y)) {
+			return store_inline(f, dst, Color(*VariantInternal::get_color(&x), number(y)));
+		}
+		if (type == Variant::VECTOR2 && numeric(x) && numeric(y)) {
+			return store_inline(f, dst, Vector2(number(x), number(y)));
+		}
+	}
+	if (type == Variant::COLOR && (n == 3 || n == 4)) {
+		const Variant &r = slot(f, args[0]), &g = slot(f, args[1]), &b = slot(f, args[2]);
+		const Variant *alpha = n == 4 ? &slot(f, args[3]) : nullptr;
+		if (numeric(r) && numeric(g) && numeric(b) && (!alpha || numeric(*alpha))) {
+			return store_inline(f, dst, Color(number(r), number(g), number(b), alpha ? number(*alpha) : 1.0));
+		}
+	}
 	Arguments a(f, args, n);
 	Variant::construct(Variant::Type(type), a.result, a.values, n, a.error);
 	if (a.error.error != Callable::CallError::CALL_OK) {
@@ -1227,9 +1639,91 @@ static int32_t extrema(Frame *f, Id dst, const Array &array, bool maximum) {
 	return store_inline(f, dst, best);
 }
 
+// A short literal like append_array([x, y, z, w]) otherwise constructs
+// a second packed buffer. Validate the entire input before mutating dst.
+template <class T>
+static bool append_literal(Vector<T> &dst, const Array &src) {
+	T values[8];
+	if (src.size() > int(std::size(values))) {
+		return false;
+	}
+	for (int i = 0; i < src.size(); ++i) {
+		const Variant &item = src.get(i);
+		if (item.get_type() != GetTypeInfo<T>::VARIANT_TYPE) {
+			return false;
+		}
+		values[i] = VariantInternalAccessor<T>::get(&item);
+	}
+	dst.append_array(Span<T>(values, src.size()));
+	return true;
+}
+
 extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, const Id *args, Id n) {
 	Variant &target = slot(f, base);
 	const Resolved *r = site_for(method);
+	// Script calls still dispatch through Godot, including overrides and
+	// tracing. Skip builtin method selection for object receivers.
+	if (target.get_type() == Variant::OBJECT) {
+		Arguments a(f, args, n);
+		target.callp(names[method], a.values, n, a.result, a.error);
+		return a.error.error == Callable::CallError::CALL_OK ? store_owned(f, dst, std::move(a.result)) : a.failure(f, names[method]);
+	}
+	if (packed(target)) {
+		const ArrayOp op = array_ops[method];
+		if (!n && (op == ArrayOp::SIZE || op == ArrayOp::EMPTY)) {
+			const int64_t size = with_packed(target, [](const auto &array) { return array.size(); });
+			return op == ArrayOp::SIZE ? store_inline(f, dst, size) : store_inline(f, dst, size == 0);
+		}
+		if (n == 2 && op == ArrayOp::ENCODE16 && target.get_type() == Variant::PACKED_BYTE_ARRAY) {
+			const Variant &offset = slot(f, args[0]), &value = slot(f, args[1]);
+			if (offset.get_type() == Variant::INT && value.get_type() == Variant::INT) {
+				PackedByteArray &bytes = *VariantInternal::get_byte_array(&target);
+				const int64_t i = *VariantInternal::get_int(&offset);
+				if (i >= 0 && i <= int64_t(bytes.size()) - 2) {
+					encode_uint16(uint16_t(*VariantInternal::get_int(&value)), bytes.ptrw() + i);
+					return store(f, dst, Variant());
+				}
+			}
+		}
+		if (n == 1 && op == ArrayOp::APPEND_ARRAY) {
+			const Variant &src = slot(f, args[0]);
+			if (src.get_type() == Variant::ARRAY && with_packed(target, [&](auto &array) {
+				return append_literal(array, *VariantInternal::get_array(&src));
+			})) {
+				return store(f, dst, Variant());
+			}
+		}
+		if (n == 1 && op == ArrayOp::APPEND) {
+			const Variant &item = slot(f, args[0]);
+			bool result = false;
+			const bool matched = with_packed(target, [&](auto &array) {
+				using T = std::decay_t<decltype(*array.ptr())>;
+				if (item.get_type() != GetTypeInfo<T>::VARIANT_TYPE) {
+					return false;
+				}
+				result = array.append(VariantInternalAccessor<T>::get(&item));
+				return true;
+			});
+			if (matched) {
+				return store_inline(f, dst, result);
+			}
+		}
+	}
+	if (target.get_type() == Variant::RECT2 && !n && names[method] == SNAME("get_center")) {
+		return store_inline(f, dst, VariantInternal::get_rect2(&target)->get_center());
+	}
+	if (target.get_type() == Variant::VECTOR2 && n == 2 && names[method] == SNAME("clamp")) {
+		const Variant &lo = slot(f, args[0]), &hi = slot(f, args[1]);
+		if (lo.get_type() == Variant::VECTOR2 && hi.get_type() == Variant::VECTOR2) {
+			return store_inline(f, dst, VariantInternal::get_vector2(&target)->clamp(*VariantInternal::get_vector2(&lo), *VariantInternal::get_vector2(&hi)));
+		}
+	}
+	if (target.get_type() == Variant::COLOR && n == 2 && names[method] == SNAME("lerp")) {
+		const Variant &to = slot(f, args[0]), &weight = slot(f, args[1]);
+		if (to.get_type() == Variant::COLOR && weight.get_type() == Variant::FLOAT) {
+			return store_inline(f, dst, VariantInternal::get_color(&target)->lerp(*VariantInternal::get_color(&to), *VariantInternal::get_float(&weight)));
+		}
+	}
 	if (target.get_type() == Variant::ARRAY) {
 		Array &array = *VariantInternal::get_array(&target);
 		const ArrayOp op = array_ops[method];
@@ -1251,22 +1745,47 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 			}
 		} else if (op == ArrayOp::APPEND && n == 1 && !array.is_read_only()) {
 			const Variant &item = slot(f, args[0]);
-			if (item.get_type() <= Variant::FLOAT && array.get_typed_builtin() == item.get_type()) {
+			if (!array.is_typed() || (item.get_type() != Variant::OBJECT && array.get_typed_builtin() == item.get_type())) {
 				array.push_back(item);
 				return store(f, dst, Variant());
 			}
 		}
 	}
 	Arguments a(f, args, n);
-	if (r && r->method && target.get_type() == r->type && a.exact(*r, n)) {
-		VariantInternal::initialize(&a.result, r->result);
-		r->method(&target, a.values, n, &a.result);
-		return store(f, dst, a.result);
+	if ((!r || r->type != target.get_type()) && native_builtin(target.get_type())) {
+		r = builtin_methods.getptr(method_key(target.get_type(), method));
+	}
+	if (r && target.get_type() == r->type && a.invoke(f, dst, &target, *r, n)) {
+		return f->error.is_empty() ? 0 : -1;
 	}
 	const StringName &name = names[method];
 	target.callp(name, a.values, n, a.result, a.error);
 	return a.finish(f, dst, name);
 }
+
+// Release-only static self calls. The class slot identifies the declaring
+// script. Preserve normal dispatch for traced calls and every explicit arm.
+extern "C" int32_t godot_llvm_rt_recursive(Frame *f, Id dst, Id arg, Id method, Id low, Id high) {
+	static const bool tracing = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE") == "1";
+	const Variant &value = slot(f, arg);
+	const uint64_t types = low | (uint64_t(high) << 24);
+	if (!tracing && !(types & (uint64_t(1) << value.get_type()))) {
+		return store_element(f, dst, value);
+	}
+	return godot_llvm_rt_call(f, dst, 1u << 28, method, &arg, 1);
+}
+
+// A subclass can replace the recursive call even when entering the
+// original implementation through super. Revalidate self at each leaf.
+extern "C" int32_t godot_llvm_rt_recursive_self(Frame *f, Id dst, Id arg, Id method, Id low, Id high) {
+	const Variant &value = slot(f, arg);
+	const uint64_t types = low | (uint64_t(high) << 24);
+	if (!(types & (uint64_t(1) << value.get_type())) && godot_llvm_rt_exact_script(f, 0, 0)) {
+		return store_element(f, dst, value);
+	}
+	return godot_llvm_rt_call(f, dst, 0, method, &arg, 1);
+}
+
 extern "C" int32_t godot_llvm_rt_dict_method(Frame *f, Id dst, Id base, Id op, Id method, Id shape, const Id *args, Id n) {
 	const Variant &v = slot(f, base);
 	if (v.get_type() != Variant::DICTIONARY) {
@@ -1297,15 +1816,87 @@ extern "C" int32_t godot_llvm_rt_dict_method(Frame *f, Id dst, Id base, Id op, I
 extern "C" int32_t godot_llvm_rt_builtin_static(Frame *f, Id dst, Id type, Id method, const Id *args, Id n) {
 	Arguments a(f, args, n);
 	const StringName &name = names[method];
+	if (const Resolved *r = builtin_methods.getptr(method_key(Variant::Type(type), method))) {
+		if (a.invoke(f, dst, nullptr, *r, n)) {
+			return f->error.is_empty() ? 0 : -1;
+		}
+	}
 	Variant::call_static(Variant::Type(type), name, a.values, n, a.result, a.error);
 	return a.finish(f, dst, name);
 }
 // Only compiler-resolved method binds enter this switch. A dynamic receiver
 // calling a script method of the same name must go through Object::callp.
+// ShaderMaterial is RefCounted. The Variant holds a strong reference, so
+// loading it needs no ObjectDB lock. The editor interned the literal name.
+extern "C" int32_t godot_llvm_rt_shader_parameter(Frame *f, Id base, Id name, Id src) {
+	Variant &v = slot(f, base);
+	if (v.get_type() == Variant::OBJECT && VariantInternal::get_object_id(&v).is_ref_counted()) {
+		if (auto *material = Object::cast_to<ShaderMaterial>(*VariantInternal::get_object(&v))) {
+			material->set_shader_parameter(names[name], slot(f, src));
+			return f->error.is_empty() ? 0 : -1;
+		}
+	}
+	return fail(f, "Invalid ShaderMaterial receiver.");
+}
+
+extern "C" int32_t godot_llvm_rt_theme_font(Frame *f, Id dst, Id base, Id key, Id size) {
+	auto *control = Object::cast_to<Control>(slot(f, base).get_validated_object());
+	if (!control) {
+		return fail(f, "Invalid Control receiver.");
+	}
+	return size ? store_inline(f, dst, int64_t(control->get_theme_font_size(names[key])))
+				: store_owned(f, dst, control->get_theme_font(names[key]));
+}
+
 extern "C" int32_t godot_llvm_rt_bound(Frame *f, Id dst, Id base, Id cls, Id method, Id kind, const Id *args, Id n) {
-	Object *receiver = slot(f, base).get_validated_object();
+	const Variant &target = slot(f, base);
+	if (!n && names[method] == SNAME("get_instance_id") && names[cls] == Object::get_class_static() && target.get_type() == Variant::OBJECT) {
+		// The Variant already holds the full ID, including its high bit.
+		// A Node can have been freed while the slot still contains its ID.
+		const ObjectID id = VariantInternal::get_object_id(&target);
+		if (!id.is_ref_counted() && !target.get_validated_object()) {
+			return fail(f, "Invalid receiver for Object|get_instance_id");
+		}
+		return store_inline(f, dst, int64_t(id));
+	}
+	Object *receiver = target.get_validated_object();
 	const BoundCall call = BoundCall(kind);
 	switch (call) {
+		case BoundCall::STRING_SIZE: {
+			auto *font = Object::cast_to<Font>(receiver);
+			if (!font || n < 1 || n > 4) {
+				break;
+			}
+			const Variant &text = slot(f, args[0]);
+			if (text.get_type() != Variant::STRING) {
+				break;
+			}
+			HorizontalAlignment alignment = HORIZONTAL_ALIGNMENT_LEFT;
+			float width = -1;
+			int size = Font::DEFAULT_FONT_SIZE;
+			if (n > 1) {
+				const Variant &arg = slot(f, args[1]);
+				if (arg.get_type() != Variant::INT || int64_t(arg) < HORIZONTAL_ALIGNMENT_LEFT || int64_t(arg) > HORIZONTAL_ALIGNMENT_FILL) {
+					break;
+				}
+				alignment = HorizontalAlignment(int64_t(arg));
+			}
+			if (n > 2) {
+				const Variant &arg = slot(f, args[2]);
+				if (arg.get_type() != Variant::INT && arg.get_type() != Variant::FLOAT) {
+					break;
+				}
+				width = float(arg);
+			}
+			if (n > 3) {
+				const Variant &arg = slot(f, args[3]);
+				if (arg.get_type() != Variant::INT) {
+					break;
+				}
+				size = int(arg);
+			}
+			return store_inline(f, dst, font->get_string_size(*VariantInternal::get_string(&text), alignment, width, size));
+		}
 		case BoundCall::INPUT_PRESSED:
 		case BoundCall::INPUT_VECTOR: {
 			auto *input = Object::cast_to<Input>(receiver);
@@ -1379,6 +1970,45 @@ extern "C" int32_t godot_llvm_rt_bound(Frame *f, Id dst, Id base, Id cls, Id met
 #endif
 		default: break;
 	}
+	if (!n && names[cls] == CanvasItem::get_class_static() && names[method] == SNAME("queue_redraw")) {
+		if (auto *canvas = Object::cast_to<CanvasItem>(receiver)) {
+			canvas->queue_redraw();
+			return store(f, dst, Variant());
+		}
+	}
+	if (n == 1 && names[cls] == Node::get_class_static() && names[method] == SNAME("set_process")) {
+		const Variant &enabled = slot(f, args[0]);
+		if (auto *node = Object::cast_to<Node>(receiver); node && enabled.get_type() == Variant::BOOL) {
+			node->set_process(*VariantInternal::get_bool(&enabled));
+			return store(f, dst, Variant());
+		}
+	}
+	if (n == 1 && names[cls] == Control::get_class_static() &&
+			(names[method] == SNAME("get_theme_font") || names[method] == SNAME("get_theme_font_size"))) {
+		const Variant &key = slot(f, args[0]);
+		if (auto *control = Object::cast_to<Control>(receiver); control && (key.get_type() == Variant::STRING_NAME || key.get_type() == Variant::STRING)) {
+			if (names[method] == SNAME("get_theme_font_size")) {
+				return store_inline(f, dst, int64_t(control->get_theme_font_size(key)));
+			}
+			return store_owned(f, dst, control->get_theme_font(key));
+		}
+	}
+	if (names[cls] == Image::get_class_static()) {
+		if (Image *image = Object::cast_to<Image>(receiver)) {
+			if (n == 0 && names[method] == SNAME("get_width")) {
+				return store_inline(f, dst, int64_t(image->get_width()));
+			}
+			if (n == 0 && names[method] == SNAME("get_height")) {
+				return store_inline(f, dst, int64_t(image->get_height()));
+			}
+			if (n == 2 && names[method] == SNAME("get_pixel")) {
+				const Variant &x = slot(f, args[0]), &y = slot(f, args[1]);
+				if (x.get_type() == Variant::INT && y.get_type() == Variant::INT) {
+					return store_inline(f, dst, image->get_pixel(*VariantInternal::get_int(&x), *VariantInternal::get_int(&y)));
+				}
+			}
+		}
+	}
 	const MethodBind *bind = cached_method(cls, method);
 	if (!bind || !receiver || !receiver->is_class(names[cls])) {
 		return fail(f, "Invalid receiver for " + String(names[cls]) + "|" + String(names[method]));
@@ -1404,8 +2034,15 @@ extern "C" int32_t godot_llvm_rt_native_static(Frame *f, Id dst, Id cls, Id meth
 	return a.finish(f, dst, names[method]);
 }
 extern "C" int32_t godot_llvm_rt_utility(Frame *f, Id dst, Id method, const Id *args, Id n) {
-	Arguments a(f, args, n);
 	const Resolved *r = site_for(method);
+	if (n == 1 && names[method] == SNAME("weakref")) {
+		// Each call must create a distinct WeakRef. Use Godot's constructor
+		// directly and transfer the result, including for null/freed inputs.
+		Callable::CallError error;
+		Variant result = VariantUtilityFunctions::weakref(slot(f, args[0]), error);
+		return error.error == Callable::CallError::CALL_OK ? store_owned(f, dst, std::move(result)) : call_failure(f, names[method], error);
+	}
+	Arguments a(f, args, n);
 	if (r && r->utility && a.exact(*r, n)) {
 		VariantInternal::initialize(&a.result, r->result);
 		r->utility(&a.result, a.values, n);

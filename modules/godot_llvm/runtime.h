@@ -29,11 +29,11 @@ struct Site {
 	uint32_t kind, type, name;
 };
 
-// ABI 12. Specializations still carry the original class and method for
+// ABI 16. Specializations still carry the original class and method for
 // runtime type mismatches and builds without the corresponding engine class.
 enum class BoundCall : uint32_t {
 	GENERIC, VALIDATED, INPUT_PRESSED, INPUT_VECTOR, SHADER_PARAMETER,
-	ROTATE_Y, LOOK_AT, PROJECT_RAY_NORMAL, MOVE_AND_SLIDE,
+	ROTATE_Y, LOOK_AT, PROJECT_RAY_NORMAL, MOVE_AND_SLIDE, STRING_SIZE,
 };
 
 struct Table {
@@ -47,19 +47,34 @@ Table linked_scripts();
 #ifdef GODOT_LLVM_LINKED
 // Immutable from activation until the resolver is removed.
 extern LocalVector<StringName> names;
-enum class ArrayOp : uint8_t { OTHER, SIZE, EMPTY, MIN, MAX, APPEND, DUPLICATE };
+// Allocated once. Worker threads may resolve the same autoload concurrently.
+extern LocalVector<SafeNumeric<uint32_t>> autoload_indices;
+enum class ArrayOp : uint8_t { OTHER, SIZE, EMPTY, MIN, MAX, APPEND, APPEND_ARRAY, ENCODE16, DUPLICATE };
 extern LocalVector<ArrayOp> array_ops;
+extern LocalVector<bool> canvas_properties;
 
 struct Resolved {
 	uint32_t name = 0;
 	Variant::Type type = Variant::NIL, result = Variant::NIL;
 	Vector<Variant::Type> arguments;
+	Vector<Variant> defaults;
+	bool is_static = false;
 	Variant::ValidatedBuiltInMethod method = nullptr;
 	Variant::ValidatedUtilityFunction utility = nullptr;
 	Variant::ValidatedGetter get = nullptr;
 	Variant::ValidatedSetter set = nullptr;
 };
 extern LocalVector<Resolved> resolved;
+extern HashMap<uint64_t, Resolved> builtin_methods;
+
+inline bool native_builtin(Variant::Type type) {
+	return (type >= Variant::VECTOR2 && type <= Variant::COLOR) ||
+			(type >= Variant::DICTIONARY && type <= Variant::PACKED_VECTOR4_ARRAY);
+}
+
+inline uint64_t method_key(Variant::Type type, uint32_t name) {
+	return (uint64_t(type) << 32) | name;
+}
 
 // Scoped only around code that needs engine dispatch. The object ID remains
 // safe to query after a callback frees its owner or replaces the script.

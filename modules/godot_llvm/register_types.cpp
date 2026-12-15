@@ -22,19 +22,61 @@ static void install_exporter() {
 namespace GodotLLVM {
 static HashMap<String, const Entry *> index;
 LocalVector<StringName> names;
+LocalVector<SafeNumeric<uint32_t>> autoload_indices;
 LocalVector<ArrayOp> array_ops;
+LocalVector<bool> canvas_properties;
 LocalVector<Resolved> resolved;
+HashMap<uint64_t, Resolved> builtin_methods;
 bool inline_slots = false;
 
 // Keep the portable runtime path for other layouts, including real_t=double.
 static bool supports_inline_slots() {
 	static_assert(Variant::NIL == 0 && Variant::BOOL == 1 && Variant::INT == 2 && Variant::FLOAT == 3);
-	static_assert(Variant::VECTOR2 == 5 && Variant::VECTOR3 == 9 && Variant::VECTOR4 == 12);
+	static_assert(Variant::VECTOR2 == 5 && Variant::VECTOR3 == 9 && Variant::VECTOR4 == 12 && Variant::COLOR == 20);
+	static_assert(sizeof(Color) == 4 * sizeof(float));
 	Variant probe = int64_t(17);
 	uint32_t tag;
 	memcpy(&tag, &probe, sizeof(tag));
 	return sizeof(real_t) == 4 && sizeof(Variant) == 24 && sizeof(Variant::Type) == 4 &&
 			tag == Variant::INT && reinterpret_cast<const uint8_t *>(VariantInternal::get_int(&probe)) == reinterpret_cast<const uint8_t *>(&probe) + 8;
+}
+
+static void bind_method_site(Resolved &r, const StringName &name) {
+	r.method = Variant::get_validated_builtin_method(r.type, name);
+	r.result = Variant::get_builtin_method_return_type(r.type, name);
+	r.is_static = Variant::is_builtin_method_static(r.type, name);
+	r.defaults = Variant::get_builtin_method_default_arguments(r.type, name);
+	const int count = Variant::get_builtin_method_argument_count(r.type, name);
+	for (int i = 0; i < count; ++i) {
+		r.arguments.push_back(Variant::get_builtin_method_argument_type(r.type, name, i));
+	}
+}
+
+// A dynamically typed receiver has no site in the export table. Resolve only
+// names used by this project, once, before scripts can run on worker threads.
+static void bind_dynamic_methods() {
+	HashMap<StringName, uint32_t> ids;
+	for (uint32_t i = 0; i < names.size(); ++i) {
+		ids.insert(names[i], i);
+	}
+	for (int t = 0; t < Variant::VARIANT_MAX; ++t) {
+		const Variant::Type type = Variant::Type(t);
+		if (!native_builtin(type)) {
+			continue;
+		}
+		List<StringName> methods;
+		Variant::get_builtin_method_list(type, &methods);
+		for (const StringName &name : methods) {
+			const uint32_t *id = ids.getptr(name);
+			if (id && !Variant::is_builtin_method_vararg(type, name)) {
+				Resolved r;
+				r.name = *id;
+				r.type = type;
+				bind_method_site(r, name);
+				builtin_methods.insert(method_key(type, *id), r);
+			}
+		}
+	}
 }
 
 static void bind_site(const Site &site) {
@@ -44,11 +86,7 @@ static void bind_site(const Site &site) {
 	const StringName &name = names[r.name];
 	switch (site.kind) {
 		case 1:
-			r.method = Variant::get_validated_builtin_method(r.type, name);
-			r.result = Variant::get_builtin_method_return_type(r.type, name);
-			for (int i = 0; i < Variant::get_builtin_method_argument_count(r.type, name); i++) {
-				r.arguments.push_back(Variant::get_builtin_method_argument_type(r.type, name, i));
-			}
+			bind_method_site(r, name);
 			break;
 		case 2:
 			r.utility = Variant::get_validated_utility_function(name);
@@ -127,13 +165,19 @@ static void activate() {
 	for (const char *const *name = table.names; *name; ++name) {
 		names.push_back(StringName(String::utf8(*name)));
 		const StringName &n = names[names.size() - 1];
+		canvas_properties.push_back(n == SNAME("visible") || n == SNAME("modulate") || n == SNAME("z_index") ||
+				n == SNAME("scale") || n == SNAME("rotation") || n == SNAME("position"));
 		array_ops.push_back(n == SNAME("size") ? ArrayOp::SIZE :
 				n == SNAME("is_empty") ? ArrayOp::EMPTY :
 				n == SNAME("min") ? ArrayOp::MIN :
 				n == SNAME("max") ? ArrayOp::MAX :
 				n == SNAME("append") || n == SNAME("push_back") ? ArrayOp::APPEND :
+				n == SNAME("append_array") ? ArrayOp::APPEND_ARRAY :
+				n == SNAME("encode_s16") || n == SNAME("encode_u16") ? ArrayOp::ENCODE16 :
 				n == SNAME("duplicate") ? ArrayOp::DUPLICATE : ArrayOp::OTHER);
 	}
+	autoload_indices.resize_initialized(names.size());
+	bind_dynamic_methods();
 	for (const Site *s = table.sites; s->kind; ++s) {
 		bind_site(*s);
 	}
@@ -165,8 +209,11 @@ void uninitialize_godot_llvm_module(ModuleInitializationLevel level) {
 		GodotLLVM::save_profile();
 		GodotLLVM::index.clear();
 		GodotLLVM::resolved.clear();
+		GodotLLVM::builtin_methods.clear();
+		GodotLLVM::autoload_indices.clear();
 		GodotLLVM::names.clear();
 		GodotLLVM::array_ops.clear();
+		GodotLLVM::canvas_properties.clear();
 	}
 #endif
 }

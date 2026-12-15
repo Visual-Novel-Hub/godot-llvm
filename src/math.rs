@@ -1,7 +1,7 @@
 //! Shared operations on unpacked LLVM values in both calling conventions.
 use crate::{
     Result, fatal,
-    function::{BOOL, FLOAT, INT, lanes, vector_binary},
+    function::{BOOL, COLOR, FLOAT, INT, VECTOR2, VECTOR3, lanes, vector_binary},
     unsupported,
 };
 use inkwell::{
@@ -32,6 +32,18 @@ pub fn result(method: bool, name: &str, tags: &[u32]) -> Option<u32> {
         let &first = tags.first()?;
         lanes(first)?;
         return match (name, tags) {
+            ("lerp", [a, b, FLOAT]) if a == b => Some(first),
+            ("clamp", [a, b, c]) if a == b && b == c => Some(first),
+            ("inverted" | "clamp", [COLOR])
+            | ("clamp", [COLOR, COLOR])
+            | ("lightened" | "darkened", [COLOR, FLOAT]) => Some(COLOR),
+            ("get_luminance", [COLOR]) => Some(FLOAT),
+            _ if first == COLOR => None,
+            ("min" | "max", [a, b]) if a == b => Some(first),
+            ("minf" | "maxf", [_, FLOAT]) | ("clampf", [_, FLOAT, FLOAT]) => Some(first),
+            ("cross", [VECTOR2, VECTOR2]) => Some(FLOAT),
+            ("cross", [VECTOR3, VECTOR3]) => Some(VECTOR3),
+            ("abs" | "ceil" | "floor" | "round", [_]) => Some(first),
             ("normalized", [_]) => Some(first),
             ("direction_to", [a, b]) if a == b => Some(first),
             ("move_toward", [a, b, FLOAT]) if a == b && lanes(first)? <= 3 => Some(first),
@@ -121,6 +133,15 @@ impl<'a, 'c> Math<'a, 'c> {
         Ok(match (op, tag) {
             (10, INT) => self.b.build_int_neg(v.into_int_value(), "neg")?.into(),
             (10, FLOAT) => self.b.build_float_neg(v.into_float_value(), "neg")?.into(),
+            (10, COLOR) => {
+                // Godot unary minus inverts all four channels, including alpha.
+                let one = inkwell::types::VectorType::const_vector(
+                    &[self.c.f32_type().const_float(1.); 4],
+                );
+                self.b
+                    .build_float_sub(one, v.into_vector_value(), "negative_color")?
+                    .into()
+            }
             (10, t) if lanes(t).is_some() => {
                 self.b.build_float_neg(v.into_vector_value(), "neg")?.into()
             }
@@ -480,6 +501,134 @@ impl<'a, 'c> Math<'a, 'c> {
     pub fn vector(&self, name: &str, args: &[Value<'c>]) -> Result<Value<'c>> {
         let b = self.b;
         let x = args[0].into_vector_value();
+        let vt = x.get_type();
+        let splat = |value: FloatValue<'c>| -> Result<_> {
+            let first = b.build_insert_element(
+                vt.get_undef(),
+                value,
+                self.c.i32_type().const_zero(),
+                "first",
+            )?;
+            Ok(b.build_shuffle_vector(
+                first,
+                first,
+                self.c.i32_type().vec_type(vt.get_size()).const_zero(),
+                "splat",
+            )?)
+        };
+        let t = self.c.f32_type();
+        let scalar = |i: usize| b.build_float_trunc(args[i].into_float_value(), t, "real");
+        let index = |i| self.c.i32_type().const_int(i, false);
+        match name {
+            "lerp" => {
+                let delta = b.build_float_sub(args[1].into_vector_value(), x, "delta")?;
+                let step = b.build_float_mul(delta, splat(scalar(2)?)?, "step")?;
+                return Ok(b.build_float_add(x, step, "lerp")?.into());
+            }
+            "inverted" | "lightened" | "darkened" => {
+                let one = splat(t.const_float(1.))?;
+                let rgb = match name {
+                    "darkened" => {
+                        let amount = b.build_float_sub(t.const_float(1.), scalar(1)?, "scale")?;
+                        b.build_float_mul(x, splat(amount)?, "darkened")?
+                    }
+                    "lightened" => {
+                        let room = b.build_float_sub(one, x, "room")?;
+                        let step = b.build_float_mul(room, splat(scalar(1)?)?, "step")?;
+                        b.build_float_add(x, step, "lightened")?
+                    }
+                    _ => b.build_float_sub(one, x, "inverted")?,
+                };
+                let alpha = b.build_extract_element(x, index(3), "alpha")?;
+                return Ok(b.build_insert_element(rgb, alpha, index(3), "rgba")?.into());
+            }
+            "get_luminance" => {
+                let weights = inkwell::types::VectorType::const_vector(
+                    &[0.2126, 0.7152, 0.0722, 0.0].map(|w| t.const_float(w)),
+                );
+                let rgb = b.build_float_mul(x, weights, "weighted")?;
+                let channel = |i| {
+                    b.build_extract_element(rgb, index(i), "channel")
+                        .map(|v| v.into_float_value())
+                };
+                let rg = b.build_float_add(channel(0)?, channel(1)?, "rg")?;
+                let luma = b.build_float_add(rg, channel(2)?, "luma")?;
+                return Ok(b.build_float_ext(luma, self.c.f64_type(), "scalar")?.into());
+            }
+            "clamp" | "clampf" | "min" | "max" | "minf" | "maxf" => {
+                let operand = |i: usize, default: f64| -> Result<_> {
+                    match args.get(i) {
+                        None => splat(t.const_float(default)),
+                        Some(Value::VectorValue(v)) => Ok(*v),
+                        Some(_) => splat(scalar(i)?),
+                    }
+                };
+                let lo = operand(1, 0.)?;
+                if name.starts_with("clamp") {
+                    let hi = operand(2, 1.)?;
+                    let upper = b
+                        .build_select(
+                            b.build_float_compare(FP::OGT, x, hi, "above")?,
+                            hi,
+                            x,
+                            "upper",
+                        )?
+                        .into_vector_value();
+                    return Ok(b.build_select(
+                        b.build_float_compare(FP::OLT, x, lo, "below")?,
+                        lo,
+                        upper,
+                        "clamp",
+                    )?);
+                }
+                let cmp = if name.starts_with("min") {
+                    FP::OLT
+                } else {
+                    FP::OGT
+                };
+                return Ok(b.build_select(
+                    b.build_float_compare(cmp, x, lo, "select_lane")?,
+                    x,
+                    lo,
+                    "extrema",
+                )?);
+            }
+            "abs" | "ceil" | "floor" | "round" => {
+                let op = if name == "abs" { "fabs" } else { name };
+                let fun = Intrinsic::find(&format!("llvm.{op}"))
+                    .and_then(|i| i.get_declaration(self.module, &[vt.into()]))
+                    .ok_or_else(|| fatal(format!("{name} unavailable")))?;
+                return Ok(b
+                    .build_call(fun, &[x.into()], "rounded")?
+                    .try_as_basic_value()
+                    .unwrap_basic());
+            }
+            "cross" => {
+                let y = args[1].into_vector_value();
+                if vt.get_size() == 2 {
+                    let lane = |v, i| {
+                        b.build_extract_element(v, index(i), "lane")
+                            .map(|v| v.into_float_value())
+                    };
+                    let a = b.build_float_mul(lane(x, 0)?, lane(y, 1)?, "xy")?;
+                    let c = b.build_float_mul(lane(x, 1)?, lane(y, 0)?, "yx")?;
+                    let z = b.build_float_sub(a, c, "cross")?;
+                    return Ok(b.build_float_ext(z, self.c.f64_type(), "scalar")?.into());
+                }
+                let shuffle = |v, order: [u64; 3]| {
+                    b.build_shuffle_vector(
+                        v,
+                        v,
+                        inkwell::types::VectorType::const_vector(&order.map(index)),
+                        "rotate",
+                    )
+                };
+                let a = b.build_float_mul(shuffle(x, [1, 2, 0])?, shuffle(y, [2, 0, 1])?, "lhs")?;
+                let c = b.build_float_mul(shuffle(x, [2, 0, 1])?, shuffle(y, [1, 2, 0])?, "rhs")?;
+                return Ok(b.build_float_sub(a, c, "cross")?.into());
+            }
+            _ => {}
+        }
         let y = args.get(1).map(|v| v.into_vector_value()).unwrap_or(x);
         let delta = name.starts_with("distance") || matches!(name, "direction_to" | "move_toward");
         let v = if delta {
@@ -495,21 +644,6 @@ impl<'a, 'c> Math<'a, 'c> {
         for i in 1..x.get_type().get_size() {
             sum = b.build_float_add(sum, lane(i.into())?.into_float_value(), "sum")?;
         }
-        let vt = v.get_type();
-        let splat = |value: FloatValue<'c>| -> Result<_> {
-            let first = b.build_insert_element(
-                vt.get_undef(),
-                value,
-                self.c.i32_type().const_zero(),
-                "first",
-            )?;
-            Ok(b.build_shuffle_vector(
-                first,
-                first,
-                self.c.i32_type().vec_type(vt.get_size()).const_zero(),
-                "splat",
-            )?)
-        };
         if name == "move_toward" {
             let t = self.c.f32_type();
             let step = b.build_float_trunc(args[2].into_float_value(), t, "step")?;
@@ -553,14 +687,17 @@ impl<'a, 'c> Math<'a, 'c> {
     }
 }
 
-// Permit contraction only. In particular NaNs, infinities, signed zeros
-// and the order of reductions are still observable in release builds.
+// Keep separate rounding for GDScript floats (double). Even one ULP
+// before fposmod can change an animation by an entire period. The
+// single-precision vector path still permits contraction.
 pub fn allow_contract(module: &Module<'_>) -> Result<()> {
     use inkwell::values::{FastMathFlags, InstructionOpcode as Op};
     for fun in module.get_functions() {
         for bb in fun.get_basic_blocks() {
             for ins in bb.get_instructions() {
-                if matches!(ins.get_opcode(), Op::FAdd | Op::FSub | Op::FMul) {
+                if matches!(ins.get_opcode(), Op::FAdd | Op::FSub | Op::FMul)
+                    && ins.get_type() != module.get_context().f64_type().into()
+                {
                     ins.set_fast_math_flags(FastMathFlags::AllowContract)
                         .map_err(|_| fatal("cannot set contract flag"))?;
                 }

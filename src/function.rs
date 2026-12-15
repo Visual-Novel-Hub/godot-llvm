@@ -19,6 +19,7 @@ pub const FLOAT: u32 = 3;
 pub const VECTOR2: u32 = 5;
 pub const VECTOR3: u32 = 9;
 pub const VECTOR4: u32 = 12;
+pub const COLOR: u32 = 20;
 
 // Only the ABI is compact. GDScript integer arithmetic keeps all 64 bits.
 // Signedness is part of the ABI even though both types have the same IR.
@@ -42,13 +43,13 @@ pub(crate) fn lanes(tag: u32) -> Option<u32> {
     match tag {
         VECTOR2 => Some(2),
         VECTOR3 => Some(3),
-        VECTOR4 => Some(4),
+        VECTOR4 | COLOR => Some(4),
         _ => None,
     }
 }
 
 fn typed_array(tag: u32) -> bool {
-    tag & !255 == 0x400 && matches!(tag & 255, INT | FLOAT | VECTOR2 | VECTOR3 | VECTOR4)
+    tag & !255 == 0x400 && matches!(tag & 255, INT | FLOAT | VECTOR2 | VECTOR3 | VECTOR4 | COLOR)
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +61,7 @@ struct ArrayView<'c> {
 }
 
 fn packed(tag: u32) -> bool {
-    matches!(tag, 29..=33 | 35 | 36 | 38)
+    matches!(tag, 29..=33 | 35..=38)
 }
 
 pub const CONSTANT: u32 = 3;
@@ -74,6 +75,19 @@ pub struct Address {
     pub kind: u32,
     pub index: u32,
     pub ty: u32,
+}
+
+pub(crate) fn default_color(c: &Context) -> inkwell::values::VectorValue<'_> {
+    let zero = c.f32_type().const_zero();
+    inkwell::types::VectorType::const_vector(&[zero, zero, zero, c.f32_type().const_float(1.)])
+}
+
+fn initial(c: &Context, tag: u32) -> Result<Value<'_>> {
+    Ok(if tag == COLOR {
+        default_color(c).into()
+    } else {
+        ty(c, tag, false)?.const_zero()
+    })
 }
 
 fn ty(c: &Context, tag: u32, abi: bool) -> Result<BasicTypeEnum<'_>> {
@@ -320,7 +334,7 @@ impl<'c> Function<'c> {
         } else if a.kind != LOCAL {
             return unsupported("invalid variable declaration");
         }
-        self.allocate(a, ty(self.c, a.ty, false)?.const_zero())
+        self.allocate(a, initial(self.c, a.ty)?)
     }
 
     pub fn pop(&mut self) -> Result<()> {
@@ -462,7 +476,7 @@ impl<'c> Function<'c> {
         Ok(())
     }
     pub fn zero(&self, dst: Address) -> Result<()> {
-        self.store(dst, ty(self.c, dst.ty, false)?.const_zero())
+        self.store(dst, initial(self.c, dst.ty)?)
     }
     pub fn boolean(&self, dst: Address, v: bool) -> Result<()> {
         self.store(dst, self.c.bool_type().const_int(v.into(), false).into())
@@ -518,11 +532,20 @@ impl<'c> Function<'c> {
     pub fn math(&self, dst: Address, method: bool, name: &str, args: &[Address]) -> Result<()> {
         let math = crate::math::Math::new(self.c, &self.b, &self.module);
         if method
-            && name == "size"
+            && matches!(name, "size" | "is_empty")
             && let [base] = args
             && base.kind == PARAMETER
             && let Some(view) = self.arrays.get(&base.index)
         {
+            if name == "is_empty" {
+                let empty = self.b.build_int_compare(
+                    IP::EQ,
+                    view.count,
+                    self.c.i64_type().const_zero(),
+                    "empty",
+                )?;
+                return self.store(dst, empty.into());
+            }
             return self.store(dst, view.count.into());
         }
         let values = args
@@ -645,6 +668,9 @@ impl<'c> Function<'c> {
     }
 
     fn return_default(&self) -> Result<()> {
+        if self.result == COLOR {
+            return self.emit_return(default_color(self.c).into());
+        }
         self.emit_return(ty(self.c, self.result, lanes(self.result).is_none())?.const_zero())
     }
 
@@ -721,7 +747,7 @@ impl<'c> Function<'c> {
             33 => (c.f64_type().into(), 8),
             35 => (c.f32_type().vec_type(2).into(), 8),
             36 => (c.f32_type().vec_type(3).into(), 12),
-            38 => (c.f32_type().vec_type(4).into(), 16),
+            37 | 38 => (c.f32_type().vec_type(4).into(), 16),
             _ => return unsupported("packed type"),
         };
         // The unsigned byte offset is bounded by the backing allocation.

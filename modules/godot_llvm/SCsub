@@ -67,7 +67,7 @@ elif generated:
             fail("Android API differs from ndk_platform")
     module.Append(CPPDEFINES=["GODOT_LLVM_LINKED"])
     module.add_source_files(env.modules_sources, [env.File(str(registry))])
-    if len(lines) < 7 or lines[6] != "godot-llvm/12":
+    if len(lines) < 7 or lines[6] != "godot-llvm/16":
         fail("incompatible runtime ABI, export the project again")
     for name in lines[7:]:
         if not name:

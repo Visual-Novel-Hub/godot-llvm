@@ -156,7 +156,7 @@ struct LinkInputs {
 		Error err = publish(target.directory.path_join("bindings.gen.cpp"), source);
 		ERR_FAIL_COND_V(err != OK, err);
 		String header = target.platform + "\n" + target.arch + "\n" + (target.debug ? "template_debug" : "template_release") + "\n";
-		header += target.triple + "\n" + target.cpu + "\n" + target.features + "\ngodot-llvm/12\n";
+		header += target.triple + "\n" + target.cpu + "\n" + target.features + "\ngodot-llvm/16\n";
 		return publish(target.directory.path_join("godot_llvm.objects"), header + String("\n").join(objects) + "\n");
 	}
 };
@@ -202,7 +202,7 @@ Error compile_project(const AotTarget &target, String &digest) {
 			}
 		}
 	}
-	String version = target.debug ? "godot-llvm/12-debug" : "godot-llvm/12-release";
+	String version = target.debug ? "godot-llvm/16-debug" : "godot-llvm/16-release";
 	for (const String &path : paths) {
 		version += path.sha256_text() + sources.scripts[path]->get_source_code().sha256_text();
 	}

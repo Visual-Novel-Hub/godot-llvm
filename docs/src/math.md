@@ -13,7 +13,9 @@ if clampf(x + dt * rate, 0.0, 100.0) >= 50.0:
 ```
 
 When the types match, LLVM multiplies, adds, clamps and compares the values without intermediate `Variant` values. The condition controls the branch directly.
-If subsequent code needs the result, the generator writes it to the final slot. Operations can consume the previous result in sequence. Typed assignments to locals let the computation continue on the next line.
+If subsequent code needs the result, the generator writes it to the final slot. Typed assignments to locals let the computation continue on the next line.
+
+Release builds can also combine adjacent branches of a typed expression. In `int(a * b + float(n) * d)`, with three floats and an integer `n`, both products feed the sum directly. The conversions stay in the same expression. If the sum is nonfinite or outside the signed 64-bit range, Godot handles the conversion to `int`.
 
 A property access, arbitrary call, branch or `await` ends the chain. In frame-based functions, a single inexpensive operation may still use a direct runtime call.
 
@@ -34,7 +36,9 @@ All checks precede the result store. Calls with side effects run only once. Both
 | Angles | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `deg_to_rad`, `rad_to_deg` |
 | Other functions | `sqrt`, `pow`, `exp`, `log`, `fmod`, `is_nan`, `is_inf`, `is_finite` |
 
-Release builds set LLVM's `contract` flag on `fadd`, `fsub` and `fmul`. On supported CPUs this allows fused multiply-add (FMA) with a single rounding step. The low bits of a result can differ from the VM's result, including near a comparison threshold. Reassociation of sums and assumptions that inputs exclude NaN or infinity remain disabled. Debug builds omit `contract`. LLVM may implement a math function by calling a system library.
+GDScript `float` arithmetic uses double precision and rounds multiplication and addition separately, as in the VM. This matters when a result falls near a boundary such as the wrap point of `fposmod`.
+
+Release builds allow LLVM to contract single-precision vector arithmetic into fused multiply-add (FMA) instructions. On supported CPUs the low bits of a vector result can differ from the VM's result. Reassociation of sums and assumptions that inputs exclude NaN or infinity remain disabled. Debug builds omit `contract`. LLVM may implement a math function by calling a system library.
 
 ## Integers and booleans
 
@@ -44,9 +48,13 @@ Integer operations omit the LLVM flags `nsw` and `nuw`. These flags would let LL
 Division, remainder and shifts can use direct instructions for safe constant operands.
 For variable operands, the frame generator checks the divisor or shift count in LLVM IR.
 
-## Vectors and transforms
+## Colors, vectors and transforms
 
 In builds with `real_t = float`, typed `Vector2`, `Vector3` and `Vector4` values use `<2 x float>`, `<3 x float>` and `<4 x float>`. The compiler supports constants, constructors from coordinates, component reads and writes, negation, component-wise arithmetic, and scalar multiplication and division. The external C ABI passes vectors by address. The compiler uses 4-byte alignment and loads exactly three coordinates for `Vector3`. In a typed `for i in n` loop with an integer bound, LLVM can keep the counter and vectors in registers.
+
+A typed `Color` uses four single-precision lanes in RGBA order. The generator supports channel access, arithmetic, `lerp`, `clamp`, `lightened`, `darkened`, `inverted` and `get_luminance`. A three-channel constructor defaults to opaque alpha. Unary minus computes one minus each channel, including alpha. The `inverted()` method preserves alpha.
+
+For floating-point vectors, the generator also supports `lerp`, component-wise `min`, `max`, `clamp`, their scalar forms, and `abs`, `ceil`, `floor` and `round`. The two-dimensional cross product returns a scalar and the three-dimensional version returns a vector.
 
 The compiler emits SSA for `Vector2` and `Vector3` calls to `move_toward` with a `float` step. The step may be negative. The operation returns the target itself when the distance is below `0.00001` or the step reaches the target. For methods with a dynamically typed second vector, the compiler checks that its type matches the receiver's type. A mismatch sends the original arguments to Godot.
 

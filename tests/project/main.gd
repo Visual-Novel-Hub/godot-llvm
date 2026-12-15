@@ -3,6 +3,247 @@ extends Node
 func mul_add(a: int, b: int, c: int) -> int:
 	return a * b + c
 
+func math_samples(seed_value: float, samples: PackedFloat32Array) -> Array:
+	# With a fused multiply-add the value at 135/255 wraps to zero.
+	var phase := fposmod(seed_value * 7.31 + 0.13, 1.0)
+	var peak := 0.0
+	for sample in samples:
+		peak = maxf(peak, absf(sample))
+	var size := samples.size()
+	var image := Image.create_empty(size, 2, false, Image.FORMAT_RGBA8)
+	var colors: Array[Color] = [Color(seed_value, peak, float(size) / 4.0, 1.0), Color.BLUE]
+	image.set_pixel(size - 1, 1, colors[0].lerp(colors[1], seed_value))
+	var pixel := image.get_pixel(image.get_width() - 1, image.get_height() - 1)
+	var data := {"vertices": PackedVector2Array(), "colors": PackedColorArray()}
+	var point := Vector2(peak, samples[-1]).clamp(Vector2.ZERO, Vector2.ONE)
+	data.vertices.append(point)
+	data.colors.append(pixel)
+	var pair := Vector2(seed_value * peak, float(size) * peak)
+	var score := int(seed_value * peak + float(size) * peak)
+	var rounded := []
+	for value: Variant in [-seed_value, size]:
+		rounded.append(int(floor(value)))
+	return [phase, peak, int(samples[-1] * 32767.0), pixel.to_rgba32(), data.vertices[0], data.colors[0].a, pair, score, rounded]
+
+func color_kernel(colors: PackedColorArray, goal: Color, t: float) -> float:
+	var total := 0.0
+	for c in colors:
+		var mixed := c.lerp(goal, t).lightened(0.125).darkened(0.25)
+		total += mixed.get_luminance() * mixed.a
+	return total
+
+func tint_color(c: Color, v: Vector3) -> Color:
+	var base := Color(v.x, v.y, v.z)
+	return (base * c + Color(0.25, 0.0, 0.125, 0.0)).clamp().inverted()
+
+class HookedCard extends Control:
+	var writes := 0
+	var reads := 0
+
+	func _set(property: StringName, _value: Variant) -> bool:
+		if property == &"visible":
+			writes += 1
+			return true
+		return false
+
+	func _get(property: StringName) -> Variant:
+		if property == &"modulate":
+			reads += 1
+			return Color.BLUE
+		return null
+
+func weak_reference_samples() -> Array:
+	var material := ShaderMaterial.new()
+	var key := material.get_instance_id()
+	var first: WeakRef = weakref(material)
+	var refs: Dictionary = {}
+	refs[material.get_instance_id()] = weakref(material)
+	var result := [instance_from_id(key) == material, refs.size(), refs[key] != first,
+		first.get_ref() == material, refs[key].get_ref() == material]
+	material = null
+	result.append([first.get_ref() == null, refs[key].get_ref() == null, weakref(null).get_ref() == null])
+	var node := Node.new()
+	var link: WeakRef = weakref(node)
+	result.append([instance_from_id(node.get_instance_id()) == node, link.get_ref() == node])
+	node.free()
+	result.append(link.get_ref() == null)
+	return result
+
+func packed_updates(colors: PackedColorArray, goal: Color, n: int) -> Array:
+	var result := []
+	var sum := 0.0
+	for i in colors.size():
+		var c := colors[i]
+		colors[i] = c.lerp(goal, 0.25)
+		sum += colors[i].g
+	result.append([sum, colors])
+	var bytes := PackedByteArray([0])
+	var ints := PackedInt32Array([0])
+	var floats := PackedFloat32Array([0])
+	var score := 0
+	for i in range(1, n, 2):
+		bytes[-1] = 256 + i
+		score += bytes[-1]
+		ints[0] = 4294967296 - i
+		score += ints[0]
+		floats[0] = 16777216.0 + i
+		sum += floats[0]
+	result.append([bytes, ints, floats, score, sum])
+	var shared := colors.duplicate()
+	colors[0] = goal
+	colors.resize(1)
+	result.append([colors[0], shared[0]])
+	var card := HookedCard.new()
+	card.visible = false
+	card.position = Vector2(2, 4)
+	card.scale = Vector2(0.5, 0.75)
+	card.rotation = 0.25
+	card.z_index = 5
+	result.append([card.visible, card.modulate, card.position, card.scale, card.rotation, card.z_index, card.writes, card.reads])
+	card.free()
+	var label := Label.new()
+	var material := ShaderMaterial.new()
+	label.material = material
+	label.size = Vector2(180, 90)
+	label.set_process(true)
+	label.queue_redraw()
+	result.append([label.material == material, label.size, label.is_processing(),
+		label.get_theme_font("font") != null, label.get_theme_font_size(&"font_size")])
+	var shader := label.material as ShaderMaterial
+	label.material = CanvasItemMaterial.new()
+	result.append([shader == material, (label.material as ShaderMaterial) == null])
+	var font := label.get_theme_font(&"font")
+	label.text = "Abc"
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	var key := StringName("font_size")
+	for size in [14, 26]:
+		label.add_theme_font_size_override(key, size)
+		var current := label.get_theme_font_size("font_size")
+		result.append([current, label.get_theme_font_size(key), label.horizontal_alignment,
+			font.get_string_size(label.text), font.get_string_size(label.text, label.horizontal_alignment),
+			font.get_string_size(label.text, HORIZONTAL_ALIGNMENT_LEFT, -1.0),
+			font.get_string_size(label.text, HORIZONTAL_ALIGNMENT_LEFT, -1, current),
+			font.get_string_size(label.text, HORIZONTAL_ALIGNMENT_LEFT, 100.5, current, 0)])
+	label.free()
+	return result
+
+func shape_samples(c: Color, v: Vector3, n: int) -> Array:
+	var result := []
+	result.append(weak_reference_samples())
+	var colors := PackedColorArray([c, Color.BLACK, Color.TRANSPARENT])
+	result.append(packed_updates(colors.duplicate(), c, n))
+	var copy := colors.duplicate()
+	copy[-1] = c
+	result.append([colors[-1], copy[-1], Color(), Color(c, 0.125), -c, c.inverted()])
+	result.append([tint_color(c, v), color_kernel(colors, c, 0.5), color_kernel(PackedColorArray(), c, 0.25)])
+	result.append([c.clamp(), c.clamp(Color.BLACK, Color.WHITE), c.lightened(0.25).darkened(0.5)])
+	var palette: Array[Color] = [c, Color.WHITE]
+	var second: Array[Color] = [Color.BLACK, Color.GREEN]
+	result.append(palette[0].lerp(second[-1], 0.5))
+	palette.resize(1)
+	result.append(palette[-1].a)
+	palette.append(Color.WHITE)
+	var channels := 0.0
+	for color in palette:
+		channels += color.r + color.g + color.b + color.a
+	result.append(channels)
+	var w := Vector3(1.0, -0.5, 0.25)
+	result.append([v.cross(w), v.lerp(w, 0.5).clampf(0.0, 0.75), v.round(), v.max(w).minf(0.5)])
+	var xy := Vector2(v.x, v.y)
+	result.append([xy.cross(Vector2.ONE), xy.abs().floor(), xy.ceil(), xy.clamp(Vector2.ZERO, Vector2.ONE)])
+	var rect := Rect2(xy, Vector2.ONE)
+	var q := Quaternion(0.0, 0.0, 0.0, 1.0)
+	var dynamic: Variant = rect
+	result.append([rect.get_center(), dynamic.grow(0.5), q.inverse(), Plane(v, 1.0).distance_to(w)])
+	result.append([Basis.IDENTITY.transposed(), AABB(v, Vector3.ONE).get_center(), Transform2D.IDENTITY.inverse(), Transform3D.IDENTITY.inverse()])
+	result.append([Color.from_hsv(0.5, 0.5, 0.5), Vector2i(1, -3).abs(), Rect2i(1, 2, 3, 4).get_area()])
+	var pcm := PackedByteArray([42, 0, 0, 0, 0])
+	pcm.encode_s16(1, -32767)
+	pcm.encode_u16(3, 65534)
+	result.append([pcm, pcm.decode_s16(1), pcm.decode_u16(3)])
+	var arrays := [PackedByteArray(), PackedInt32Array(), PackedInt64Array(), PackedFloat32Array(),
+		PackedFloat64Array(), PackedStringArray(), PackedVector2Array(), PackedVector3Array(), PackedColorArray(), PackedVector4Array()]
+	var items := [255, -123, 1234567890123, -1.5, 0.75, "волна", xy, v, c, Vector4(1, 2, 3, 4)]
+	for i in arrays.size():
+		var a: Variant = arrays[i]
+		var empty: bool = a.is_empty()
+		a.append(items[i])
+		a.push_back(items[i])
+		a[-1] = items[i]
+		var visited := []
+		for value in a:
+			visited.append(value)
+		result.append([empty, a.size(), a[0], a[-1], visited])
+	var custom := PackedFloat32Array([0.0])
+	var shared := custom
+	var original := custom.duplicate()
+	custom.append_array([c.r, c.g, c.b, c.a])
+	custom.append_array([1.0, 2, 3.0])
+	custom.append_array([])
+	custom[-1] = -1.0
+	result.append([custom, shared, original])
+	var ints := PackedInt32Array([1, 2, 3])
+	for value in ints:
+		result.append(value)
+		if value == 1:
+			ints.resize(2)
+	for i in range(n, -3, -2):
+		if i == 3:
+			continue
+		result.append(i)
+		i = 99
+	for i in n:
+		result.append(i)
+		if i == 2:
+			break
+	for i in range(2, 2):
+		result.append(i)
+	return result
+
+func array_less(a: int, b: int) -> bool:
+	return a < b
+
+func array_odd(value: int) -> bool:
+	return value % 2 == 1
+
+func array_sum(a: int, b: int) -> int:
+	return a + b
+
+func array_samples(a: Variant) -> Array:
+	# Dynamic receiver, default arguments and calls back into GDScript.
+	var out := [a.is_empty()]
+	a.assign([3])
+	out.append(a.pick_random())
+	a.push_back(4)
+	a.push_front(2)
+	a.append(5)
+	a.append_array([7, 8])
+	a.insert(4, 6)
+	a.remove_at(0)
+	a.set(0, 1)
+	a.erase(8)
+	out.append([a.size(), a.hash(), a.get(0), a.front(), a.back()])
+	out.append([a.find(5), a.rfind(7), a.find_custom(array_odd), a.rfind_custom(array_odd), a.count(6), a.has(7)])
+	a.shuffle()
+	a.sort()
+	out.append([a.bsearch(5), a.bsearch_custom(6, array_less)])
+	a.reverse()
+	a.sort_custom(array_less)
+	out.append([a.duplicate(), a.duplicate_deep(), a.slice(1), a.slice(3, 0, -1)])
+	out.append([a.filter(array_odd), a.map(array_odd), a.reduce(array_sum, 0), a.reduce(array_sum), a.any(array_odd), a.all(array_odd)])
+	out.append([a.max(), a.min(), a.pop_at(1), a.pop_front(), a.pop_back()])
+	a.resize(3)
+	a.fill(9)
+	out.append(a.duplicate(true))
+	a.clear()
+	var typed: Array[int] = [3, 1, 2]
+	typed.append(5)
+	out.append([typed.find(2), typed.slice(1), typed.reduce(array_sum), typed.min(), typed.max()])
+	out.append([a.is_typed(), a.is_same_typed(typed), a.get_typed_builtin(), a.get_typed_class_name(), a.get_typed_script()])
+	a.make_read_only()
+	out.append([a.is_read_only(), a.is_empty()])
+	return out
+
 func loops(n: int) -> int:
 	var total: int = 0
 	var i: int = 0
@@ -49,6 +290,27 @@ func checked_divide(divisor: int) -> int:
 	visits += 1
 	@warning_ignore("integer_division")
 	return 42 / divisor
+
+static func transform_tree(value: Variant) -> Variant:
+	match typeof(value):
+		TYPE_ARRAY:
+			var result := []
+			for item in value:
+				result.append(transform_tree(item))
+			return result
+		TYPE_INT, TYPE_PACKED_COLOR_ARRAY:
+			return null
+		_:
+			return value
+
+
+static func transform_leaf(value: Variant) -> Variant:
+	match typeof(value):
+		TYPE_ARRAY:
+			return transform_leaf(value[0])
+		_:
+			return [value]
+
 
 func _ready() -> void:
 	var original_priority := process_priority
@@ -134,8 +396,43 @@ func _ready() -> void:
 		get_tree().quit(6)
 		return
 	var suite := preload("res://features.gd").new()
+	# A recursive call from the base class must still see an override.
+	if ref.unwrap([[7]]) != 7 or suite.unwrap([7]) != 42:
+		get_tree().quit(16)
+		return
 	if not await suite.features(self):
 		get_tree().quit(8)
 		return
+	if Globals.inferred != 42 or Globals.slot_name(2) != "Second" or not Globals._set(&"dynamic_probe", 123):
+		get_tree().quit(12)
+		return
+	# Keep the autoload receiver alive until compound writes finish.
+	Globals.offset.x += 3.0
+	var singleton := Globals
+	if not (Globals.inferred == 42) or singleton.reads != 2 or Globals.offset != Vector2(3.0, 0.0):
+		get_tree().quit(17)
+		return
+	var saved := {"z": ["", "a\\b", "c\"d"], "a": "Привет\n🌊"}
+	var encoded := var_to_str(saved)
+	if encoded != "{\n\"a\": \"Привет\n🌊\",\n\"z\": [\"\", \"a\\\\b\", \"c\\\"d\"]\n}" or str_to_var(encoded) != saved:
+		get_tree().quit(13)
+		return
+	var history: Array[Dictionary] = [saved]
+	var typed: Dictionary[String, int] = {"count": count}
+	var cases := [saved, history, typed, [], {}, {1: &"name", &"key": null}, "\"\\\"\t\r\n", 1.25, Vector2(3, 4)]
+	var tree: Variant = transform_tree(["leaf", [4, PackedColorArray(), Color.WHITE], saved, null])
+	if tree != ["leaf", [null, null, Color.WHITE], saved, null] or transform_leaf([42]) != [42]:
+		get_tree().quit(15)
+		return
+	cases.append(tree)
+	print("VARIANT_TEXT ", var_to_str(cases).sha256_text())
+	var results := math_samples(135.0 / 255.0, PackedFloat32Array([0.25, -0.75, -0.5]))
+	if results[0] < 0.99 or results[1] != 0.75 or results[2] != -16383:
+		get_tree().quit(14)
+		return
+	print("MATH_SAMPLES ", var_to_bytes(results).hex_encode())
+	var shapes := shape_samples(Color(0.25, 0.5, 0.75, 0.5), Vector3(-1.25, 0.5, 1.75), 7)
+	print("SHAPE_SAMPLES ", var_to_bytes(shapes).hex_encode())
+	print("ARRAY_SAMPLES ", var_to_bytes(array_samples([])).hex_encode())
 	print("GODOT_LLVM_PASS ", count, " ", loops(6), " ", digits(1234))
 	get_tree().quit(0)

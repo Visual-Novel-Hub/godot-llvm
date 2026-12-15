@@ -4,6 +4,7 @@
 #include "../runtime.h"
 #include "modules/gdscript/gdscript_byte_codegen.h"
 #include "modules/gdscript/gdscript_compiler.h"
+#include "scene/main/node.h"
 
 namespace {
 using Address = GDScriptCodeGenerator::Address;
@@ -16,13 +17,13 @@ uint32_t tag(const GDScriptDataType &type) {
 	return type.kind == GDScriptDataType::BUILTIN ? uint32_t(type.builtin_type) : 0;
 }
 
-static_assert(Variant::VECTOR2 == 5 && Variant::VECTOR3 == 9 && Variant::VECTOR4 == 12);
+static_assert(Variant::VECTOR2 == 5 && Variant::VECTOR3 == 9 && Variant::VECTOR4 == 12 && Variant::COLOR == 20);
 static_assert(Variant::PACKED_BYTE_ARRAY == 29 && Variant::PACKED_FLOAT64_ARRAY == 33 &&
-		Variant::PACKED_VECTOR2_ARRAY == 35 && Variant::PACKED_VECTOR3_ARRAY == 36 && Variant::PACKED_VECTOR4_ARRAY == 38);
+		Variant::PACKED_VECTOR2_ARRAY == 35 && Variant::PACKED_VECTOR3_ARRAY == 36 && Variant::PACKED_COLOR_ARRAY == 37 && Variant::PACKED_VECTOR4_ARRAY == 38);
 static_assert(Variant::VARIANT_MAX <= 256);
 
 bool vector_type(uint32_t type) {
-	return type == Variant::VECTOR2 || type == Variant::VECTOR3 || type == Variant::VECTOR4;
+	return type == Variant::VECTOR2 || type == Variant::VECTOR3 || type == Variant::VECTOR4 || type == Variant::COLOR;
 }
 
 // The low byte is the bit width. Only ABI tags use these values, never
@@ -62,6 +63,7 @@ String abi_type(uint32_t type) {
 		case Variant::VECTOR2: return "Vector2";
 		case Variant::VECTOR3: return "Vector3";
 		case Variant::VECTOR4: return "Vector4";
+		case Variant::COLOR: return "Color";
 		case U8: return "uint8_t";
 		case U16: return "uint16_t";
 		case U32: return "uint32_t";
@@ -81,16 +83,31 @@ class Generator final : public GDScriptCodeGenerator {
 	int lambda_id;
 	GDScript *owner = nullptr;
 	HashMap<uint32_t, GDScript *> classes;
+	HashMap<uint32_t, StringName> literal_names;
+	HashMap<uint32_t, uint32_t> literal_indices;
+	const GDScriptParser::MatchNode *identity_match = nullptr;
+	uint64_t recursive_types = 0;
+	struct PendingAutoload {
+		uint32_t receiver = UINT32_MAX;
+		uint32_t name = 0;
+		uint32_t dst = UINT32_MAX;
+		uint32_t property = 0;
+	} autoload;
 	StringName method;
 	int line = 0;
 	int current_line = 0;
 	int optional = 0;
 	Vector<uint32_t> ternary;
-	Vector<uint32_t> counters;
+	struct LoopCounter {
+		uint32_t base;
+		bool integer;
+	};
+	Vector<LoopCounter> counters;
 	uint32_t rhs = 0;
 	bool pattern_only = false;
 	Vector<uint32_t> parameter_repr;
 	uint32_t result_repr = 0;
+	bool implicit_result = false;
 	uint32_t projected_slot = UINT32_MAX;
 
 	AotAddress addr(const Address &value) const {
@@ -98,13 +115,55 @@ class Generator final : public GDScriptCodeGenerator {
 		return { uint32_t(value.mode), value.address, projected ? uint32_t(Variant::INT) : tag(value.type) };
 	}
 
+	// Only a whole-function type switch with a bare parameter return can
+	// skip a recursive frame. The match hook checks guards and labels.
+	static const GDScriptParser::MatchNode *identity_default(const GDScriptParser::FunctionNode *fn) {
+		using Node = GDScriptParser::Node;
+		using Ident = GDScriptParser::IdentifierNode;
+		auto dynamic = [](const GDScriptParser::DataType &t) {
+			return !t.is_hard_type() || t.kind == GDScriptParser::DataType::VARIANT;
+		};
+		if (fn->parameters.size() != 1 || !dynamic(fn->parameters[0]->type_constraint) ||
+				!dynamic(fn->return_type_constraint) || !fn->body || fn->body->statements.size() != 1 ||
+				fn->body->statements[0]->type != Node::MATCH) {
+			return nullptr;
+		}
+		const auto *match = static_cast<const GDScriptParser::MatchNode *>(fn->body->statements[0]);
+		if (match->test->type != Node::CALL || match->branches.is_empty()) {
+			return nullptr;
+		}
+		const auto *call = static_cast<const GDScriptParser::CallNode *>(match->test);
+		auto parameter = [](const Node *expr) {
+			return expr && expr->type == Node::IDENTIFIER && static_cast<const Ident *>(expr)->source == Ident::FUNCTION_PARAMETER;
+		};
+		if (call->get_callee_type() != Node::IDENTIFIER || call->is_super || call->function_name != SNAME("typeof") ||
+				call->arguments.size() != 1 || !parameter(call->arguments[0])) {
+			return nullptr;
+		}
+		const auto &body = match->branches[match->branches.size() - 1]->block->statements;
+		if (body.size() != 1 || body[0]->type != Node::RETURN) {
+			return nullptr;
+		}
+		const auto *ret = static_cast<const GDScriptParser::ReturnNode *>(body[0]);
+		return parameter(ret->return_value) ? match : nullptr;
+	}
+
 	// Enum values are open integers in GDScript. Narrow an output only for
 	// an identity projection of a range-checked parameter. Arithmetic stays
 	// i64, even if the script annotates the result with an enum name.
 	void aot_function(const GDScriptParser::FunctionNode *fn) override {
 		using Node = GDScriptParser::Node;
+		// Only the tools analyzer inherits a parent method's result when
+		// an override omits its return annotation. Templates use Variant.
+		// Generated accessors inherit the property's type in both builds.
+		implicit_result = !fn->return_type && fn->identifier && !fn->source_lambda &&
+				!String(fn->identifier->name).begins_with("@") &&
+				fn->identifier->name != SNAME("_init") && fn->identifier->name != SNAME("_static_init");
 		if (fn->source_lambda || fn->rest_parameter || fn->is_coroutine) {
 			return;
+		}
+		if (GDScriptCompiler::aot_strip_debug) {
+			identity_match = identity_default(fn);
 		}
 		for (const auto *param : fn->parameters) {
 			parameter_repr.push_back(enum_repr(param->type_constraint));
@@ -184,9 +243,19 @@ class Generator final : public GDScriptCodeGenerator {
 	void indexed(bool write, const Address &base, const Address &key, const Address &value) {
 		if (tag(base.type) == Variant::DICTIONARY) {
 			emit(write ? "dict_set" : "dict_get", { id(value), id(base), id(key), dictionary_type(base) | (tag(key.type) == Variant::INT ? 0x10000u : 0u) });
+		} else if (sizeof(real_t) == 4 && tag(base.type) >= Variant::PACKED_BYTE_ARRAY &&
+				tag(base.type) <= Variant::PACKED_VECTOR4_ARRAY && tag(base.type) != Variant::PACKED_STRING_ARRAY &&
+				(base.mode == Address::LOCAL_VARIABLE || base.mode == Address::FUNCTION_PARAMETER) && tag(key.type) == Variant::INT) {
+			emit(write ? "packed_set" : "packed_get", { id(value), id(base), id(key), tag(base.type), tag(value.type) });
 		} else if (write) {
 			emit("set", { id(base), id(key), id(value) });
 		} else {
+			if (tag(base.type) == Variant::ARRAY && key.mode == Address::CONSTANT) {
+				if (const uint32_t *index = literal_indices.getptr(key.address)) {
+					emit("array_index", { id(value), id(base), *index, id(key) });
+					return;
+				}
+			}
 			emit("get", { id(value), id(base), id(key) });
 		}
 	}
@@ -195,6 +264,11 @@ class Generator final : public GDScriptCodeGenerator {
 	// An instance method includes the receiver as its first operand.
 	void math_call(const Address &dst, const StringName &name, const Vector<Address> &args, const Address *base = nullptr) {
 		if (pattern_only) {
+			return;
+		}
+		if (!base && name == SNAME("var_to_str") && args.size() == 1) {
+			godot_llvm_reject(out, "Variant serialization uses frame");
+			emit("var_to_str", { id(dst), id(args[0]) });
 			return;
 		}
 		if (base && tag(base->type) == Variant::DICTIONARY) {
@@ -225,11 +299,13 @@ class Generator final : public GDScriptCodeGenerator {
 			inputs.push_back(addr(a));
 		}
 		const Variant::Type type = base ? Variant::Type(tag(base->type)) : Variant::NIL;
-		bool exact = base ? type != Variant::NIL && !Variant::is_builtin_method_vararg(type, name) &&
-				Variant::get_builtin_method_argument_count(type, name) == args.size() && Variant::get_validated_builtin_method(type, name) :
+		// Native methods guard the receiver, argument types and default
+		// arguments at the call site. A Variant parameter accepts any tag.
+		bool exact = base ? type != Variant::NIL && Variant::has_builtin_method(type, name) &&
+				!Variant::is_builtin_method_vararg(type, name) && Variant::get_validated_builtin_method(type, name) :
 				!Variant::is_utility_function_vararg(name) && Variant::get_utility_function_argument_count(name) == args.size() && Variant::get_validated_utility_function(name);
-		for (int i = 0; exact && i < args.size(); ++i) {
-			const auto t = base ? Variant::get_builtin_method_argument_type(type, name, i) : Variant::get_utility_function_argument_type(name, i);
+		for (int i = 0; !base && exact && i < args.size(); ++i) {
+			const auto t = Variant::get_utility_function_argument_type(name, i);
 			exact = t != Variant::NIL && tag(args[i].type) == t;
 		}
 		const uint32_t site = exact ? unit.names.validated(base ? 1 : 2, type, name) : intern(name);
@@ -300,6 +376,14 @@ class Generator final : public GDScriptCodeGenerator {
 		}
 		if (cases.is_empty()) {
 			return false;
+		}
+		if (match == identity_match && fallback < count) {
+			static_assert(Variant::VARIANT_MAX <= 48);
+			for (int64_t key : seen) {
+				if (key >= 0 && key < Variant::VARIANT_MAX) {
+					recursive_types |= uint64_t(1) << key;
+				}
+			}
 		}
 		godot_llvm_reject(out, "integer match uses frame");
 		godot_llvm_switch(out, id(value), cases.ptr(), cases.size(), count, fallback);
@@ -380,17 +464,24 @@ class Generator final : public GDScriptCodeGenerator {
 		}
 	}
 
+	void for_list(const Address &list) {
+		LoopCounter &counter = counters.write[counters.size() - 1];
+		counter.integer = tag(list.type) == Variant::INT;
+		emit("assign", { counter.base + 1, id(list), 0 });
+	}
+
 	void range(const Address &from, const Address &to, const Address &step) {
-		uint32_t base = counters[counters.size() - 1];
+		uint32_t base = counters[counters.size() - 1].base;
 		emit("assign", { base + 1, id(from), Variant::INT });
 		emit("assign", { base + 2, id(to), Variant::INT });
 		emit("assign", { base + 3, id(step), Variant::INT });
 	}
 
 	void iterate(const Address &variable, bool convert, bool is_range) {
-		const uint32_t base = counters[counters.size() - 1];
+		const LoopCounter counter = counters[counters.size() - 1];
+		const uint32_t base = counter.base;
 		const uint32_t type = convert ? tag(variable.type) : 0;
-		const char *helper = is_range ? "range" : "iterate";
+		const char *helper = is_range ? "range" : (counter.integer ? "iterate_int" : "iterate");
 		emit(helper, { base, id(variable), type, 1 });
 		flow("for");
 		emit(helper, { base, id(variable), type, 0 });
@@ -418,10 +509,50 @@ class Generator final : public GDScriptCodeGenerator {
 		emit(helper, { id(dst), id(src), uint32_t(type.builtin_type), script_constant(type), intern(type.native_type) });
 	}
 
+	// The CLASS marker here denotes the declaring script, even if an
+	// inherited method runs on a subclass. Other classes keep their slot.
+	uint32_t static_base(const Address &base) const {
+		if (base.mode == Address::CONSTANT) {
+			const auto *script = classes.getptr(base.address);
+			if (script && *script == owner) {
+				return id(Address(Address::CLASS));
+			}
+		}
+		return id(base);
+	}
+
+	void flush_autoload(bool pop = false) {
+		if (autoload.receiver == UINT32_MAX) {
+			return;
+		}
+		if (pop && autoload.dst != UINT32_MAX) {
+			emit("autoload_property", { autoload.dst, autoload.receiver, autoload.name, autoload.property });
+		} else {
+			emit("autoload", { autoload.receiver, autoload.name });
+			if (autoload.dst != UINT32_MAX) {
+				emit("get_named", { autoload.dst, autoload.receiver, autoload.property });
+			}
+		}
+		autoload = {};
+	}
+
+	// The editor may expose an autoload as a named global. Templates
+	// reserve an indexed slot for that same singleton before loading it.
+	void global(const Address &dst, const StringName &name) {
+		ProjectSettings *settings = ProjectSettings::get_singleton();
+		if (!settings->has_autoload(name) || !settings->get_autoload(name).is_singleton) {
+			emit("global", { id(dst), intern(name) });
+		} else if (!pattern_only && GDScriptCompiler::aot_strip_debug && dst.mode == Address::TEMPORARY) {
+			autoload = { id(dst), intern(name) };
+		} else {
+			emit("autoload", { id(dst), intern(name) });
+		}
+	}
+
 	void global(const Address &dst, int index) {
 		for (const auto &pair : GDScriptLanguage::get_singleton()->get_global_map()) {
 			if (pair.value == index) {
-				emit("global", { id(dst), intern(pair.key) });
+				global(dst, pair.key);
 				return;
 			}
 		}
@@ -472,7 +603,7 @@ class Generator final : public GDScriptCodeGenerator {
 		if (packed_vector && sizeof(real_t) != 4) {
 			godot_llvm_reject(out, "double precision packed vectors");
 		}
-		const bool packed = (abi >= Variant::PACKED_BYTE_ARRAY && abi <= Variant::PACKED_FLOAT64_ARRAY) || packed_vector;
+		const bool packed = (abi >= Variant::PACKED_BYTE_ARRAY && abi <= Variant::PACKED_FLOAT64_ARRAY) || packed_vector || abi == Variant::PACKED_COLOR_ARRAY;
 		if (abi == Variant::ARRAY && type.has_container_element_type(0)) {
 			const auto elem = tag(type.get_container_element_type_or_variant(0));
 			if (elem == Variant::INT || elem == Variant::FLOAT || (sizeof(real_t) == 4 && vector_type(elem))) {
@@ -487,6 +618,12 @@ class Generator final : public GDScriptCodeGenerator {
 	}
 
 	void literal(uint32_t slot, const Variant &value) {
+		if (value.get_type() == Variant::INT && int64_t(value) >= 0 && int64_t(value) <= 0xffff) {
+			literal_indices.insert(slot, uint32_t(int64_t(value)));
+		}
+		if (value.get_type() == Variant::STRING_NAME || value.get_type() == Variant::STRING) {
+			literal_names.insert(slot, StringName(value));
+		}
 		if (value.get_type() == Variant::OBJECT) {
 			if (auto *script = Object::cast_to<GDScript>(value.get_validated_object())) {
 				classes.insert(slot, script);
@@ -525,6 +662,11 @@ class Generator final : public GDScriptCodeGenerator {
 				godot_llvm_vector_constant(out, slot, Variant::VECTOR3, v.x, v.y, v.z, 0);
 				return;
 			}
+			case Variant::COLOR: {
+				const Color v = value;
+				godot_llvm_vector_constant(out, slot, Variant::COLOR, v.r, v.g, v.b, v.a);
+				return;
+			}
 			case Variant::VECTOR4: {
 				const Vector4 v = value;
 				godot_llvm_vector_constant(out, slot, Variant::VECTOR4, v.x, v.y, v.z, v.w);
@@ -550,8 +692,15 @@ class Generator final : public GDScriptCodeGenerator {
 		godot_llvm_assert(out, addr(test), id(message), current_line);
 	}
 
+	static int component_lane(uint32_t type, const StringName &name) {
+		if (type == Variant::COLOR) {
+			return name == SNAME("r") ? 0 : name == SNAME("g") ? 1 : name == SNAME("b") ? 2 : name == SNAME("a") ? 3 : -1;
+		}
+		return name == SNAME("x") ? 0 : name == SNAME("y") ? 1 : name == SNAME("z") ? 2 : name == SNAME("w") ? 3 : -1;
+	}
+
 	void component(const Address &vector, const StringName &name, const Address &scalar, bool write) {
-		const int lane = name == SNAME("x") ? 0 : name == SNAME("y") ? 1 : name == SNAME("z") ? 2 : name == SNAME("w") ? 3 : -1;
+		const int lane = component_lane(tag(vector.type), name);
 		if (lane < 0 || !vector_type(tag(vector.type))) {
 			godot_llvm_reject(out, "named property");
 			return;
@@ -574,7 +723,21 @@ class Generator final : public GDScriptCodeGenerator {
 			} else if (name == SNAME("get_vector") && n == 4) {
 				call = Call::INPUT_VECTOR;
 			}
+		} else if (cls == SNAME("Control") && n == 1 && args[0].mode == Address::CONSTANT &&
+				(name == SNAME("get_theme_font") || name == SNAME("get_theme_font_size"))) {
+			if (const StringName *key = literal_names.getptr(args[0].address)) {
+				emit("theme_font", { id(dst), id(base), intern(*key), uint32_t(name == SNAME("get_theme_font_size")) });
+				return;
+			}
+		} else if (cls == SNAME("Font") && name == SNAME("get_string_size") && n >= 1 && n <= 4) {
+			call = Call::STRING_SIZE;
 		} else if (cls == SNAME("ShaderMaterial") && name == SNAME("set_shader_parameter") && n == 2) {
+			if (dst.mode == Address::NIL && args[0].mode == Address::CONSTANT) {
+				if (const StringName *param = literal_names.getptr(args[0].address)) {
+					emit("shader_parameter", { id(base), intern(*param), id(args[1]) });
+					return;
+				}
+			}
 			call = Call::SHADER_PARAMETER;
 		} else if (cls == SNAME("Node3D") && n == 1) {
 			if (name == SNAME("rotate_y")) {
@@ -597,9 +760,15 @@ class Generator final : public GDScriptCodeGenerator {
 	}
 
 	void frame_get(const Address &dst, const Address &base, const StringName &name) {
+		if (autoload.receiver == id(base) && autoload.dst == UINT32_MAX && dst.mode == Address::TEMPORARY && id(dst) != id(base)) {
+			autoload.dst = id(dst);
+			autoload.property = intern(name);
+			return;
+		}
+		flush_autoload();
 		const auto type = Variant::Type(tag(base.type));
 		const uint32_t site = type && Variant::get_member_validated_getter(type, name) ? unit.names.validated(3, type, name) : intern(name);
-		const int lane = name == SNAME("x") ? 0 : name == SNAME("y") ? 1 : name == SNAME("z") ? 2 : name == SNAME("w") ? 3 : -1;
+		const int lane = component_lane(tag(base.type), name);
 		if (sizeof(real_t) == 4 && lane >= 0 && vector_type(tag(base.type)) && tag(dst.type) == Variant::FLOAT) {
 			emit("component", { id(dst), id(base), site, tag(base.type), uint32_t(lane) });
 		} else {
@@ -614,18 +783,23 @@ class Generator final : public GDScriptCodeGenerator {
 				tags |= tag(args[i].type) << (8 * i);
 			}
 			emit("vector_init", { id(dst), uint32_t(type), tags }, &args);
+		} else if (args.size() == 1 && type == tag(dst.type) && (type == Variant::FLOAT || type == Variant::INT)) {
+			emit("numeric_cast", { id(dst), uint32_t(type), id(args[0]), tag(args[0].type) });
 		} else {
 			emit("construct", { id(dst), uint32_t(type) }, &args);
 		}
 	}
 
 	void scalar_construct(const Address &dst, Variant::Type type, const Vector<Address> &args) {
-		const int lanes = type == Variant::VECTOR2 ? 2 : type == Variant::VECTOR3 ? 3 : type == Variant::VECTOR4 ? 4 : 0;
-		if (lanes && tag(dst.type) == uint32_t(type) && (args.is_empty() || args.size() == lanes)) {
+		const int lanes = type == Variant::VECTOR2 ? 2 : type == Variant::VECTOR3 ? 3 : (type == Variant::VECTOR4 || type == Variant::COLOR) ? 4 : 0;
+		if (lanes && tag(dst.type) == uint32_t(type) && (args.is_empty() || args.size() == lanes || (type == Variant::COLOR && args.size() == 3))) {
 			godot_llvm_zero(out, addr(dst));
 			for (int i = 0; i < args.size(); ++i) {
 				godot_llvm_component(out, addr(dst), i, addr(args[i]), true);
 			}
+		} else if (type == Variant::COLOR && args.size() == 2 && tag(args[0].type) == Variant::COLOR && tag(dst.type) == Variant::COLOR) {
+			godot_llvm_assign(out, addr(dst), addr(args[0]));
+			godot_llvm_component(out, addr(dst), 3, addr(args[1]), true);
 		} else if (args.size() == 1 && tag(dst.type) == uint32_t(type)) {
 			godot_llvm_assign(out, addr(dst), addr(args[0]));
 		} else {
@@ -672,6 +846,13 @@ class Generator final : public GDScriptCodeGenerator {
 	}
 
 	void script_call(const Address &dst, const Address &base, const StringName &name, const Vector<Address> &args) {
+		if (recursive_types && name == method && args.size() == 1 &&
+				(base.mode == Address::CLASS || base.mode == Address::SELF) && name != SNAME("_ready") && name != SNAME("free")) {
+			// Keep both mask words clear of the slot mode bits.
+			emit(base.mode == Address::CLASS ? "recursive" : "recursive_self",
+					{ id(dst), id(args[0]), intern(name), uint32_t(recursive_types & 0xffffff), uint32_t(recursive_types >> 24) });
+			return;
+		}
 		if (direct(dst, base, name, args)) {
 			return;
 		}
@@ -726,6 +907,33 @@ GDScriptCodeGenerator *observe(GDScript *script, int nested) {
 
 Error ScriptExport::run(GDScript *script, bool debug) {
 	ERR_FAIL_COND_V(current || GDScriptCompiler::aot_generator, ERR_BUSY);
+	// At startup scene singletons have no instance until their turn in the
+	// autoload list. Match that view during analysis without replacing any
+	// global slot or instantiating a scene. Script autoloads have known types.
+	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+	Vector<StringName> masked;
+	HashMap<StringName, Variant> previous;
+	bool loading = false;
+	for (const auto &item : ProjectSettings::get_singleton()->get_autoload_list()) {
+		const auto &info = item.value;
+		loading |= info.path == path;
+		if (!info.is_singleton || !language->has_any_global_constant(info.name)) {
+			continue;
+		}
+		Variant singleton = language->get_any_global_constant(info.name);
+		Node *root = Object::cast_to<Node>(singleton);
+		if (!root || info.path.has_extension("gd")) {
+			continue;
+		}
+		loading |= root->get_script() == Variant(script);
+		if (loading) {
+			if (language->get_named_globals_map().has(info.name)) {
+				previous.insert(info.name, singleton);
+			}
+			masked.push_back(info.name);
+			language->add_named_global_constant(info.name, Variant());
+		}
+	}
 	current = this;
 	GDScriptCompiler::aot_generator = observe;
 	GDScriptCompiler::aot_strip_debug = !debug;
@@ -733,5 +941,12 @@ Error ScriptExport::run(GDScript *script, bool debug) {
 	GDScriptCompiler::aot_generator = nullptr;
 	GDScriptCompiler::aot_strip_debug = false;
 	current = nullptr;
+	for (const StringName &name : masked) {
+		if (const Variant *value = previous.getptr(name)) {
+			language->add_named_global_constant(name, *value);
+		} else {
+			language->remove_named_global_constant(name);
+		}
+	}
 	return result;
 }

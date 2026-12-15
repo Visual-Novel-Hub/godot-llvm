@@ -326,6 +326,7 @@ fn vector_arithmetic_stays_in_ssa_across_integer_iterations() {
         (function::VECTOR2, 2),
         (function::VECTOR3, 3),
         (function::VECTOR4, 4),
+        (function::COLOR, 4),
     ] {
         let session = session(c"arm64-apple-macosx13.0", 1);
         let e = session.0;
@@ -368,6 +369,87 @@ fn vector_arithmetic_stays_in_ssa_across_integer_iterations() {
             !ir.contains("godot_llvm_rt_") && !ir.contains("alloca "),
             "{ir}"
         );
+    }
+}
+
+#[test]
+fn packed_updates_forward_only_across_an_uninterrupted_access() {
+    let owner = session(c"aarch64-linux-android24", 1);
+    let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
+    let ctx = Context::create();
+    let (base, index, temp) = (0x50000003, 0x40000005, 0x60000000);
+    for (packed, tag) in [
+        (29, INT),
+        (30, INT),
+        (32, function::FLOAT),
+        (36, function::VECTOR3),
+        (37, function::COLOR),
+    ] {
+        for interrupted in [false, true] {
+            let mut f = native::Native::new(&ctx, module(&ctx, machine, "update"), "update".into())
+                .unwrap();
+            f.inline = true;
+            let ids = [temp, base, index, packed, tag];
+            f.emit("packed_get", &ids, None).unwrap();
+            f.emit("packed_set", &ids, None).unwrap();
+            f.emit("line", &[8], None).unwrap();
+            if interrupted {
+                f.emit("call", &[0x70000000, base, 0], Some(&[])).unwrap();
+            }
+            f.emit("packed_get", &ids, None).unwrap();
+            f.finish().unwrap();
+            frame::link(&f.module).unwrap();
+            f.module
+                .run_passes("default<O2>", machine, PassBuilderOptions::create())
+                .unwrap();
+            f.module.verify().unwrap();
+            let ir = f.module.print_to_string().to_string();
+            assert_eq!(
+                ir.matches("call ptr @godot_llvm_rt_packed_at(").count(),
+                if interrupted { 2 } else { 1 },
+                "{ir}"
+            );
+            assert!(
+                ir.contains("@godot_llvm_rt_set(") && ir.contains("@godot_llvm_rt_get("),
+                "{ir}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frame_iterators_inline_checked_steps_with_a_runtime_fallback() {
+    let owner = session(c"aarch64-linux-android24", 1);
+    let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
+    let ctx = Context::create();
+    for (event, helper, first, inline) in [
+        ("iterate_int", "iterate", 0, true),
+        ("range", "range", 0, true),
+        ("iterate", "iterate", 0, false),
+        ("iterate_int", "iterate", 1, false),
+        ("range", "range", 1, false),
+    ] {
+        let mut f =
+            native::Native::new(&ctx, module(&ctx, machine, helper), helper.into()).unwrap();
+        f.inline = true;
+        f.emit(event, &[0x40000005, 0x40000004, INT, first], None)
+            .unwrap();
+        f.finish().unwrap();
+        frame::link(&f.module).unwrap();
+        f.module
+            .run_passes("default<O2>", machine, PassBuilderOptions::create())
+            .unwrap();
+        f.module.verify().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(!ir.contains("@godot_llvm_inline_"), "{ir}");
+        assert!(
+            ir.contains(&format!("call i32 @godot_llvm_rt_{helper}")),
+            "{ir}"
+        );
+        assert_eq!(ir.contains("store i64"), inline, "{ir}");
+        if inline && helper == "range" {
+            assert!(ir.contains("llvm.sadd.with.overflow.i64"), "{ir}");
+        }
     }
 }
 
@@ -459,6 +541,74 @@ fn guarded_vector_motion_uses_ssa_and_keeps_dynamic_calls() {
 }
 
 #[test]
+fn frame_joins_products_and_casts_without_variant_intermediates() {
+    use function::FLOAT;
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("tree"), "tree".into()).unwrap();
+    f.inline = true;
+    // int(a*b + float(c)*d), with the last cast reusing a temporary.
+    let [a, b, c, d] = [0x50000000, 0x50000001, 0x50000002, 0x50000003];
+    let [x, y, z] = [0x60000000, 0x60000001, 0x60000002];
+    f.emit("math_binary", &[x, 8, a, b, FLOAT, FLOAT, FLOAT], None)
+        .unwrap();
+    f.emit("numeric_cast", &[y, FLOAT, c, INT], None).unwrap();
+    f.emit("math_binary", &[z, 8, y, d, FLOAT, FLOAT, FLOAT], None)
+        .unwrap();
+    f.emit("math_binary", &[y, 6, x, z, FLOAT, FLOAT, FLOAT], None)
+        .unwrap();
+    f.emit("numeric_cast", &[x, INT, y, FLOAT], None).unwrap();
+    f.finish().unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert_eq!(ir.matches("fmul double").count(), 2, "{ir}");
+    assert!(
+        ir.contains("fadd double") && ir.contains("sitofp i64") && ir.contains("fptosi double"),
+        "{ir}"
+    );
+    assert!(ir.contains("@godot_llvm_float_to_int"));
+    assert_eq!(
+        ir.matches("call ptr @godot_llvm_inline_payload").count(),
+        5,
+        "{ir}"
+    );
+    assert_eq!(ir.matches("call i32 @godot_llvm_rt_binary").count(), 3);
+    assert_eq!(ir.matches("call i32 @godot_llvm_rt_construct").count(), 2);
+}
+
+#[test]
+fn frame_flushes_independent_products_in_order_before_a_callback() {
+    use function::FLOAT;
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("roots"), "roots".into()).unwrap();
+    f.inline = true;
+    let roots = [0x60000000, 0x60000001];
+    for dst in roots {
+        f.emit(
+            "math_binary",
+            &[dst, 8, 0x50000001, 0x50000002, FLOAT, FLOAT, FLOAT],
+            None,
+        )
+        .unwrap();
+    }
+    f.emit("call", &[0x60000002, 0x50000000, 4], Some(&roots))
+        .unwrap();
+    f.finish().unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    let calls = ir
+        .lines()
+        .filter(|l| l.contains("call i32 @godot_llvm_rt_"))
+        .collect::<Vec<_>>();
+    for (call, dst) in calls.iter().zip(roots) {
+        assert!(
+            call.contains("rt_binary") && call.contains(&dst.to_string()),
+            "{ir}"
+        );
+    }
+    assert!(calls[2].contains("rt_call"), "{ir}");
+}
+
+#[test]
 fn frame_scalar_chain_branches_without_materializing_the_result() {
     use function::FLOAT;
     let ctx = Context::create();
@@ -514,8 +664,8 @@ fn frame_scalar_chain_branches_without_materializing_the_result() {
     f.module.verify().unwrap();
     let ir = f.module.print_to_string().to_string();
     for op in [
-        "fmul contract double",
-        "fadd contract double",
+        "fmul double",
+        "fadd double",
         "fcmp oge",
         "select i1",
         "phi i32",
@@ -823,5 +973,40 @@ fn literal_membership_guards_the_needle_and_preserves_non_consumed_arrays() {
         assert_eq!(ir.contains("contains = icmp eq i64"), adjacent, "{ir}");
         assert_eq!(ir.matches("call i32 @godot_llvm_rt_container").count(), 1);
         assert_eq!(ir.matches("call i32 @godot_llvm_rt_binary").count(), 1);
+    }
+}
+
+#[test]
+fn frame_boolean_negation_feeds_branch_without_a_variant() {
+    let ctx = Context::create();
+    for comparison in [false, true] {
+        let mut f =
+            native::Native::new(&ctx, ctx.create_module("negate"), "negate".into()).unwrap();
+        f.inline = true;
+        let src = if comparison {
+            f.emit(
+                "math_binary",
+                &[0x60000000, 2, 0x50000003, 0x50000004, BOOL, INT, INT],
+                None,
+            )
+            .unwrap();
+            0x60000000
+        } else {
+            0x50000003
+        };
+        f.emit("math_unary", &[0x60000001, 23, src, BOOL, BOOL], None)
+            .unwrap();
+        f.emit("truth", &[0x60000001], None).unwrap();
+        f.control("if", 0).unwrap();
+        f.control("endif", 0).unwrap();
+        f.finish().unwrap();
+        f.module.verify().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(ir.contains("xor i1") && ir.contains("phi i32"), "{ir}");
+        assert!(
+            !ir.contains("store ") && !ir.contains("@godot_llvm_rt_output"),
+            "{ir}"
+        );
+        assert_eq!(ir.matches("call i32 @godot_llvm_rt_unary").count(), 1);
     }
 }

@@ -45,7 +45,9 @@ def binary(kind):
 
 def export(name, preset, debug=False):
     mode = "--export-pack-debug" if debug else "--export-pack"
-    return execute("export-" + name, [binary("editor"), "--headless", "--path", PROJECT, mode, preset, DEST / f"{name}.pck"])
+    log = execute("export-" + name, [binary("editor"), "--headless", "--path", PROJECT, mode, preset, DEST / f"{name}.pck"])
+    require("Compiler bug:" not in log, log)
+    return log
 
 
 def check(profile):
@@ -54,9 +56,10 @@ def check(profile):
     folder = PROJECT / ".godot/godot-llvm" / SYSTEM / ARCH / profile
     require(not list(folder.glob("*.ll")), "unexpected textual IR")
     files = (folder / "godot_llvm.objects").read_text().splitlines()[7:]
-    require(len(files) == 6, "missing or extra script object")
+    require(len(files) == 7, "missing or extra script object")
     objects = [(folder / name).read_bytes() for name in files]
     require(any(b"godot_llvm_rt_match_int" in data for data in objects), "missing integer match")
+    require(any(b"godot_llvm_rt_var_to_str" in data for data in objects), "missing var_to_str lowering")
     for symbol in (b"godot_llvm_rt_assert_failed", b"godot_llvm_scalar_assert_failed", b"godot_llvm_rt_breakpoint"):
         require(any(symbol in data for data in objects) == (profile == "debug"), str(symbol))
     registry = (folder / "bindings.gen.cpp").read_text().splitlines()
@@ -90,9 +93,13 @@ def check(profile):
     require(any(b"godot_llvm_rt_pair" in data for data in objects), "missing Variant tag dispatch")
     require(any(b"godot_llvm_packed_data" in data for data in objects), "missing packed loop")
     if profile == "release":
+        for helper in (b"godot_llvm_rt_autoload_property", b"godot_llvm_rt_autoload",
+                       b"godot_llvm_rt_packed_at", b"godot_llvm_rt_shader_parameter", b"godot_llvm_rt_theme_font",
+                       b"godot_llvm_rt_recursive", b"godot_llvm_rt_recursive_self", b"godot_llvm_rt_array_index"):
+            require(any(helper + b"\0" in data for data in objects), f"missing {helper!r}")
         require(any("::linked_math:" in row and "&Adapter<" in row for row in registry), "missing cross-script call")
         require(any(b"godot_llvm_rt_exact_script" in data for data in objects), "missing script guard")
-    for method in ("typed_sum", "typed_energy", "packed_sum", "packed_energy", "packed_float", "packed_numbers", "packed_vectors",
+    for method in ("color_kernel", "tint_color", "typed_sum", "typed_energy", "packed_sum", "packed_energy", "packed_float", "packed_numbers", "packed_vectors",
                    "scalar_limits", "scalar_mix", "scalar_angles", "scalar_rounding", "scalar_power",
                    "scalar_class", "scalar_reduce", "scalar_direction", "scalar_integer_power",
                    "positive", "explicit_numbers", "implicit_numbers", "truncate_number"):
@@ -109,11 +116,15 @@ def check(profile):
     untraced = execute(profile + "-fast", command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="0")
     require(marker in untraced and "fingerprint mismatch" not in untraced, untraced[-1000:])
     require(marker in native and marker in vm and "godot-llvm returned" not in vm, native[-1000:] + vm)
-    edges = [line for line in vm.splitlines() if line.startswith("CONVERSION_EDGES ")]
-    require(len(edges) == 1 and edges[0] in native.splitlines(), native[:1000])
+    for prefix in ("CONVERSION_EDGES ", "VARIANT_TEXT ", "MATH_SAMPLES ", "SHAPE_SAMPLES ", "ARRAY_SAMPLES "):
+        samples = [line for line in vm.splitlines() if line.startswith(prefix)]
+        require(len(samples) == 1 and samples[0] in native.splitlines() and samples[0] in untraced.splitlines(), prefix + native[:1000])
     calls = [line.removeprefix("godot-llvm returned ") for line in native.splitlines() if line.startswith("godot-llvm returned ")]
     require(calls.count("mul_add") == 344 and calls.count("probe") == 1 and calls.count("guarded") == 3, native[-1000:])
+    require(calls.count("transform_tree") == 8 and calls.count("transform_leaf") == 2 and calls.count("unwrap") == 6, native[-1000:])
     expected = {
+        "transform_tree", "transform_leaf", "unwrap", "weak_reference_samples", "packed_updates", "_get", "array_samples", "array_odd", "array_sum", "array_less",
+        "slot_name", "_set", "@inferred_getter", "math_samples", "shape_samples", "color_kernel", "tint_color",
         "frozen_read", "frozen_contains", "frozen_index", "vector_score", "check_dictionaries",
         "ordered_dict_sum", "typed_vector_energy", "scaled_point_at", "packed_length_squared_at",
         "literal_contains", "check_specializations", "check_motion", "follow_point",
@@ -137,9 +148,9 @@ def check(profile):
     require("godot-llvm unbound" not in native and calls.count("truncate_number") == 7, native[:1200])
     require(set(calls) == expected, f"unexpected native coverage: {set(calls) ^ expected}")
     # Both Parent and Child initialize each instance and its @onready fields.
-    # Child and features.gd each have one class-level initializer.
+    # HookedCard also initializes one instance. Child and features.gd each have one class-level initializer.
     initializer_counts = {
-        "@implicit_new": 15, "@implicit_ready": 4, "@static_initializer": 2,
+        "@implicit_new": 17, "@implicit_ready": 4, "@static_initializer": 2,
         "_static_init": 1, "_init": 2, "_ready": 3, "record_step": 10, "run_initializers": 1,
     }
     for method, count in initializer_counts.items():
@@ -233,7 +244,7 @@ def check_web(threads, profile):
     features = "+atomics,+bulk-memory" if threads else "-atomics"
     require(manifest[:6] == ["web", "wasm32", f"template_{profile}", "wasm32-unknown-emscripten",
                              "generic", features], manifest)
-    require(len(manifest[7:]) == 6, manifest)
+    require(len(manifest[7:]) == 7, manifest)
     for name in manifest[7:]:
         data = (folder / name).read_bytes()
         require(data.startswith(b"\0asm\x01\0\0\0") and b"linking" in data, name)

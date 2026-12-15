@@ -8,7 +8,7 @@ import re
 import sys
 
 hooks = {
-    "write_start": "begin(p_script, p_function_name, p_static, p_return_type)",
+    "write_start": "begin(p_script, p_function_name, p_static, result_type)",
     "write_end": "finish(slot)",
     "set_initial_line": "line = p_line",
     "write_newline": "current_line = p_line; godot_llvm_line(out, p_line)",
@@ -88,8 +88,8 @@ native = {
     "write_endwhile": 'flow("endloop")',
     "write_break": 'flow("break")',
     "write_continue": 'flow("continue")',
-    "start_for": "counters.push_back(local(vm.aot_counter()))",
-    "write_for_list_assignment": 'emit("assign", {counters[counters.size()-1]+1, id(p_list), 0})',
+    "start_for": "counters.push_back({ local(vm.aot_counter()), false })",
+    "write_for_list_assignment": "for_list(p_list)",
     "write_for_range_assignment": "range(p_from, p_to, p_step)",
     "write_for": "iterate(p_variable, p_use_conversion, p_is_range)",
     "write_endfor": 'flow("endloop"); counters.resize(counters.size()-1)',
@@ -101,10 +101,10 @@ native = {
     "write_set_named": 'frame_set(p_target, p_source, p_name)',
     "write_get_member": 'emit("get_member", {id(p_target), intern(p_name)})',
     "write_set_member": 'emit("set_member", {id(p_value), intern(p_name)})',
-    "write_get_static_variable": 'emit("get_static", {id(p_target), id(p_class), uint32_t(p_index)})',
-    "write_set_static_variable": 'emit("set_static", {id(p_value), id(p_class), uint32_t(p_index)})',
+    "write_get_static_variable": 'emit("get_static", {id(p_target), static_base(p_class), uint32_t(p_index)})',
+    "write_set_static_variable": 'emit("set_static", {id(p_value), static_base(p_class), uint32_t(p_index)})',
     "write_store_global": "global(p_dst, p_global_index)",
-    "write_store_named_global": 'emit("global", {id(p_dst), intern(p_global)})',
+    "write_store_named_global": 'global(p_dst, p_global)',
     "write_construct": 'frame_construct(p_target, p_type, p_arguments)',
     "write_construct_array": "container(p_target, {}, {}, p_arguments, false)",
     "write_construct_typed_array": "container(p_target, p_element_type, {}, p_arguments, false)",
@@ -141,8 +141,18 @@ def generate(header):
         if name == "set_signature":
             yield "#ifdef DEBUG_ENABLED"
         yield f"{result}{name}({params}){const or ''} override {{"
+        # Only the immediate get + pop sequence consumes an autoload
+        # without retaining the receiver for a later write or method call.
+        if not const and name != "write_get_named":
+            yield "    flush_autoload(true);" if name == "pop_temporary" else "    flush_autoload();"
         if name == "clear_temporaries":
             yield "    clear_pending();"
+        if name == "write_start":
+            yield "    const GDScriptDataType result_type = implicit_result ? GDScriptDataType() : p_return_type;"
+            args = args.replace("p_return_type", "result_type")
+        if name == "write_return":
+            # A template's implicit Variant result has no typed conversion.
+            yield "    p_use_conversion = p_use_conversion && !implicit_result;"
         returns = result.strip() != "void"
         yield f"    {'auto slot = ' if returns else ''}vm.{name}({args});"
         if name not in passthrough:

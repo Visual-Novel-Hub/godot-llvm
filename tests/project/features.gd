@@ -715,3 +715,8 @@ func scaled_point_at(points: Array[Vector3], k: int) -> Vector3:
 
 func packed_length_squared_at(points: PackedVector3Array, k: int) -> float:
 	return points[k].length_squared()
+
+func unwrap(value: Variant) -> Variant:
+	if value is Array:
+		return super.unwrap(value)
+	return 42

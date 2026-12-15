@@ -2,7 +2,7 @@
 
 ## Names and branches
 
-ABI `godot-llvm/12` stores class, field, method and function names in a shared project table. The editor passes numeric indices to LLVM. The template creates each `StringName` once at load time. **Export the project again and relink the template after upgrading.** SCons rejects the old manifest format.
+ABI `godot-llvm/16` stores class, field, method and function names in a shared project table. The editor passes numeric indices to LLVM. The template creates each `StringName` once at load time. **Export the project again and relink the template after upgrading.** SCons rejects the old manifest format.
 
 Godot's VM (`gdscript_vm.cpp`) uses a jump table for opcode dispatch. AOT emits LLVM blocks and branches directly. [Structured match events](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/patches/0008-match-hooks.patch) let the compiler optimize branches on integers and enums. For four or more consecutive keys, [Rust](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/native.rs) checks the index bounds and generates a table of block addresses with `indirectbr`. Multiple keys can share a branch. Short or sparse sets use `switch i64`. For patterns with `when`, bindings, duplicate keys or other types, native code preserves the original sequence of checks.
 
@@ -10,22 +10,54 @@ The [runtime](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules
 
 ## Calls
 
+- Release builds can skip recursive calls that just return their argument. The compiler checks that the entire function consists of a single `match typeof(value)`, that the only parameter and the result accept any `Variant`, and that the final wildcard branch contains only `return value`. Each recursive call tests the argument type against the explicit integer cases. Explicit matches and traced calls retain normal dispatch. Instance calls also check that the receiver still has the exact declaring script so a subclass can override the method. Guards, duplicate labels and additional statements disable this shortcut.
 - Before a release export, the editor collects signatures of simple functions with `int` or `float` arguments and return values. An exact match lets a static call go directly to the LLVM function, even across files. For `self` and typed instances, the runtime checks the actual script. Godot dispatches instance calls if a script overrides the method, the receiver differs or you enable tracing. Inlined static calls produce no separate trace events.
-- For calls that Godot has already bound to an engine method, the editor selects a specialization by class, name and argument count. The runtime checks the receiver and actual types. Direct calls cover `Node3D.rotate_y`, `Node3D.look_at` with a single target, `CharacterBody3D.move_and_slide`, `Camera3D.project_ray_normal`, `ShaderMaterial.set_shader_parameter`, `Input.is_action_pressed` and `Input.get_vector` with default options. Godot handles explicit optional arguments, conversions and dynamic calls.
+- For calls that Godot has already bound to an engine method, the editor selects a specialization by class, name and argument count. The runtime checks the receiver and actual types. Direct calls cover `CanvasItem.queue_redraw`, `Node.set_process`, single-argument `Control.get_theme_font` and `Control.get_theme_font_size`, `Node3D.rotate_y`, `Node3D.look_at` with a single target, `CharacterBody3D.move_and_slide`, `Camera3D.project_ray_normal`, `ShaderMaterial.set_shader_parameter`, `Input.is_action_pressed` and `Input.get_vector` with default options. Godot handles explicit optional arguments, conversions and dynamic calls.
 - For other core methods, the runtime caches `MethodBind` per thread. For calls that pass the analyzer checks, the runtime checks argument count and types. Eligible signatures involving `bool`, `float` and `Vector2/3/4` use `ptrcall`. Other exact matches can use `validated_call`. Godot's standard call path handles conversions, variadic calls and omitted arguments.
+
+## Object IDs and weak references
+
+- For a bound `Object.get_instance_id()` call, the runtime reads the full ID held by the receiver's `Variant`. A reference-counted receiver already has a live reference. For other objects the runtime checks that the instance still exists before returning the ID.
+- A single-argument `weakref()` call uses Godot's utility implementation directly and moves the result into the destination slot. Each call creates a distinct weak reference. A dictionary assignment still uses `Dictionary.set` to enforce key and value types and read-only state.
+- These specializations use existing ABI 16 calls. Relink the export template with the updated runtime. Unchanged ABI 16 project objects can be reused.
+
+## Theme fonts and text
+
+- ABI 16 interns literal keys for single-argument calls to `Control.get_theme_font` and `Control.get_theme_font_size`. The runtime looks up the current theme on every call, so changes to overrides take effect immediately. Dynamic keys and explicit theme types keep their existing call paths.
+- For bound calls to `Font.get_string_size` with one to four arguments, the runtime can call the virtual C++ method directly. It checks the font, text, alignment, width and font size before calling. Other signatures and conversions use the method binding. Godot still measures the text on every call.
+- Object method calls skip builtin value dispatch and use Godot's normal call mechanism. The runtime can transfer ownership of a fresh result into its destination slot. Casts between temporary slots can use the reference held by a reference-counted source. Borrowed objects keep their lifetime checks.
+
+## Autoloads and static variables
+
+- ABI 15 adds runtime calls for autoload singletons. Godot registers their global slots after module activation, so the first read resolves the name in the running game. Subsequent reads use the cached index and fetch the current value from Godot's global array. The cache stores one atomic 32-bit entry per project name. Other globals keep their usual lookup.
+- In release builds, the compiler can combine an autoload read and an immediate property read when the receiver temporary dies at that point. For a live autoload node and an empty temporary, the runtime calls the normal object getter without copying the receiver into a temporary `Variant`. Every read still invokes the getter. Other receivers and occupied temporaries use the ordinary load and property operations.
+- Static variables declared by the current script use the function's declaring script, even when a subclass inherits the method. A script constant keeps its reference alive during access. The runtime reacquires the variable slot for each operation.
+- On targets that support inline operations, a boolean negation can feed a branch directly. The runtime type check keeps the general operator available for other values.
 
 ## Properties
 
 - Specialized property access covers `position`, `rotation`, `scale`, `basis`, `transform` and their global counterparts on `Node3D`, plus `velocity` on `CharacterBody3D`. The cache holds verified getters and setters for each concrete class. Reads of `Basis` and `Transform3D` can reuse result storage of the same type. Setters call the standard engine methods, including change notifications.
 - Native code reads instance fields directly from the frame. An [engine patch](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/patches/0010-member-lifetime.patch) updates a generation counter when Godot destroys an instance or replaces its field storage. The active frame then rechecks the owner, instance and storage before accessing a field.
 - `GET_MEMBER` and `SET_MEMBER` use `ClassDB` for built-in properties of `self`, as in the VM. For ordinary non-indexed core properties, the runtime checks accessor signatures and caches the getter and setter. Named access on arbitrary scripted objects preserves custom handlers.
+- The runtime reuses the validated receiver for ordinary object property access. On nodes without a script, cached getters can read `CanvasItem.material`, `Control.size`, `Label.text` and `Label.horizontal_alignment` directly. Scripted nodes retain normal property lookup for these fields.
+- For literal shader parameter names, the editor records the interned name. A call that discards the result can set the parameter directly on a validated, reference-counted `ShaderMaterial`. Dynamic names use the general method binding.
+- For core `CanvasItem` and `Control` properties, the runtime caches compatible accessors for visibility, modulation, stacking order, scale, rotation and position. A script instance receives the read or write first. If it declines the operation, the runtime checks that the receiver is still alive before using the native accessor.
+
+## Calls on built-in values
+
+For a known receiver the compiler records the method name and receiver type. If the receiver is dynamic, the template can resolve a method by its actual type and name. At startup it builds a read-only table for math structures, arrays and dictionaries using names in the project. The runtime verifies argument types and arity, fills in omitted defaults and calls Godot's validated C++ method. Calls that need conversions or a variable argument list retain Godot's general dispatch.
+
+For example, `Array.map` calls the engine's array implementation. Whether the supplied `Callable` runs natively depends on how that function was compiled.
 
 ## Arrays and expressions
 
+- For reads from an `Array` at a constant index from 0 to 65535, the compiler can pass the index directly. The runtime checks the receiver and current bounds on each read. A failed check uses the original indexing operation and its error handling.
 - In release builds, expressions such as `x in [1, 2, 3]` can compile to LLVM comparisons without allocating an array. This requires an integer `x` and a temporary list of 1–16 integer constants. If the actual type differs, the runtime constructs the array and invokes Godot's operator.
-- The runtime specializes `size()`, `is_empty()`, `duplicate()`, scalar appends and minimum and maximum searches on `Array[int]` and `Array[float]`. A fast path formats a single integer with `%d` in a stack buffer for widths up to 64 characters. Godot handles more complex formats.
+- The runtime specializes `size()`, `is_empty()`, `duplicate()`, `append()`, `push_back()` and minimum and maximum searches on `Array[int]` and `Array[float]`. A fast path formats a single integer with `%d` in a stack buffer for widths up to 64 characters. Godot handles more complex formats.
 - In functions with a Godot frame, numeric and vector locals can stay in static single assignment (SSA) form across assignments. After `if/else`, `phi` nodes merge values and their availability flags. The fallback path reproduces operations and line numbers in source order. Short dynamic chains of 2–4 operations using `+`, `-`, `*` or `/` get extra branches based on pairs of numeric and vector type tags. Other combinations use Godot's general operator.
-- Typed loops over `PackedByteArray`, `PackedInt32Array`, `PackedInt64Array`, `PackedFloat32Array`, `PackedFloat64Array` and `PackedVector2/3/4Array` can read the buffer directly without boxing each element in a `Variant`. Frame-based functions specialize iteration and integer indexing, including negative indices. Godot manages writes, shared ownership and copying.
+- Typed loops over `PackedByteArray`, `PackedInt32Array`, `PackedInt64Array`, `PackedFloat32Array`, `PackedFloat64Array`, `PackedColorArray` and `PackedVector2/3/4Array` can read the buffer directly without boxing each element in a `Variant`. Frame-based functions specialize iteration, indexing, writes, appends, size and emptiness checks for all ten packed array types, including `PackedStringArray`. Negative indices count from the end. For `PackedByteArray.encode_s16` and `encode_u16`, the runtime checks the integer offset and writes two bytes directly when both fit. Writes use Godot's vector methods to preserve shared ownership and copy-on-write.
+- In release builds, typed numeric, color and vector packed arrays in local variables or parameters can feed LLVM expressions directly. The runtime checks the type and index and obtains writable storage through Godot's copy-on-write API. A single access can cover a read and write at the same stable index. An immediate read after the write can reuse the stored value, including any rounding to float32 or narrowing to byte or int32. A call or control-flow boundary ends this reuse.
+- On supported release targets, the compiler inlines the step after the first iteration of a statically typed integer or `range()` loop. It checks the slot types, bounds and integer overflow before updating the counter. The hidden counter survives reassignment of the loop variable. Array iterators reacquire the length and element after each loop body when mutation or suspension is possible.
 
 Compiled code can call runtime functions without executing bytecode. The [integration tests](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/tests/project/features.gd) exercise these paths.
 

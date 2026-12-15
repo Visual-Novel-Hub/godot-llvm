@@ -15,3 +15,10 @@ static func scale_leaf(x: float, factor: float) -> float:
 
 func offset_leaf(x: int) -> int:
 	return x + 7
+
+func unwrap(value: Variant) -> Variant:
+	match typeof(value):
+		TYPE_ARRAY:
+			return unwrap(value[0])
+		_:
+			return value

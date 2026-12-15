@@ -29,7 +29,25 @@ struct Lookup {
     method: Option<(u32, u32, Vec<u32>)>,
 }
 
+// Only the value, never the borrowed buffer pointer, survives a store.
+// The block identity restricts forwarding to an immediately following read.
+struct StoredElement<'c> {
+    block: BasicBlock<'c>,
+    base: u32,
+    index: u32,
+    packed: u32,
+    value: BasicValueEnum<'c>,
+    valid: IntValue<'c>,
+}
+
 enum Operation {
+    PackedRead {
+        base: u32,
+        packed: u32,
+    },
+    PackedWrite {
+        packed: u32,
+    },
     Contains {
         array: Vec<u32>,
         items: Vec<u32>,
@@ -41,6 +59,7 @@ enum Operation {
         lane: u32,
     },
     Construct,
+    NumericCast,
     Direct {
         symbol: String,
         base: u32,
@@ -62,6 +81,26 @@ struct Expression {
     dynamic: bool,
     op: Operation,
     inputs: Vec<(u32, u32)>,
+}
+
+impl Expression {
+    fn pure_temp(&self) -> bool {
+        self.dst >> 28 == function::TEMPORARY
+            && !self.dynamic
+            && matches!(
+                self.op,
+                Operation::Binary(_)
+                    | Operation::Unary(_)
+                    | Operation::Component { .. }
+                    | Operation::Construct
+                    | Operation::NumericCast
+                    | Operation::Builtin { .. }
+            )
+    }
+
+    fn consumes(&self, prev: &Expression) -> bool {
+        self.inputs.contains(&(prev.dst, prev.tag))
+    }
 }
 
 fn id(a: Address) -> u32 {
@@ -135,6 +174,7 @@ pub struct Native<'c> {
     entries: Vec<(IntValue<'c>, BasicBlock<'c>)>,
     status: Option<IntValue<'c>>,
     locals: Locals<'c>,
+    stored: Option<StoredElement<'c>>,
     // SROA promotes these private cells even across loop backedges.
     // Allocate from the entry block, including uses before a loop's first
     // assignment. Resume enters with all private tags invalid.
@@ -143,6 +183,7 @@ pub struct Native<'c> {
     // Forward single-consumer temporaries and typed local assignments.
     // A callback or suspension always terminates the current expression.
     chain: Vec<Expression>,
+    siblings: Vec<Vec<Expression>>,
     // Source locations are restored in order on the diagnostic path.
     lines: Vec<(usize, u32)>,
     constants: HashMap<u32, (u32, BasicValueEnum<'c>)>,
@@ -184,9 +225,11 @@ impl<'c> Native<'c> {
             entries: vec![(i.const_zero(), first)],
             status: None,
             locals: Locals::new(),
+            stored: None,
             private: Default::default(),
             suspension: Vec::new(),
             chain: Vec::new(),
+            siblings: Vec::new(),
             lines: Vec::new(),
             constants: HashMap::new(),
             frozen: HashMap::new(),
@@ -393,6 +436,50 @@ impl<'c> Native<'c> {
                 }
                 Ok(())
             }
+            ("packed_get" | "packed_set", &[value, base, index, packed, tag]) => {
+                let element = match packed {
+                    29..=31 => INT,
+                    32 | 33 => FLOAT,
+                    35 => function::VECTOR2,
+                    36 => function::VECTOR3,
+                    37 => function::COLOR,
+                    38 => function::VECTOR4,
+                    _ => return Err(fatal("invalid packed element")),
+                };
+                let write = helper == "packed_set";
+                if !self.inline || tag != element || (!write && value >> 28 != function::TEMPORARY)
+                {
+                    self.flush(false)?;
+                    return if write {
+                        self.call("set", &[base, index, value], None)
+                    } else {
+                        self.call("get", &[value, base, index], None)
+                    };
+                }
+                let (dst, op, inputs) = if write {
+                    (
+                        base,
+                        Operation::PackedWrite { packed },
+                        vec![(value, tag), (index, INT)],
+                    )
+                } else {
+                    (
+                        value,
+                        Operation::PackedRead { base, packed },
+                        vec![(index, INT)],
+                    )
+                };
+                self.enqueue(
+                    Expression {
+                        dst,
+                        tag,
+                        dynamic: false,
+                        op,
+                        inputs,
+                    },
+                    tag,
+                )
+            }
             ("dict_get", &[dst, base, key, shape])
                 if self.inline
                     && dst >> 28 == function::TEMPORARY
@@ -506,6 +593,29 @@ impl<'c> Native<'c> {
                 self.flush(false)?;
                 self.call("get_named", &[dst, src, index], None)
             }
+            ("numeric_cast", &[dst, tag, src, input]) => {
+                // Generic builtins such as floor(pos) return Variant. Only use
+                // their inferred type when the guarded producer is still live.
+                let input = match self.chain.last() {
+                    Some(prev) if input == 0 && prev.dst == src => prev.tag,
+                    _ => input,
+                };
+                if self.inline && matches!((tag, input), (INT, FLOAT) | (FLOAT, INT)) {
+                    self.enqueue(
+                        Expression {
+                            dst,
+                            tag,
+                            dynamic: false,
+                            op: Operation::NumericCast,
+                            inputs: vec![(src, input)],
+                        },
+                        tag,
+                    )
+                } else {
+                    self.flush(false)?;
+                    self.call("construct", &[dst, tag], Some(&[src]))
+                }
+            }
             ("vector_init", &[dst, tag, tags]) => {
                 let ids = operands.ok_or_else(|| fatal("missing constructor args"))?;
                 if ids.len() > 4 {
@@ -516,7 +626,9 @@ impl<'c> Native<'c> {
                     .enumerate()
                     .map(|(i, &slot)| (slot, self.hint(slot, (tags >> (8 * i)) & 255)))
                     .collect::<Vec<_>>();
-                if (ids.is_empty() || function::lanes(tag) == Some(ids.len() as u32))
+                if (ids.is_empty()
+                    || function::lanes(tag) == Some(ids.len() as u32)
+                    || (tag == function::COLOR && ids.len() == 3))
                     && inputs.iter().all(|&(_, t)| matches!(t, INT | FLOAT))
                 {
                     self.enqueue(
@@ -568,6 +680,9 @@ impl<'c> Native<'c> {
             ("math_unary", &[dst, op, source, expected, input]) => {
                 let t = self.hint(source, input);
                 let tag = match (op, t) {
+                    // Feed a comparison or a checked bool directly to the
+                    // branch. Keep the Variant operator for dynamic input.
+                    (23, BOOL) if self.inline && input == BOOL => BOOL,
                     (10 | 11, INT | FLOAT) | (19, INT) => t,
                     (10, _) if function::lanes(t).is_some() => t,
                     _ => 0,
@@ -600,17 +715,45 @@ impl<'c> Native<'c> {
     fn enqueue(&mut self, e: Expression, expected: u32) -> Result<()> {
         let eligible =
             e.tag != 0 && (expected == 0 || expected == e.tag) && matches!(e.dst >> 28, 2 | 4..=6);
-        if self.literal_array.is_some()
-            || !eligible
-            || self
-                .chain
-                .last()
-                .is_some_and(|prev| !e.inputs.contains(&(prev.dst, prev.tag)))
+        if self.literal_array.is_some() || !eligible {
+            self.flush(false)?;
+            if !eligible {
+                return self.fallback(&e);
+            }
+        } else if let Some(prev) = self.chain.last() {
+            // In a*b + c*d the first product stays live while we build the second.
+            // Only join adjacent trees, keeping the fallback in source order.
+            if !e.consumes(prev) {
+                if self.inline
+                    && e.pure_temp()
+                    && self.siblings.len() < 4
+                    && self.chain.len() < 24
+                    && self.chain.iter().all(Expression::pure_temp)
+                {
+                    self.siblings.push(std::mem::take(&mut self.chain));
+                } else {
+                    self.flush(false)?;
+                }
+            } else {
+                while let Some(left) = self.siblings.last()
+                    && e.consumes(left.last().unwrap())
+                    && self.chain.len() + left.len() < 24
+                {
+                    let mut joined = self.siblings.pop().unwrap();
+                    joined.append(&mut self.chain);
+                    self.chain = joined;
+                }
+            }
+        }
+        // Unmatched roots must be written before slot reuse or a side effect.
+        if !self.siblings.is_empty()
+            && (!e.pure_temp()
+                || self.siblings.iter().any(|left| {
+                    let slot = left.last().unwrap().dst;
+                    e.dst == slot || e.inputs.iter().any(|arg| arg.0 == slot)
+                }))
         {
             self.flush(false)?;
-        }
-        if !eligible {
-            return self.fallback(&e);
         }
         let local = matches!(e.op, Operation::Assign)
             && e.dst >> 28 == function::LOCAL
@@ -626,6 +769,8 @@ impl<'c> Native<'c> {
     fn fallback(&mut self, e: &Expression) -> Result<()> {
         let ids = e.inputs.iter().map(|i| i.0).collect::<Vec<_>>();
         match &e.op {
+            Operation::PackedRead { base, .. } => self.call("get", &[e.dst, *base, ids[0]], None),
+            Operation::PackedWrite { .. } => self.call("set", &[e.dst, ids[1], ids[0]], None),
             Operation::Contains { array, items } => {
                 self.call("container", array, Some(items))?;
                 self.call("binary", &[e.dst, 24, ids[0], array[0]], None)
@@ -645,7 +790,9 @@ impl<'c> Native<'c> {
             Operation::Component { index, .. } => {
                 self.call("get_named", &[e.dst, ids[0], *index], None)
             }
-            Operation::Construct => self.call("construct", &[e.dst, e.tag], Some(&ids)),
+            Operation::Construct | Operation::NumericCast => {
+                self.call("construct", &[e.dst, e.tag], Some(&ids))
+            }
             Operation::Direct { base, method, .. } => {
                 self.call("call", &[e.dst, *base, *method], Some(&ids))
             }
@@ -728,7 +875,7 @@ impl<'c> Native<'c> {
         let i = self.ctx.i32_type();
         let inline = self
             .base(id)
-            .filter(|_| matches!(tag & 255, 0..=3 | 5 | 9 | 12));
+            .filter(|_| matches!(tag & 255, 0..=3 | 5 | 9 | 12 | function::COLOR));
         let (name, args): (_, Vec<BasicMetadataValueEnum>) = if let Some(base) = inline {
             (
                 "godot_llvm_inline_payload",
@@ -861,7 +1008,111 @@ impl<'c> Native<'c> {
         self.load_numeric(data, tag)
     }
 
+    fn packed_at(
+        &self,
+        base: u32,
+        packed: u32,
+        index: IntValue<'c>,
+        write: bool,
+        slow: BasicBlock<'c>,
+    ) -> Result<PointerValue<'c>> {
+        let p = self.ctx.ptr_type(Default::default());
+        let i = self.ctx.i32_type();
+        let ty = p.fn_type(
+            &[
+                p.into(),
+                i.into(),
+                i.into(),
+                self.ctx.i64_type().into(),
+                i.into(),
+            ],
+            false,
+        );
+        let callee = crate::llvm::function(&self.module, "godot_llvm_rt_packed_at", ty)?;
+        let ptr = self
+            .b
+            .build_call(
+                callee,
+                &[
+                    self.fun.get_first_param().unwrap().into(),
+                    self.int(base).into(),
+                    self.int(packed).into(),
+                    index.into(),
+                    self.int(write.into()).into(),
+                ],
+                "packed.at",
+            )?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_pointer_value();
+        let checked = self.block("packed.valid");
+        self.b.build_conditional_branch(
+            self.b.build_is_not_null(ptr, "in.bounds")?,
+            checked,
+            slow,
+        )?;
+        self.at(checked);
+        Ok(ptr)
+    }
+
+    fn packed_value(
+        &self,
+        ptr: PointerValue<'c>,
+        packed: u32,
+        tag: u32,
+        value: Option<BasicValueEnum<'c>>,
+    ) -> Result<BasicValueEnum<'c>> {
+        let b = &self.b;
+        let c = self.ctx;
+        let narrow: Option<BasicTypeEnum> = match packed {
+            29 => Some(c.i8_type().into()),
+            30 => Some(c.i32_type().into()),
+            32 => Some(c.f32_type().into()),
+            _ => None,
+        };
+        let raw = if let Some(v) = value {
+            let item = match narrow {
+                Some(BasicTypeEnum::IntType(t)) => b
+                    .build_int_truncate(v.into_int_value(), t, "narrow")?
+                    .into(),
+                Some(BasicTypeEnum::FloatType(t)) => b
+                    .build_float_trunc(v.into_float_value(), t, "narrow")?
+                    .into(),
+                _ => v,
+            };
+            b.build_store(ptr, item)?
+                .set_alignment(if packed == 29 { 1 } else { 4 })
+                .map_err(fatal)?;
+            item
+        } else if let Some(t) = narrow {
+            b.build_load(t, ptr, "packed.item")?
+        } else {
+            return self.load_numeric(ptr, tag);
+        };
+        // Forward the value *after* narrowing, just like a fresh indexed read.
+        Ok(match packed {
+            29 => b
+                .build_int_z_extend(raw.into_int_value(), c.i64_type(), "byte")?
+                .into(),
+            30 => b
+                .build_int_s_extend(raw.into_int_value(), c.i64_type(), "signed")?
+                .into(),
+            32 => b
+                .build_float_ext(raw.into_float_value(), c.f64_type(), "widen")?
+                .into(),
+            _ => raw,
+        })
+    }
+
     fn load_numeric(&self, ptr: PointerValue<'c>, tag: u32) -> Result<BasicValueEnum<'c>> {
+        if tag == BOOL {
+            let byte = self.ctx.i8_type();
+            let value = self.b.build_load(byte, ptr, "bool.byte")?.into_int_value();
+            return Ok(self
+                .b
+                .build_int_compare(IntPredicate::NE, value, byte.const_zero(), "bool")?
+                .into());
+        }
         let ty: BasicTypeEnum = match tag {
             INT => self.ctx.i64_type().into(),
             FLOAT => self.ctx.f64_type().into(),
@@ -990,27 +1241,52 @@ impl<'c> Native<'c> {
     }
 
     fn flush(&mut self, branch: bool) -> Result<()> {
+        for left in std::mem::take(&mut self.siblings) {
+            self.lower_chain(left, Vec::new(), false)?;
+        }
         if let Some((array, items)) = self.literal_array.take() {
             self.call("container", &array, Some(&items))?;
         }
         let chain = std::mem::take(&mut self.chain);
         let lines = std::mem::take(&mut self.lines);
+        self.lower_chain(chain, lines, branch)
+    }
+
+    fn lower_chain(
+        &mut self,
+        chain: Vec<Expression>,
+        lines: Vec<(usize, u32)>,
+        branch: bool,
+    ) -> Result<()> {
         let Some(last) = chain.last() else {
             return Ok(());
         };
         // Isolated cheap operators cost less as a single runtime call.
         if chain.len() == 1
             && !branch
-            && matches!(last.op, Operation::Unary(_) | Operation::Binary(0..=8 | 16..=18))
+            && matches!(last.op, Operation::NumericCast | Operation::Unary(_) | Operation::Binary(0..=8 | 16..=18))
             && math::transform_width(last.inputs[0].1).is_none()
+            && !(self.inline
+                && matches!(last.op, Operation::Binary(0..=5))
+                && last
+                    .inputs
+                    .iter()
+                    .any(|(slot, _)| self.constants.contains_key(slot)))
         {
             return self.fallback(last);
         }
+        let stored = self
+            .stored
+            .take()
+            .filter(|v| Some(v.block) == self.b.get_insert_block());
         let slow = self.block("dynamic");
         let done = self.block("math.end");
 
         let mut values = HashMap::new();
         let mut writes = Vec::new();
+        // A read-modify-write with a stable index needs one bounds check and
+        // one writable view. Never borrow across a callback or another access.
+        let mut writable = None;
         for (i, e) in chain.iter().enumerate() {
             if matches!(e.op, Operation::Assign) && i + 1 < chain.len() {
                 // Deferred writes may only target scalar or vector locals.
@@ -1031,6 +1307,17 @@ impl<'c> Native<'c> {
                 self.test(checked, slow)?;
                 self.at(checked);
             }
+            if i == 0
+                && let Operation::PackedRead { base, packed } = e.op
+                && let Some(prev) = &stored
+                && (base, e.inputs[0].0, packed) == (prev.base, prev.index, prev.packed)
+            {
+                let valid = self.block("packed.forward");
+                self.b.build_conditional_branch(prev.valid, valid, slow)?;
+                self.at(valid);
+                values.insert((e.dst, e.tag), prev.value);
+                continue;
+            }
             let mut args = Vec::new();
             for &(slot, tag) in &e.inputs {
                 let key = (slot, tag);
@@ -1045,6 +1332,40 @@ impl<'c> Native<'c> {
             }
             let math = math::Math::new(self.ctx, &self.b, &self.module);
             let out = match &e.op {
+                Operation::PackedRead { base, packed } => {
+                    let key = e.inputs[0].0;
+                    let update = matches!(last.op, Operation::PackedWrite { packed: t } if t == *packed)
+                        && last.dst == *base
+                        && last.inputs[1].0 == key
+                        && matches!(
+                            key >> 28,
+                            function::LOCAL | function::PARAMETER | function::CONSTANT
+                        )
+                        && chain[i + 1..chain.len() - 1].iter().all(|op| {
+                            op.dst != key
+                                && op.dst != *base
+                                && (op.pure_temp()
+                                    || matches!(op.op, Operation::Assign)
+                                        && op.dst >> 28 == function::LOCAL)
+                        });
+                    let ptr =
+                        self.packed_at(*base, *packed, args[0].into_int_value(), update, slow)?;
+                    if update {
+                        writable = Some(ptr);
+                    }
+                    self.packed_value(ptr, *packed, e.tag, None)?
+                }
+                Operation::PackedWrite { packed } => {
+                    // A write always ends its chain. No deoptimization after the store.
+                    debug_assert_eq!(i + 1, chain.len());
+                    let ptr = match writable {
+                        Some(ptr) => ptr,
+                        None => {
+                            self.packed_at(e.dst, *packed, args[1].into_int_value(), true, slow)?
+                        }
+                    };
+                    self.packed_value(ptr, *packed, e.tag, Some(args[0]))?
+                }
                 Operation::Contains { items, .. } => {
                     let mut found = self.ctx.bool_type().const_zero();
                     for item in items {
@@ -1073,9 +1394,24 @@ impl<'c> Native<'c> {
                         .build_float_ext(value, self.ctx.f64_type(), "scalar")?
                         .into()
                 }
+                Operation::NumericCast if e.tag == INT => {
+                    math.truncate(args[0].into_float_value())?
+                }
+                Operation::NumericCast => self
+                    .b
+                    .build_signed_int_to_float(
+                        args[0].into_int_value(),
+                        self.ctx.f64_type(),
+                        "widen",
+                    )?
+                    .into(),
                 Operation::Construct => {
                     let n = function::lanes(e.tag).unwrap();
-                    let mut v = self.ctx.f32_type().vec_type(n).const_zero();
+                    let mut v = if e.tag == function::COLOR {
+                        function::default_color(self.ctx)
+                    } else {
+                        self.ctx.f32_type().vec_type(n).const_zero()
+                    };
                     for (i, &arg) in args.iter().enumerate() {
                         let x = function::real(self.ctx, &self.b, arg)?;
                         v = self
@@ -1108,7 +1444,9 @@ impl<'c> Native<'c> {
         // No callback can invalidate the preflighted locals between
         // checking the last destination and committing those locals.
         let mut value = values[&(last.dst, last.tag)];
-        let predicate = if branch {
+        let predicate = if matches!(last.op, Operation::PackedWrite { .. }) {
+            None
+        } else if branch {
             Some(self.b.build_int_z_extend(
                 value.into_int_value(),
                 self.ctx.i32_type(),
@@ -1163,6 +1501,26 @@ impl<'c> Native<'c> {
         let slow_block = self.b.get_insert_block().unwrap();
         self.jump(done)?;
         self.at(done);
+        if let Operation::PackedWrite { packed } = last.op {
+            let cached = self.b.build_phi(value.get_type(), "stored")?;
+            cached.add_incoming(&[
+                (&value, fast_block),
+                (&value.get_type().const_zero(), slow_block),
+            ]);
+            let valid = self.b.build_phi(self.ctx.bool_type(), "stored.valid")?;
+            valid.add_incoming(&[
+                (&self.ctx.bool_type().const_int(1, false), fast_block),
+                (&self.ctx.bool_type().const_zero(), slow_block),
+            ]);
+            self.stored = Some(StoredElement {
+                block: done,
+                base: last.dst,
+                index: last.inputs[1].0,
+                packed,
+                value: cached.as_basic_value(),
+                valid: valid.as_basic_value().into_int_value(),
+            });
+        }
         for e in &chain {
             if e.dst >> 28 != function::LOCAL {
                 continue;
@@ -1205,6 +1563,12 @@ impl<'c> Native<'c> {
     // Each operation becomes a direct call with its own C prototype. Variadic
     // Godot calls use a private constant array of operand addresses.
     fn call(&mut self, helper: &str, fixed: &[u32], operands: Option<&[u32]>) -> Result<()> {
+        let integer_loop = matches!(helper, "iterate_int" | "range");
+        let helper = if helper == "iterate_int" {
+            "iterate"
+        } else {
+            helper
+        };
         if !matches!(helper, "line" | "truth" | "profile_tags" | "exact_script") {
             self.locals.clear();
         }
@@ -1235,6 +1599,17 @@ impl<'c> Native<'c> {
             ("assign", &[dst, src, _]) => {
                 if let (Some(a), Some(b)) = (self.base(dst), self.base(src)) {
                     args.extend([BasicMetadataValueEnum::from(a), b.into()]);
+                    inline = true;
+                }
+            }
+            ("iterate" | "range", &[counter, dst, 0 | INT, 0])
+                if integer_loop
+                    && counter >> 28 == function::LOCAL
+                    && dst >> 28 == function::LOCAL =>
+            {
+                let end = counter + if helper == "range" { 3 } else { 1 };
+                if let (Some(stack), Some(_)) = (self.base(end), self.base(dst)) {
+                    args.push(stack.into());
                     inline = true;
                 }
             }
