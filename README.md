@@ -74,3 +74,8 @@ Check for `debug passed` and `release passed`. [Read the traces](docs/src/first-
 The exporter has no iOS target. See [GDScript support](docs/src/gdscript.md), [build settings](docs/src/settings.md) and [troubleshooting](docs/src/troubleshooting.md).
 
 For coding agents, start with [AGENTS.md](AGENTS.md). For documentation changes, [build the mdBook locally](docs/src/development.md#build-the-book).
+
+## License
+
+You can use godot-llvm under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
+Godot and other third-party components retain their own licenses.

@@ -117,6 +117,11 @@ editor="$engine/bin/godot.windows.editor.x86_64.console.exe"
 - To check the toolchain with a small game, [run the first game](first-game.md).
 - For a game with its own assets and modules, [prepare the project](project.md).
 
+## Licenses and dependencies
+
+You can use godot-llvm under either the [MIT License](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/LICENSE-MIT) or the [Apache License 2.0](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/LICENSE-APACHE), at your option.
+Third-party components retain their own licenses.
+
 The repository includes Godot 4.8-stable, SCons 4.11.1 and the Cargo sources.
 The [vendor directory](https://github.com/Visual-Novel-Hub/godot-llvm/tree/master/vendor) includes upstream license files or archives with licenses.
 The compiler uses Inkwell 0.11.0 with `llvm23-1-prefer-dynamic` and `llvm-sys` 231.0.5.
