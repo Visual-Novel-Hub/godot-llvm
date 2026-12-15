@@ -1,21 +1,25 @@
 //! Optional AOT feedback. Counts guide branch placement and speculative
 //! Variant tags. A profile is never evidence that a runtime guard can go away.
 use crate::{Result, fatal};
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 #[derive(Default)]
 pub struct Profile {
     pub generate: bool,
+    pub binary: bool,
+    next_binary: Cell<u32>,
     sites: HashMap<u32, HashMap<u32, u32>>,
 }
 
 impl Profile {
     pub fn load(digest: &str) -> Result<Self> {
         let generate = std::env::var("GODOT_LLVM_PROFILE_GENERATE").as_deref() == Ok("1");
+        let binary = std::env::var("GODOT_LLVM_PROFILE_BINARY").as_deref() == Ok("1");
         let Some(path) = std::env::var_os("GODOT_LLVM_PROFILE_USE").filter(|s| !s.is_empty())
         else {
             return Ok(Self {
                 generate,
+                binary,
                 ..Self::default()
             });
         };
@@ -23,7 +27,20 @@ impl Profile {
             return Err(fatal("select either profile generation or use"));
         }
         let text = std::fs::read_to_string(path).map_err(fatal)?;
-        Self::parse(digest, &text)
+        let mut p = Self::parse(digest, &text)?;
+        p.binary = binary;
+        Ok(p)
+    }
+
+    // Shared by all modules in this export. Avoid hash collisions between
+    // methods and distinguish repeated operators on one source line.
+    pub fn binary_site(&self) -> Result<u32> {
+        let id = self.next_binary.get();
+        self.next_binary.set(
+            id.checked_add(1)
+                .ok_or_else(|| fatal("too many binary sites"))?,
+        );
+        Ok(id)
     }
 
     fn parse(digest: &str, text: &str) -> Result<Self> {

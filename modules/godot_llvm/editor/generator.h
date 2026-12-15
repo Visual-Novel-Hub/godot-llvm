@@ -14,11 +14,14 @@ struct Binding {
 	bool checked = false;
 	bool guarded = false;
 	bool vector_result = false;
+	Vector<AotField> fields;
 };
 
 // Shared by all objects emitted for one linked project.
 struct NamePool {
 	String vm_only;
+	bool report_types = false;
+	HashMap<String, Vector<AotField>> layouts;
 	HashMap<StringName, uint32_t> ids;
 	PackedStringArray values;
 	// Stable indices only. The target resolves the pointers at startup.

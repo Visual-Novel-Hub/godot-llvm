@@ -13,7 +13,29 @@ The editor records the stack size, temporary slots, argument and return types, c
 - The analyzer checks calls to built-in methods, utilities and accessors. For these calls, the editor passes the type, operation kind and name index. The template resolves pointers at load time. The runtime checks actual types before the call. Object files contain no addresses from the editor process.
 - Direct stack access requires the expected `Variant` layout. The compiler records the stack size and the base of temporary storage during export. The loader restores both before the first call. Godot handles reference values and incompatible types. The 32-bit ARM and x86 targets use the general frame wrappers.
 - In release builds, local scalars and vectors can stay in private LLVM slots. Scalar replacement of aggregates (SROA) and promotion to SSA eliminate memory accesses where possible, including across loop back edges. Generated code synchronizes affected slots before runtime access, flushes all pending writes before `await` and updates the line number with a direct store. Debug builds retain the standard debugger frame.
-- For `Array[int]`, `Array[float]` and arrays of `Color` or `Vector2/3/4`, numeric loops without callbacks can fetch the data address and element stride once. Godot checks the element types of parameters first. If resizing or suspension is possible, the frame-based loop fetches the length and element again at each step.
+- For arrays of `bool`, `int`, `float`, `Color`, `Vector2/3/4`, `Rect2`, `Plane` or `Quaternion`, numeric loops without callbacks can fetch the data address and element stride once. Godot checks the element types of parameters first. If resizing or suspension is possible, the frame-based loop fetches the length and element again at each step.
+- In a numeric frame loop, the compiler can check an unchanged scalar parameter's tag once before the loop. Each use retains its fallback for a mismatch. Calls, suspension or parameter reassignment prevent this optimization. Nested loops are analyzed one innermost loop at a time.
+
+## Typed field access
+
+A release export can give a method a typed body even when it reads or writes instance fields and static variables. For example, the following loop can operate on an `i64` after a single check of `total`.
+
+```gdscript
+static var total: int = 0
+
+static func accumulate(n: int) -> int:
+    for i in n:
+        total += i
+    return total
+```
+
+Godot still owns the storage. The generated `FieldAdapter` checks each requested slot before the first script operation and builds a table of pointers to the values inside those slots. LLVM sees this table as a structure of pointers and uses typed loads and stores. Two parameters can refer to the same object. Writes through one pointer remain visible through the other.
+
+The compiler limits each view to 64 fields. It can borrow a plain field through a typed GDScript parameter when the runtime class matches the declaration exactly and the field has no getter or setter. A missing receiver, subclass or mismatched slot selects the native frame body before any user code runs. Methods that can suspend or dispatch a script callback keep the frame path. The table lasts for one call.
+
+Release frame bodies also support individual field accesses through parameters, locals and temporary receivers. For example, given `items: Array[Particle]` and `Particle.age: float`, the expression `items[i].age += delta` uses normal Godot indexing. The frame holds the element reference while the runtime checks the script, field declaration and actual value. The arithmetic can then load and store through the same checked address. A failed check uses the original named access. Only strict templates cache member offsets across accesses.
+
+Set `GODOT_LLVM_REPORT_TYPES=1` during export to see each function's selection. The log shows `typed`, `typed fields=N` or `frame` with the first reason the typed candidate was rejected. A frame body can still use LLVM arithmetic for individual expressions. Check `bindings.gen.cpp` for `FieldAdapter` and its paired `_wide` fallback.
 
 ## LLVM 23.1 and the Variant layout
 

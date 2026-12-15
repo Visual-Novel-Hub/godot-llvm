@@ -8,6 +8,8 @@ The default and full-bytecode templates include Godot’s VM (`gdscript_vm.cpp`)
 
 The [runtime](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/variant.cpp) checks actual operand types before taking fast paths for numbers and vectors. It uses Godot's data layout and `real_t` type. `Variant::evaluate` handles other combinations.
 
+Release builds use Godot's string operations directly for concatenation, equality, inequality and substring tests. A string key can also use the container's own membership test for `Array`, `PackedStringArray` or `Dictionary`. String comparisons can feed a branch without a temporary Boolean `Variant`. Mixed `String` and `StringName` operands retain the general comparison.
+
 ## Calls
 
 - Release builds can skip recursive calls that just return their argument. The compiler checks that the entire function consists of a single `match typeof(value)`, that the only parameter and the result accept any `Variant`, and that the final wildcard branch contains only `return value`. Each recursive call tests the argument type against the explicit integer cases. Explicit matches and traced calls retain normal dispatch. Instance calls also check that the receiver still has the exact declaring script so a subclass can override the method. Guards, duplicate labels and additional statements disable this shortcut.
@@ -30,8 +32,9 @@ The [runtime](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules
 
 - ABI 15 adds runtime calls for autoload singletons. Godot registers their global slots after module activation, so the first read resolves the name in the running game. Subsequent reads use the cached index and fetch the current value from Godot's global array. The cache stores one atomic 32-bit entry per project name. Other globals keep their usual lookup.
 - In release builds, the compiler can combine an autoload read and an immediate property read when the receiver temporary dies at that point. For a live autoload node and an empty temporary, the runtime calls the normal object getter without copying the receiver into a temporary `Variant`. Every read still invokes the getter. Other receivers and occupied temporaries use the ordinary load and property operations.
-- Static variables declared by the current script use the function's declaring script, even when a subclass inherits the method. A script constant keeps its reference alive during access. The runtime reacquires the variable slot for each operation.
+- Static variables declared by the current script use the function's declaring script, even when a subclass inherits the method. A script constant keeps its reference alive during access. The frame path reacquires the variable slot for each operation. Eligible [typed methods](frames.md#typed-field-access) borrow the slot once per call.
 - On targets that support inline operations, a boolean negation can feed a branch directly. The runtime type check keeps the general operator available for other values.
+- Release frame code specializes `== null` and `!= null` with the literal on either side. An object uses Godot's `get_validated_object()` so a freed instance compares equal to null. A nil slot also compares equal. Other operand types retain Godot's general comparison.
 
 ## Properties
 

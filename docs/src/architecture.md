@@ -21,7 +21,7 @@ flowchart TD
 ```
 
 1. The [export plugin](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/export_plugin.cpp) selects a target for each architecture in the preset.
-2. The [editor](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/compile.cpp) finds scripts in files and resources. It sorts their paths. Release exports first collect signatures for direct calls across scripts.
+2. The [editor](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/compile.cpp) finds scripts in files and resources. It sorts their paths. Release exports first collect signatures for direct calls across scripts and the fields each method accesses.
 3. [Generated methods](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/events.py) forward `GDScriptCodeGenerator` events. The [C++ generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/generator.cpp) passes types and addresses to Rust through a synchronous C interface.
 4. [Rust](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/lib.rs) builds LLVM intermediate representation (IR) in memory. It verifies the modules before and after optimization. LLVM's `TargetMachine` emits position-independent objects.
 5. The editor writes the binding table and [manifest](settings.md#export-files). [SCons](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/SCsub) checks the target settings and links the listed files with Godot.
@@ -53,7 +53,10 @@ flowchart TD
 ```
 
 The compiler builds candidate bodies as events arrive. Rust holds a context per script and a stack of temporary LLVM modules. The diagram shows the selection result.
-The [typed generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/function.rs) handles numbers, booleans, enums and vectors.
+The [typed generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/function.rs) handles numbers, booleans, enums, vectors and [math structures](math.md#colors-vectors-and-transforms).
+For each script, Rust interns type descriptors with the Godot type kind, built-in tag, native class, script identity and container element types. Arguments, results, local variables, temporary slots and instance field references carry these declarations. Class identity lets the compiler distinguish a typed receiver from a dynamic argument even when both have a zero built-in tag.
+
+A [field view](frames.md#typed-field-access) gives a typed body access to selected instance and static variables.
 A compact enum can also have a full-width native entry for values outside its range.
 
 The [frame generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/native.rs) uses Godot storage for arguments, local variables and references.

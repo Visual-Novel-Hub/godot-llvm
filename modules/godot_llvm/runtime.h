@@ -27,6 +27,10 @@ struct Entry {
 	GDScriptFunction::NativeBody body;
 };
 
+struct Field {
+	uint32_t base, index, script, type;
+};
+
 struct Site {
 	uint32_t kind, type, name;
 };
@@ -50,9 +54,9 @@ struct Table {
 Table linked_scripts();
 
 #ifdef GODOT_LLVM_LINKED
-#ifdef GODOT_LLVM_STRICT
 #define GODOT_LLVM_HAS_FIELD_PAYLOAD
-#endif
+#define GODOT_LLVM_HAS_FRAME_OPERANDS
+#define GODOT_LLVM_HAS_STRING_OPERANDS
 // Immutable from activation until shutdown.
 extern LocalVector<StringName> names;
 // Allocated once. Worker threads may resolve the same autoload concurrently.
@@ -160,7 +164,10 @@ static T argument(const Variant &value) {
 		return &value;
 	} else if constexpr (std::is_pointer_v<T>) {
 		using V = std::remove_cv_t<std::remove_pointer_t<T>>;
-		static_assert(sizeof(V) == (std::is_same_v<V, Vector2> ? 8 : std::is_same_v<V, Vector3> ? 12 : 16));
+		constexpr size_t lanes = std::is_same_v<V, Vector2> ? 2 : std::is_same_v<V, Vector3> ? 3 :
+				(std::is_same_v<V, Transform2D> || std::is_same_v<V, AABB>) ? 6 :
+				std::is_same_v<V, Basis> ? 9 : std::is_same_v<V, Transform3D> ? 12 : 4;
+		static_assert(sizeof(V) == lanes * sizeof(float));
 		return &VariantInternalAccessor<V>::get(&value);
 	} else if constexpr (std::is_same_v<T, VariantTag>) {
 		return T(value.get_type());
@@ -181,6 +188,47 @@ static Variant boxed(R value) {
 		return value;
 	}
 }
+
+// The pointer table is private to this invocation. The typed body cannot
+// dispatch script calls, suspend, or change a borrowed slot's Variant tag.
+extern "C" void *godot_llvm_rt_borrow(GDScriptFunction::NativeFrame *, const Field *);
+
+template <auto Symbol, auto &Fields, FrameBody Wide>
+struct FieldAdapter;
+
+template <class R, class... Args, R (*Symbol)(void **, Args...), auto &Fields, FrameBody Wide>
+struct FieldAdapter<Symbol, Fields, Wide> {
+	template <size_t... I>
+	static int32_t run(GDScriptFunction::NativeFrame &frame, std::index_sequence<I...>) {
+		const Variant *args = frame.stack + GDScriptFunction::FIXED_ADDRESSES_MAX;
+		if (!(fits<Args>(args[I]) && ...)) {
+			return invoke_frame<Wide>(&frame, 0);
+		}
+		void *fields[std::size(Fields)];
+		for (size_t i = 0; i < std::size(Fields); ++i) {
+			fields[i] = godot_llvm_rt_borrow(&frame, &Fields[i]);
+			if (!fields[i]) {
+				return invoke_frame<Wide>(&frame, 0);
+			}
+		}
+		if constexpr (std::is_void_v<R>) {
+			Symbol(fields, argument<Args>(args[I])...);
+			frame.result = Variant();
+		} else {
+			frame.result = boxed(Symbol(fields, argument<Args>(args[I])...));
+		}
+		trace(frame.function);
+		return 0;
+	}
+
+	static int32_t body(void *data, uint32_t pc) {
+		auto &frame = *static_cast<GDScriptFunction::NativeFrame *>(data);
+		if (pc || frame.missing || frame.function->get_argument_count() != int(sizeof...(Args))) {
+			return invoke_frame<Wide>(data, pc);
+		}
+		return run(frame, std::index_sequence_for<Args...>{});
+	}
+};
 
 // A rejected fast call reaches normal Godot argument preparation followed
 // by the full-width native frame, without having executed the script twice.

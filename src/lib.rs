@@ -74,7 +74,22 @@ impl<'c> Frame<'c> {
     }
 }
 
+// IDs refer to the current script's type table. Names use the editor's
+// project-wide pool, with zero reserved for an absent name or element.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(C)]
+struct TypeInfo {
+    kind: u32,
+    builtin: u32,
+    native_name: u32,
+    script: u32,
+    element: u32,
+    value: u32,
+}
+
 struct Script<'c> {
+    types: Vec<TypeInfo>,
+    type_ids: std::collections::HashMap<TypeInfo, u32>,
     module: Module<'c>,
     stack: Vec<Frame<'c>>,
     symbols: Vec<String>,
@@ -101,6 +116,7 @@ struct Export {
     symbols: CString,
     failed: bool,
     uses_frame: bool,
+    reason: CString,
 }
 
 impl Export {
@@ -128,16 +144,16 @@ impl Export {
             .script
             .as_mut()
             .ok_or_else(|| fatal("no active script"))?;
-        let (line, uses_frame, result) = script.with_dependent_mut(|_, s| {
+        let (line, reason, result) = script.with_dependent_mut(|_, s| {
             let mut frame = s
                 .stack
                 .pop()
                 .ok_or_else(|| fatal("unbalanced finish_function"))?;
             frame.apply(|f| f.finish())?;
-            let (module, symbol, uses_frame) = match (frame.function, frame.native) {
+            let (module, symbol, reason) = match (frame.function, frame.native) {
                 (Ok(f), native) => {
-                    // A Variant can hold any i64, even for an enum parameter.
-                    // Publish the original full-width body as a guarded fallback.
+                    // A failed field or enum check selects the original frame
+                    // before the typed body executes any user code.
                     if f.guarded {
                         let mut wide = native.ok_or_else(|| fatal("missing guarded frame"))?;
                         wide.finish()?;
@@ -151,14 +167,14 @@ impl Export {
                         f.module.run_passes(PASSES, machine, PassBuilderOptions::create())?;
                         f.module.verify()?;
                     }
-                    (f.module, f.symbol, false)
+                    (f.module, f.symbol, None)
                 },
-                (Err(_), Some(mut f)) => {
+                (Err(reason), Some(mut f)) => {
                     f.finish()?;
-                    (f.module, f.symbol, true)
+                    (f.module, f.symbol, Some(reason))
                 }
                 (Err(reason), None) => {
-                    return Ok((frame.line, false, Err(Error::Unsupported(reason))));
+                    return Ok((frame.line, None, Err(Error::Unsupported(reason))));
                 }
             };
             if s.module.get_function(&symbol).is_some_and(|f| f.count_basic_blocks()!=0) {
@@ -166,9 +182,10 @@ impl Export {
             }
             s.module.link_in_module(module)?;
             s.symbols.push(symbol.clone());
-            Ok((frame.line, uses_frame, Ok(symbol)))
+            Ok((frame.line, reason, Ok(symbol)))
         })?;
-        self.uses_frame = uses_frame;
+        self.uses_frame = reason.is_some();
+        self.reason = c_string(reason.unwrap_or_default());
         self.line = line;
         self.message = c_string(result?);
         Ok(())
@@ -368,6 +385,7 @@ extern "C" fn godot_llvm_begin_export(
         line: 0,
         failed: false,
         uses_frame: false,
+        reason: CString::default(),
     });
     invoke(&mut *e, |e| {
         static INIT: Once = Once::new();
@@ -412,6 +430,8 @@ extern "C" fn godot_llvm_begin_script(ptr: *mut Export, name: *const c_char) -> 
         e.symbols = CString::default();
         e.script = Some(OwnedScript::new(Context::create(), |c| Script {
             module: module(c, e.machine.as_ref().unwrap(), &name),
+            types: vec![],
+            type_ids: Default::default(),
             stack: vec![],
             symbols: vec![],
         }));
@@ -457,8 +477,85 @@ extern "C" fn godot_llvm_begin_function(ptr: *mut Export, name: *const c_char, r
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn godot_llvm_type(ptr: *mut Export, info: TypeInfo) -> u32 {
+    let mut id = 0;
+    invoke(ptr, |e| {
+        e.script(|_, s| {
+            if info.kind > 4 || info.element.max(info.value) as usize > s.types.len() {
+                return Err(fatal("invalid type descriptor"));
+            }
+            id = *s.type_ids.entry(info).or_insert_with(|| {
+                s.types.push(info);
+                s.types.len() as u32
+            });
+            Ok(())
+        })
+    });
+    id
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_declaration(ptr: *mut Export, slot: u32, id: u32) -> i32 {
+    invoke(ptr, |e| {
+        e.script(|_, s| {
+            let info = *s
+                .types
+                .get(id.wrapping_sub(1) as usize)
+                .ok_or_else(|| fatal("invalid type id"))?;
+            let fr = s
+                .stack
+                .last_mut()
+                .ok_or_else(|| fatal("missing declaration scope"))?;
+            if let Some(native) = &mut fr.native {
+                native.declarations.insert(slot, info);
+            }
+            fr.apply(|f| {
+                f.declarations.insert(slot, info);
+                Ok(())
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_fields(ptr: *mut Export, fields: *const function::Field, n: u32) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            fr.apply(|f| {
+                if fields.is_null() || !(1..=64).contains(&n) {
+                    return Err(fatal("invalid field view"));
+                }
+                // The editor retains the discovery layout for this synchronous call.
+                f.fields(unsafe { std::slice::from_raw_parts(fields, n as usize) })
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn godot_llvm_parameter(ptr: *mut Export, a: Address) -> i32 {
-    invoke(ptr, |e| e.frame(|fr| fr.apply(|f| f.parameter(a))))
+    invoke(ptr, |e| {
+        e.script(|_, s| {
+            let fr = s
+                .stack
+                .last_mut()
+                .ok_or_else(|| fatal("parameter outside function"))?;
+            fr.apply(|f| {
+                if a.ty & !255 == 0x400
+                    && let Some(decl) = f.declarations.get(&(a.kind << 28 | a.index))
+                {
+                    let element = s.types.get(decl.element.wrapping_sub(1) as usize);
+                    if decl.kind != 1
+                        || decl.builtin != 28
+                        || !element.is_some_and(|t| t.kind == 1 && t.builtin == a.ty & 255)
+                    {
+                        return unsupported("inconsistent typed array declaration");
+                    }
+                }
+                f.parameter(a)
+            })
+        })
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn godot_llvm_line(ptr: *mut Export, line: u32) -> i32 {
@@ -490,8 +587,12 @@ extern "C" fn godot_llvm_call_self(ptr: *mut Export, dst: Address, name: *const 
     })
 }
 
-// Both LLVM builders receive the same compiler callbacks synchronously.
-// Only the scalar specialization or the frame body is linked, never both.
+// A guarded specialization also retains its native frame as a fallback.
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_frame_reason(ptr: *const Export) -> *const c_char {
+    unsafe { ptr.as_ref() }.map_or(c"".as_ptr(), |e| e.reason.as_ptr())
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn godot_llvm_uses_frame(ptr: *const Export) -> u32 {
     unsafe { ptr.as_ref() }.is_some_and(|e| e.uses_frame).into()
@@ -590,7 +691,41 @@ macro_rules! event {
         }
     };
 }
-event!(godot_llvm_vector_constant(index:u32,tag:u32,x:f64,y:f64,z:f64,w:f64)=>f.vector_constant(index,tag,&[x,y,z,w]));
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_vector_constant(
+    ptr: *mut Export,
+    index: u32,
+    tag: u32,
+    data: *const f32,
+    count: u32,
+) -> i32 {
+    invoke(ptr, |e| {
+        e.script(|c, s| {
+            if data.is_null() || function::width(tag) != Some(count) {
+                return Err(fatal("invalid aggregate literal"));
+            }
+            let fr = s
+                .stack
+                .last_mut()
+                .ok_or_else(|| fatal("constant outside function"))?;
+            // Copy the editor's single-precision components during the callback.
+            let values = unsafe { std::slice::from_raw_parts(data, count as usize) };
+            let elements = values
+                .iter()
+                .map(|x| llvm::single(c, x.to_bits()))
+                .collect::<Vec<_>>();
+            let value = inkwell::types::VectorType::const_vector(&elements).into();
+            if let Some(native) = &mut fr.native {
+                native.literal(index, tag, value);
+            }
+            fr.apply(|f| {
+                f.start()?;
+                f.vector_constant(index, tag, value);
+                Ok(())
+            })
+        })
+    })
+}
 event!(godot_llvm_component(vector:Address,lane:u32,scalar:Address,write:u32)=>f.component(vector,lane,scalar,write));
 event!(godot_llvm_for_list(list:Address)=>f.for_list(list));
 event!(godot_llvm_for_body(var:Address)=>f.for_body(var));

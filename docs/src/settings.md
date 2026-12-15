@@ -108,6 +108,9 @@ Use only the listed files. The directory can contain objects from earlier export
 | Release export | `GODOT_LLVM_PROFILE_GENERATE=1` | Adds training counters |
 | Training run | `GODOT_LLVM_PROFILE_OUT` | File for counters at normal exit |
 | Release export | `GODOT_LLVM_PROFILE_USE` | File with matching training data |
+| Release export | `GODOT_LLVM_PROFILE_BINARY=1` | Adds [binary operator diagnostics](optimization.md#find-remaining-variant-operators) |
+| Game | `GODOT_LLVM_BINARY_OUT` | TSV file for binary operator counts at normal exit |
+| Export | `GODOT_LLVM_REPORT_TYPES=1` | Prints [typed and frame selections](frames.md#typed-field-access) with the field count or the first reason for using a frame |
 | Export | `GODOT_LLVM_VM_ONLY` | Forces one qualified method such as `res://features.gd::suspended` through fallback for diagnostics. Strict mode rejects the fallback. |
 | Game | `GODOT_LLVM_TRACE=1` | Prints native returns |
 | Game | `GODOT_LLVM_TRACE_BINDINGS=1` | Prints bindings and adds qualified names to return traces |

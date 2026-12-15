@@ -131,6 +131,9 @@ struct LinkInputs {
 			} else {
 				PackedStringArray args = fn.parameters;
 				String symbol = fn.symbol;
+				if (!fn.fields.is_empty()) {
+					args.insert(0, "void **");
+				}
 				if (fn.vector_result) {
 					args.insert(0, fn.result + " *");
 					symbol = "VectorReturn<" + symbol + ">::call";
@@ -140,6 +143,15 @@ struct LinkInputs {
 				if (fn.guarded) {
 					wide = ", " + fn.symbol + "_wide";
 					declarations += vformat("extern \"C\" int32_t %s_wide(void *, uint32_t, void *, void *, int *);\n", fn.symbol);
+				}
+				if (!fn.fields.is_empty()) {
+					declarations += "static constexpr GodotLLVM::Field " + fn.symbol + "_fields[] = {";
+					for (const AotField &field : fn.fields) {
+						declarations += vformat("{%d, %d, %d, %d},", field.base, field.index, field.script, field.type);
+					}
+					declarations += "};\n";
+					entries += vformat("nullptr, &FieldAdapter<%s, %s_fields%s>::body},\n", symbol, fn.symbol, wide);
+					continue;
 				}
 				const String adapter = vformat("&Adapter<%s, %s%s>", symbol, fn.receiver ? "true" : "false", wide);
 				const String fast = fn.checked ? String("nullptr") : adapter + "::call";
@@ -151,10 +163,18 @@ struct LinkInputs {
 
 	Error write(const AotTarget &target, const String &digest) {
 		String source = declarations + vformat("static_assert(sizeof(real_t) == %d, \"Editor and export template precision must match.\");\n", int(sizeof(real_t)));
-		// Older ABI 17 templates can still execute the original named accesses.
-		if (target.strict && !target.debug) {
+		// Older ABI 17 templates can still execute the original operations.
+		if (!target.debug) {
 			source += "#ifndef GODOT_LLVM_HAS_FIELD_PAYLOAD\n"
 					  "extern \"C\" void *godot_llvm_rt_field_payload(void *, uint32_t, uint32_t, uint32_t, uint32_t) { return nullptr; }\n"
+					  "#endif\n"
+					  "#ifndef GODOT_LLVM_HAS_FRAME_OPERANDS\n"
+					  "extern \"C\" int32_t godot_llvm_rt_is_null(void *, uint32_t) { return -1; }\n"
+					  "extern \"C\" void *godot_llvm_rt_result_payload(void *, uint32_t) { return nullptr; }\n"
+					  "#endif\n"
+					  "#ifndef GODOT_LLVM_HAS_STRING_OPERANDS\n"
+					  "extern \"C\" int32_t godot_llvm_rt_string_test(void *, uint32_t, uint32_t, uint32_t) { return -1; }\n"
+					  "extern \"C\" int32_t godot_llvm_rt_string_concat(void *, uint32_t, uint32_t, uint32_t) { return 0; }\n"
 					  "#endif\n";
 		}
 		source += "namespace GodotLLVM {\nstatic const Entry methods[] = {\n" + entries;
@@ -211,20 +231,22 @@ Error compile_project(const AotTarget &target, String &digest) {
 	}
 	paths.sort();
 	LinkInputs inputs;
+	inputs.names.report_types = OS::get_singleton()->get_environment("GODOT_LLVM_REPORT_TYPES") == "1";
 	inputs.names.vm_only = OS::get_singleton()->get_environment("GODOT_LLVM_VM_ONLY");
 	// Discover eligible leaf signatures first, independent of file or method
 	// order. Never specialize a receiver-dependent, guarded or checked body.
 	HashMap<String, Binding> targets;
 	if (!target.debug) {
-		NamePool scratch;
-		scratch.vm_only = inputs.names.vm_only;
 		for (const String &path : paths) {
 			ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
-			ScriptExport probe{ scratch, out, path, "godot_llvm_fn_" + path.sha256_text().substr(0, 24) + "_", 0, {} };
+			ScriptExport probe{ inputs.names, out, path, "godot_llvm_fn_" + path.sha256_text().substr(0, 24) + "_", 0, {} };
 			err = probe.run(sources.scripts[path].ptr(), false);
 			ERR_FAIL_COND_V_MSG(err != OK, err, path);
 			ERR_FAIL_COND_V_MSG(godot_llvm_discard_script(out) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 			for (const Binding &fn : probe.bindings) {
+				if (!fn.qualified.is_empty() && fn.frame && !fn.fields.is_empty()) {
+					inputs.names.layouts.insert(fn.qualified, fn.fields);
+				}
 				if (!fn.qualified.is_empty() && !fn.frame && !fn.receiver && !fn.guarded && !fn.checked && (fn.result == "double" || fn.result == "int64_t")) {
 					targets.insert(fn.qualified, fn);
 				}
@@ -251,7 +273,7 @@ Error compile_project(const AotTarget &target, String &digest) {
 		ScriptExport unit{ inputs.names, out, path, "godot_llvm_fn_" + id + "_", 0, {}, &targets };
 		unit.metadata = &inputs.metadata;
 		unit.full_bytecode = target.full_bytecode;
-		unit.direct_fields = target.strict && !target.debug;
+		unit.direct_fields = !target.debug;
 		err = unit.run(script.ptr(), target.debug);
 		ERR_FAIL_COND_V_MSG(err != OK, err, path);
 		ERR_FAIL_COND_V_MSG(target.strict && !unit.fallback.is_empty(), ERR_COMPILATION_FAILED, "godot-llvm strict: no native body for " + unit.fallback);

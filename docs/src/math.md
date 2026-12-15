@@ -17,7 +17,11 @@ If subsequent code needs the result, the generator writes it to the final slot. 
 
 Release builds can also combine adjacent branches of a typed expression. In `int(a * b + float(n) * d)`, with three floats and an integer `n`, both products feed the sum directly. The conversions stay in the same expression. If the sum is nonfinite or outside the signed 64-bit range, Godot handles the conversion to `int`.
 
-A property access, arbitrary call, branch or `await` ends the chain. In frame-based functions, a single inexpensive operation may still use a direct runtime call.
+In release builds, the frame generator also lowers single numeric operations with a known result type. A typed assignment can write the result directly to a parameter, local or member. For a return without conversion, the generator checks the function's declared result type and writes into the return slot. The original temporary must be empty or contain a value of the expected trivial type.
+
+A plain script field can participate in the same expression. A property with an accessor, arbitrary call, branch or `await` ends the chain.
+
+Release builds also specialize individual binary operations with dynamic inputs. For example, in `var drift: Vector2 = p["drift"] * t`, the destination suggests that the dictionary value is a vector. A subsequent vector sum can give the same hint for a sequence of multiplications. The compiler checks the actual types before reading any payload. Integer masks and Boolean comparisons in `match` use the same checks.
 
 The native function uses standard Godot operations in three cases.
 
@@ -60,7 +64,9 @@ The compiler emits SSA for `Vector2` and `Vector3` calls to `move_toward` with a
 
 The generator supports `dot`, `length`, `length_squared`, `distance_to`, `distance_squared_to`, `normalized` and `direction_to`. Normalizing a zero vector or a vector whose squared length is NaN or infinite returns a zero vector. This path omits the engine warning for nonnumeric input.
 
-In frame-based functions, `Transform2D * Vector2`, `Basis * Vector3` and `Transform3D * Vector3` use Godot's matrix components. The generator accounts for column storage in `Transform2D` and row storage in `Basis`. Double-precision vectors and matrices use the engine implementation. The editor and template must use the same precision.
+Typed functions can read and write the position and size of `Rect2` and `AABB`, the normal and distance of `Plane`, and the four components of `Quaternion`. They can use transform axes, origins and the basis of a `Transform3D`. Constructors that assemble components, such as `Rect2(position, size)` and `Transform3D(basis, origin)`, can use the typed path. The compiler embeds constant components directly in LLVM IR. Other operations, such as quaternion multiplication, keep Godot's semantics through the frame path.
+
+In both typed and frame-based functions, `Transform2D * Vector2`, `Basis * Vector3` and `Transform3D * Vector3` use Godot's matrix components. The generator accounts for column storage in `Transform2D` and row storage in `Basis`. Double-precision vectors and matrices use the engine implementation. The editor and template must use the same precision.
 
 The [vector loop benchmarks](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/vectors/README.md) measure pure computation. Workloads that call the engine also incur dispatch and object access costs.
 

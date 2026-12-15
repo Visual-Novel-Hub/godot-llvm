@@ -5,6 +5,8 @@
 // Single-threaded, synchronous calls. begin_export owns all nested functions
 // until end_export. Copy returned UTF-8 strings before the next mutation.
 // -1 is fatal (sticky), 0 success, 1 VM fallback at finish_function only.
+// godot_llvm_type returns a script-local descriptor ID, or zero on failure.
+// Names and nested types in AotType are one-based, with zero meaning absent.
 // finish_function returns symbol/reason via message. finish_script returns
 // published path via message and newline-separated names via symbols.
 // reject disables only the scalar specialization. vm_only also discards
@@ -15,6 +17,16 @@ typedef struct AotExport AotExport;
 typedef struct {
 	uint32_t kind, index, type;
 } AotAddress;
+
+// A field view contains only slots touched by a single function. The target
+// resolves them before entry. Never send editor pointers or byte offsets.
+typedef struct {
+	uint32_t base, index, script, type;
+} AotField;
+
+typedef struct {
+	uint32_t kind, builtin, native_name, script, element, value;
+} AotType;
 
 typedef struct {
 	int64_t key;
@@ -30,6 +42,10 @@ const char *godot_llvm_host_features(void);
 AotExport *godot_llvm_begin_export(const char *triple, const char *cpu, const char *features, uint32_t pic, uint32_t release);
 int32_t godot_llvm_begin_script(AotExport *, const char *name);
 int32_t godot_llvm_begin_function(AotExport *, const char *symbol, uint32_t result);
+int32_t godot_llvm_fields(AotExport *, const AotField *, uint32_t count);
+uint32_t godot_llvm_type(AotExport *, AotType);
+int32_t godot_llvm_declaration(AotExport *, uint32_t slot, uint32_t type);
+const char *godot_llvm_frame_reason(const AotExport *);
 uint32_t godot_llvm_uses_frame(const AotExport *);
 int32_t godot_llvm_vm_only(AotExport *, const char *reason);
 int32_t godot_llvm_switch(AotExport *, uint32_t src, const AotCase *cases, uint32_t count, uint32_t arms, uint32_t fallback);
@@ -41,7 +57,7 @@ int32_t godot_llvm_pop_temporary(AotExport *);
 int32_t godot_llvm_component(AotExport *, AotAddress vector, uint32_t lane, AotAddress scalar, uint32_t write);
 int32_t godot_llvm_for_list(AotExport *, AotAddress);
 int32_t godot_llvm_for_body(AotExport *, AotAddress);
-int32_t godot_llvm_vector_constant(AotExport *, uint32_t index, uint32_t type, double x, double y, double z, double w);
+int32_t godot_llvm_vector_constant(AotExport *, uint32_t index, uint32_t type, const float *values, uint32_t count);
 int32_t godot_llvm_constant(AotExport *, uint32_t index, uint32_t type, uint64_t bits);
 int32_t godot_llvm_assert(AotExport *, AotAddress test, uint32_t message, uint32_t line);
 int32_t godot_llvm_assign(AotExport *, AotAddress, AotAddress);

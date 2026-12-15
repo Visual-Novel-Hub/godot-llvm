@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build a minimal headless editor and verify the exported game against Godot's VM."""
+import csv
 import os
 import platform
 import shutil
@@ -74,6 +75,7 @@ def check(profile):
     files = (folder / "godot_llvm.objects").read_text().splitlines()[7:]
     require(len(files) == 7, "missing or extra script object")
     objects = [(folder / name).read_bytes() for name in files]
+    require(not any(b"godot_llvm_rt_profile_binary" in data for data in objects), "unexpected binary instrumentation")
     require(any(b"godot_llvm_rt_match_int" in data for data in objects), "missing integer match")
     require(any(b"godot_llvm_rt_var_to_str" in data for data in objects), "missing var_to_str lowering")
     for symbol in (b"godot_llvm_rt_assert_failed", b"godot_llvm_scalar_assert_failed", b"godot_llvm_rt_breakpoint"):
@@ -96,8 +98,15 @@ def check(profile):
         require(("_wide" in row) == (method != "huge_number"), row)
     for symbol in (b"godot_llvm_rt_payload", b"godot_llvm_rt_output"):
         require(any(symbol in data for data in objects), f"missing frame math {symbol!r}")
+    for symbol in (b"godot_llvm_rt_is_null", b"godot_llvm_rt_result_payload", b"godot_llvm_rt_field_payload"):
+        require(any(symbol in data for data in objects) == (profile == "release"), f"{profile}: {symbol!r}")
     for method in ("frame_math", "frame_integer", "frame_transforms", "frame_extrema", "copy_slots"):
         require(any(f"::{method}:" in row and "&invoke_frame<" in row for row in registry), method)
+    for method in ("shape_sum", "shape_array", "build_transform", "apply_transform"):
+        require(any(f"::{method}:" in row and "&Adapter<" in row for row in registry), method)
+    for method in ("shift_point", "shift_snapshot", "update_children", "update_parent", "read_total", "accumulate_shared", "branch_chain"):
+        row = next(row for row in registry if f"::{method}:" in row)
+        require(("&FieldAdapter<" in row and "_wide" in row) == (profile == "release"), row)
     for method in ("vector_chain", "vector_loop", "vector_parts"):
         require(any(f"::{method}:" in row and "&Adapter<VectorReturn<" in row for row in registry), method)
     for cls in ("Parent", "Child"):
@@ -137,6 +146,8 @@ def check(profile):
     require(calls.count("mul_add") == 344 and calls.count("probe") == 1 and calls.count("guarded") == 3, native[-1000:])
     require(calls.count("transform_tree") == 8 and calls.count("transform_leaf") == 2 and calls.count("unwrap") == 6, native[-1000:])
     expected = {
+        "shape_sum", "shape_array", "build_transform", "apply_transform", "shift_point", "shift_snapshot", "accumulate_shared", "update_children", "update_parent",
+        "indexed_fields", "null_checks", "frame_loop",
         "transform_tree", "transform_leaf", "unwrap", "weak_reference_samples", "packed_updates", "_get", "array_samples", "array_odd", "array_sum", "array_less",
         "slot_name", "_set", "@inferred_getter", "@adjusted_getter", "@adjusted_setter",
         "math_samples", "shape_samples", "color_kernel", "tint_color",
@@ -318,14 +329,26 @@ def check_strict():
         for name, method in [("regular", ""), ("mixed", "res://features.gd::suspended")]:
             game = DEST / name
             log = execute("export-" + name, [*editor, "--export-pack", PRESET, game.with_suffix(".pck")],
-                          GODOT_LLVM_VM_ONLY=method)
+                          GODOT_LLVM_VM_ONLY=method, GODOT_LLVM_PROFILE_BINARY="1" if method else "0")
             retained = "retained 1 VM body" if method else "retained 0 VM bodies"
             require(retained in log, log[-1200:])
             require(not pack_scripts(game.with_suffix(".pck")), name)
             require((folder / "godot_llvm.objects").read_text().splitlines()[6] == "godot-llvm/17", log)
             build(*FLAGS, "target=template_release", f"godot_llvm_generated={folder}")
             shutil.copy2(binary("template_release"), game)
-            output = execute(name, [game, *flags], GODOT_LLVM_TRACE="1")
+            counters = Path(temp) / f"{name}.tsv"
+            output = execute(name, [game, *flags], GODOT_LLVM_TRACE="1", GODOT_LLVM_BINARY_OUT=str(counters))
+            if method:
+                with counters.open() as stream:
+                    rows = list(csv.DictReader(stream, delimiter="\t"))
+                line = next(i for i, text in enumerate((project / "initializers.gd").read_text().splitlines(), 1)
+                            if "var before :=" in text)
+                require(all(int(r["count"]) > 0 and r["reason"] for r in rows), "invalid binary counts")
+                require(any(r["path"] == "res://initializers.gd" and r["method"].endswith("::run_initializers")
+                            and int(r["line"]) == line and r["operator"] == "==" and r["left"] == r["right"] == "Array"
+                            and int(r["count"]) == 2 for r in rows), "missing array comparison in binary profile")
+            else:
+                require(not counters.exists(), "uninstrumented runtime wrote a binary profile")
             expected = returns((DEST / "release.log").read_text())
             if method:
                 expected.remove("godot-llvm returned suspended")

@@ -196,6 +196,8 @@ impl<'a, 'c> Math<'a, 'c> {
                     16 if !boolean => self.b.build_and(x, y, "and")?.into(),
                     17 if !boolean => self.b.build_or(x, y, "or")?.into(),
                     18 if !boolean => self.b.build_xor(x, y, "xor")?.into(),
+                    20 if boolean => self.b.build_and(x, y, "and")?.into(),
+                    21 if boolean => self.b.build_or(x, y, "or")?.into(),
                     22 if boolean => self.b.build_xor(x, y, "xor")?.into(),
                     9 | 12 | 14 | 15 if !boolean => {
                         // Use constants directly, or guard dynamic operands

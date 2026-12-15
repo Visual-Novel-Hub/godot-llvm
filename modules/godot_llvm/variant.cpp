@@ -104,8 +104,49 @@ extern "C" int32_t godot_llvm_rt_profile_tags(Frame *f, Id site, Id left, Id rig
 	record_sample(site, godot_llvm_rt_pair(f, left, right));
 	return 0;
 }
+
+// Keep in sync with Miss in native.rs. Only instrumented release objects
+// call the profiling entry point. Never retain a frame or script pointer.
+static const char *const binary_reasons[] = {
+	"unsupported_pair", "result_type", "destination", "isolated_dynamic",
+	"temporary_guard", "operand_guard", "field_guard", "packed_guard",
+	"lookup_guard", "arithmetic_guard", "null_guard", "receiver_guard",
+	"output_guard", "return_guard", "string_guard",
+};
+struct BinarySample {
+	String path, method;
+	int line = 0;
+	uint64_t count = 0;
+};
+static HashMap<uint64_t, BinarySample> binary_samples;
+
+static void save_binary_profile() {
+	const String path = OS::get_singleton()->get_environment("GODOT_LLVM_BINARY_OUT");
+	if (path.is_empty()) {
+		return;
+	}
+	Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE);
+	ERR_FAIL_COND_MSG(file.is_null(), "Cannot write binary profile " + path);
+	file->store_line("site\tpath\tmethod\tline\toperator\tleft\tright\treason\tcount");
+	for (const auto &row : binary_samples) {
+		const BinarySample &s = row.value;
+		const Id reason = (row.key >> 24) & 255;
+		const auto op = Variant::Operator((row.key >> 16) & 255);
+		const auto left = Variant::Type((row.key >> 8) & 255);
+		const auto right = Variant::Type(row.key & 255);
+		file->store_csv_line({ itos(row.key >> 32), s.path, s.method, itos(s.line), Variant::get_operator_name(op),
+				Variant::get_type_name(left), Variant::get_type_name(right), binary_reasons[reason], uitos(s.count) }, "\t");
+	}
+	file->flush();
+	ERR_FAIL_COND_MSG(file->get_error() != OK, "Incomplete binary profile " + path);
+}
+
 void save_profile() {
 	MutexLock lock(profile_lock);
+	if (!binary_samples.is_empty()) {
+		save_binary_profile();
+		binary_samples.clear();
+	}
 	if (samples.is_empty()) {
 		return;
 	}
@@ -510,6 +551,10 @@ static _FORCE_INLINE_ void *math_payload(Variant &v, Id tag) {
 		case Variant::VECTOR3: return VariantInternal::get_vector3(&v);
 		case Variant::VECTOR4: return VariantInternal::get_vector4(&v);
 		case Variant::COLOR: return VariantInternal::get_color(&v);
+		case Variant::RECT2: return VariantInternal::get_rect2(&v);
+		case Variant::AABB: return VariantInternal::get_aabb(&v);
+		case Variant::PLANE: return VariantInternal::get_plane(&v);
+		case Variant::QUATERNION: return VariantInternal::get_quaternion(&v);
 		case Variant::TRANSFORM2D: return VariantInternal::get_transform2d(&v);
 		case Variant::BASIS: return VariantInternal::get_basis(&v);
 		case Variant::TRANSFORM3D: return VariantInternal::get_transform(&v);
@@ -546,8 +591,91 @@ extern "C" void *godot_llvm_rt_output(Frame *f, Id address, Id tag) {
 	return v.get_type() == Variant::Type(tag) ? math_payload(v, tag) : nullptr;
 }
 
+// Only exact builtin returns can bypass rt_result's conversion checks.
+extern "C" void *godot_llvm_rt_result_payload(Frame *f, Id tag) {
+	const GDScriptDataType &expected = f->function->aot_result_type();
+	if (!f->error.is_empty() || expected.kind != GDScriptDataType::BUILTIN || uint32_t(expected.builtin_type) != tag ||
+			f->result.get_type() != Variant::NIL || (tag > Variant::FLOAT && sizeof(real_t) != 4)) {
+		return nullptr;
+	}
+	VariantInternal::initialize(&f->result, Variant::Type(tag));
+	return math_payload(f->result, tag);
+}
+
+// Match Godot's Object/Nil operators, including dangling non-refcounted objects.
+// A negative result asks the caller to evaluate the original Variant operator.
+extern "C" int32_t godot_llvm_rt_is_null(Frame *f, Id address) {
+	const Variant &v = slot(f, address);
+	if (v.get_type() == Variant::OBJECT) {
+		return v.get_validated_object() == nullptr;
+	}
+	return v.get_type() == Variant::NIL ? 1 : -1;
+}
+
+// A negative result falls back to the full operator (including StringName).
+extern "C" int32_t godot_llvm_rt_string_test(Frame *f, Id op, Id lhs, Id rhs) {
+	const Variant &a = slot(f, lhs);
+	const Variant &b = slot(f, rhs);
+	if (a.get_type() != Variant::STRING) {
+		return -1;
+	}
+	const String &left = *VariantInternal::get_string(&a);
+	if (op == Variant::OP_IN) {
+		switch (b.get_type()) {
+			case Variant::STRING: return VariantInternal::get_string(&b)->find(left) != -1;
+			case Variant::ARRAY: return VariantInternal::get_array(&b)->find(a) != -1;
+			case Variant::PACKED_STRING_ARRAY: return VariantInternal::get_string_array(&b)->find(left) != -1;
+			case Variant::DICTIONARY: return VariantInternal::get_dictionary(&b)->has(a);
+			default: return -1;
+		}
+	}
+	if (b.get_type() != Variant::STRING) {
+		return -1;
+	}
+	const String &right = *VariantInternal::get_string(&b);
+	switch (op) {
+		case Variant::OP_EQUAL: return left == right;
+		case Variant::OP_NOT_EQUAL: return left != right;
+		default: return -1;
+	}
+}
+
+// Compute before updating the destination: either operand can alias it.
+extern "C" int32_t godot_llvm_rt_string_concat(Frame *f, Id dst, Id lhs, Id rhs) {
+	const Variant &a = slot(f, lhs);
+	const Variant &b = slot(f, rhs);
+	if (a.get_type() != Variant::STRING || b.get_type() != Variant::STRING || dst >> 28 == 7) {
+		return 0;
+	}
+	Variant &target = slot(f, dst);
+	if (!f->error.is_empty() || (target.get_type() != Variant::STRING && target.get_type() != Variant::NIL)) {
+		return 0;
+	}
+	String value = *VariantInternal::get_string(&a) + *VariantInternal::get_string(&b);
+	if (target.get_type() == Variant::NIL) {
+		VariantInternal::initialize(&target, Variant::STRING);
+	}
+	*VariantInternal::get_string(&target) = std::move(value);
+	return 1;
+}
+
 extern "C" int32_t godot_llvm_rt_binary(Frame *f, Id dst, Id op, Id lhs, Id rhs) {
 	return evaluate(f, dst, Variant::Operator(op), slot(f, lhs), slot(f, rhs));
+}
+extern "C" int32_t godot_llvm_rt_profile_binary(Frame *f, Id dst, Id op, Id lhs, Id rhs, Id site, Id reason) {
+	static_assert(Variant::VARIANT_MAX <= 256 && Variant::OP_MAX <= 256);
+	if (reason < std::size(binary_reasons)) {
+		const uint64_t key = (uint64_t(site) << 32) | (reason << 24) | (op << 16) | godot_llvm_rt_pair(f, lhs, rhs);
+		MutexLock lock(profile_lock);
+		BinarySample &sample = binary_samples[key];
+		if (!sample.count) {
+			sample.path = f->function->get_source();
+			sample.method = f->function->get_script()->get_fully_qualified_name() + "::" + String(f->function->get_name());
+			sample.line = f->line;
+		}
+		++sample.count;
+	}
+	return godot_llvm_rt_binary(f, dst, op, lhs, rhs);
 }
 extern "C" int32_t godot_llvm_rt_unary(Frame *f, Id dst, Id op, Id src) {
 	return evaluate(f, dst, Variant::Operator(op), slot(f, src), Variant());
@@ -1104,9 +1232,8 @@ static const Resolved *site_for(Id &name) {
 	return &r;
 }
 
-#ifdef GODOT_LLVM_STRICT
-// The linked script owns an immutable member table. Cache only the checked
-// offset, and obtain fresh instance storage for each access.
+// Only strict templates can cache offsets. Other templates validate the
+// declaration on every borrow, including after a script reload.
 extern "C" void *godot_llvm_rt_field_payload(Frame *f, Id base, Id name, Id expected, Id tag) {
 	const Variant &receiver = slot(f, base);
 	if (receiver.get_type() != Variant::OBJECT || (tag > Variant::FLOAT && sizeof(real_t) != 4)) {
@@ -1121,12 +1248,16 @@ extern "C" void *godot_llvm_rt_field_payload(Frame *f, Id base, Id name, Id expe
 	if (!script || !script->is_script_valid()) {
 		return nullptr;
 	}
-	struct Field {
+	struct CachedField {
 		ObjectID owner;
 		Id name, expected, tag, index;
 	};
-	static thread_local Field cache[128] = {};
-	Field &hit = cache[(expected * 31 + name) % std::size(cache)];
+#ifdef GODOT_LLVM_STRICT
+	static thread_local CachedField cache[128] = {};
+	CachedField &hit = cache[(expected * 31 + name) % std::size(cache)];
+#else
+	CachedField hit{};
+#endif
 	if (hit.owner != script->get_instance_id() || hit.name != name || hit.expected != expected || hit.tag != tag) {
 		if (script->get_fully_qualified_name() != names[expected].string()) {
 			return nullptr;
@@ -1141,7 +1272,6 @@ extern "C" void *godot_llvm_rt_field_payload(Frame *f, Id base, Id name, Id expe
 	Variant *value = static_cast<GDScriptInstance *>(instance)->aot_member_slot(hit.index);
 	return value && uint32_t(value->get_type()) == tag ? math_payload(*value, tag) : nullptr;
 }
-#endif
 
 extern "C" int32_t godot_llvm_rt_get_named(Frame *f, Id dst, Id base, Id name) {
 	const Variant &v = slot(f, base);
@@ -1258,6 +1388,27 @@ static Variant *static_slot(Frame *f, Id base, Id index) {
 	GDScript *script = Object::cast_to<GDScript>(obj);
 	return script ? script->aot_static_slot(index) : nullptr;
 }
+extern "C" void *godot_llvm_rt_borrow(Frame *f, const GodotLLVM::Field *field) {
+	switch (field->base >> 28) {
+		case 1:
+		case 3: {
+			Variant *value = static_slot(f, field->base, field->index);
+			return value && uint32_t(value->get_type()) == field->type ? math_payload(*value, field->type) : nullptr;
+		}
+		case 2:
+			// An unused branch may refer to a field that is unavailable on
+			// this receiver. Let the original path decide whether to report it.
+			if (field->index >= uint32_t(f->member_count)) {
+				return nullptr;
+			}
+			return godot_llvm_rt_payload(f, field->base | field->index, field->type);
+		case 5:
+			return godot_llvm_rt_field_payload(f, field->base, field->index, field->script, field->type);
+		default:
+			return nullptr;
+	}
+}
+
 extern "C" int32_t godot_llvm_rt_get_static(Frame *f, Id dst, Id base, Id index) {
 	Variant *value = static_slot(f, base, index);
 	return value ? store(f, dst, *value) : fail(f, "Missing static variable.");

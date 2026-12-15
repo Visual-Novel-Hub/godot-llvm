@@ -348,7 +348,7 @@ fn vector_arithmetic_stays_in_ssa_across_integer_iterations() {
         let tmp = Address { ty: tag, ..TMP };
         godot_llvm_parameter(e, x);
         godot_llvm_parameter(e, count);
-        godot_llvm_vector_constant(e, 0, tag, 1., 2., 3., 4.);
+        godot_llvm_vector_constant(e, 0, tag, [1., 2., 3., 4.].as_ptr(), width);
         godot_llvm_constant(e, 1, function::FLOAT, 0.75f64.to_bits());
         godot_llvm_declare(e, idx);
         godot_llvm_for_list(e, count);
@@ -650,7 +650,7 @@ fn frame_updates_checked_fields_with_one_store_and_ordered_fallback() {
         if inline {
             assert_eq!(
                 ir.matches("call ptr @godot_llvm_rt_field_payload").count(),
-                3
+                2
             );
             assert!(
                 ir.contains("fmul <2 x float>") && ir.contains("fadd <2 x float>"),
@@ -1171,5 +1171,394 @@ fn frame_boolean_negation_feeds_branch_without_a_variant() {
             "{ir}"
         );
         assert_eq!(ir.matches("call i32 @godot_llvm_rt_unary").count(), 1);
+    }
+}
+
+#[test]
+fn guarded_fields_share_a_typed_view_without_variant_arithmetic() {
+    use function::Field;
+    for triple in [c"arm64-apple-macosx13.0", c"wasm32-unknown-emscripten"] {
+        let session = session(triple, 1);
+        let e = session.0;
+        godot_llvm_begin_script(e, c"fields.gd".as_ptr());
+        godot_llvm_begin_function(e, c"godot_llvm_fn_step".as_ptr(), INT);
+        let fields = [
+            Field {
+                base: 2 << 28,
+                index: 7,
+                script: 0,
+                ty: INT,
+            },
+            Field {
+                base: 1 << 28,
+                index: 0,
+                script: 0,
+                ty: INT,
+            },
+            Field {
+                base: 0x50000003,
+                index: 9,
+                script: 4,
+                ty: INT,
+            },
+        ];
+        assert_eq!(godot_llvm_fields(e, fields.as_ptr(), 3), 0);
+        let class = TypeInfo {
+            kind: 4,
+            builtin: 24,
+            native_name: 1,
+            script: 5,
+            element: 0,
+            value: 0,
+        };
+        let id = godot_llvm_type(e, class);
+        assert_ne!(id, 0);
+        assert_eq!(id, godot_llvm_type(e, class));
+        assert_ne!(id, godot_llvm_type(e, TypeInfo { script: 6, ..class }));
+        godot_llvm_declaration(e, 0x50000003, id);
+        godot_llvm_parameter(e, Address { ty: 0, ..ARG });
+        godot_llvm_declare(e, TMP);
+        let member = Address {
+            kind: 2,
+            index: 7,
+            ty: INT,
+        };
+        let shared = Address {
+            kind: 8,
+            index: 1,
+            ty: INT,
+        };
+        let other = Address {
+            kind: 8,
+            index: 2,
+            ty: INT,
+        };
+        godot_llvm_binary(e, TMP, 6, member, shared);
+        godot_llvm_assign(e, other, TMP);
+        godot_llvm_return_value(e, other);
+        assert_eq!(godot_llvm_finish_function(e), 0);
+        assert_eq!(godot_llvm_uses_frame(e), 0);
+        let ir = optimized_ir(e);
+        assert!(ir.contains("@godot_llvm_fn_step_wide("), "{ir}");
+        let body = ir
+            .split_once("@godot_llvm_fn_step(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            body.contains("add i64") && body.contains("store i64"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("call ") && !body.contains("alloca "),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn typed_array_rejects_an_inconsistent_element_descriptor() {
+    let owner = session(c"arm64-apple-macosx13.0", 1);
+    let e = owner.0;
+    godot_llvm_begin_script(e, c"array.gd".as_ptr());
+    godot_llvm_begin_function(e, c"godot_llvm_fn_array".as_ptr(), INT);
+    let scalar = TypeInfo {
+        kind: 1,
+        builtin: INT,
+        native_name: 0,
+        script: 0,
+        element: 0,
+        value: 0,
+    };
+    let element = godot_llvm_type(e, scalar);
+    let array = godot_llvm_type(
+        e,
+        TypeInfo {
+            builtin: 28,
+            element,
+            ..scalar
+        },
+    );
+    godot_llvm_declaration(e, 0x50000003, array);
+    godot_llvm_parameter(
+        e,
+        Address {
+            ty: 0x400 | function::FLOAT,
+            ..ARG
+        },
+    );
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    assert_eq!(godot_llvm_uses_frame(e), 1);
+    assert_eq!(
+        input(godot_llvm_frame_reason(e)).unwrap(),
+        "inconsistent typed array declaration"
+    );
+}
+
+#[test]
+fn frame_hoists_parameter_guards_only_in_invariant_loops() {
+    let ctx = Context::create();
+    let param = 0x50000003;
+    let tmp = 0x60000000;
+    for effect in ["none", "assign", "call", "await"] {
+        let mut f = native::Native::new(&ctx, ctx.create_module(effect), effect.into()).unwrap();
+        f.inline = true;
+        f.constant(0, INT, 3);
+        f.control("loop", 0).unwrap();
+        f.emit("truth", &[0x50000004], None).unwrap();
+        f.control("body", 0).unwrap();
+        for op in [6, 8] {
+            f.emit(
+                "math_binary",
+                &[tmp, op, param, 0x30000000, INT, INT, INT],
+                None,
+            )
+            .unwrap();
+            f.emit("typed_assign", &[0x40000005, tmp, INT], None)
+                .unwrap();
+        }
+        match effect {
+            "assign" => f.emit("assign", &[param, 0x30000000, INT], None).unwrap(),
+            "call" => f
+                .emit("call", &[0x70000000, 0x50000005, 2], Some(&[]))
+                .unwrap(),
+            "await" => {
+                f.emit("await", &[tmp, 0x50000005], None).unwrap();
+                f.control("await", tmp).unwrap();
+            }
+            _ => {}
+        }
+        f.control("endloop", 0).unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        let (preheader, body) = ir.split_once("check:").unwrap();
+        let probes = |code: &str| {
+            code.lines()
+                .filter(|l| {
+                    l.contains("call ptr @godot_llvm_inline_payload")
+                        && l.contains("i32 3, i32 2, i32 0,")
+                })
+                .count()
+        };
+        assert_eq!(
+            (probes(preheader), probes(body)),
+            if effect == "none" { (1, 0) } else { (0, 2) },
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn frame_known_math_can_store_the_final_return_without_a_temporary() {
+    let ctx = Context::create();
+    for conversion in [0, 1] {
+        let mut f =
+            native::Native::new(&ctx, ctx.create_module("product"), "product".into()).unwrap();
+        f.inline = true;
+        f.declarations.insert(
+            u32::MAX,
+            TypeInfo {
+                kind: 1,
+                builtin: INT,
+                native_name: 0,
+                script: 0,
+                element: 0,
+                value: 0,
+            },
+        );
+        f.emit(
+            "math_binary",
+            &[0x60000000, 8, 0x50000003, 0x50000004, INT, INT, INT],
+            None,
+        )
+        .unwrap();
+        f.emit("result", &[0x60000000, conversion], None).unwrap();
+        f.control("return", 0).unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(ir.contains("mul i64"), "{ir}");
+        assert_eq!(
+            ir.contains("call ptr @godot_llvm_rt_result_payload"),
+            conversion == 0
+        );
+        assert_eq!(ir.matches("store i64 ").count(), 1);
+        assert!(
+            ir.contains("call i32 @godot_llvm_rt_result(")
+                && ir.contains("call i32 @godot_llvm_rt_binary(")
+        );
+    }
+}
+
+#[test]
+fn frame_null_comparison_requires_a_literal_and_keeps_generic_fallback() {
+    let ctx = Context::create();
+    for (lhs, rhs, op, literal) in [
+        (0x50000003, 0x30000000, 0, true),
+        (0x70000000, 0x50000003, 1, true),
+        (0x50000003, 0x50000004, 0, false),
+    ] {
+        let mut f = native::Native::new(&ctx, ctx.create_module("null"), "null".into()).unwrap();
+        f.inline = true;
+        f.constant(0, 0, 0);
+        f.emit("math_binary", &[0x60000000, op, lhs, rhs, BOOL, 0, 0], None)
+            .unwrap();
+        f.emit("truth", &[0x60000000], None).unwrap();
+        f.control("if", 0).unwrap();
+        f.control("endif", 0).unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert_eq!(ir.contains("call i32 @godot_llvm_rt_is_null"), literal);
+        assert!(ir.contains("call i32 @godot_llvm_rt_binary"));
+        assert!(!ir.contains("store "), "{ir}");
+    }
+}
+
+#[test]
+fn frame_indexed_object_keeps_the_receiver_alive_until_the_field_store() {
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("array"), "array".into()).unwrap();
+    f.inline = true;
+    let (obj, value) = (0x60000000, 0x60000001);
+    f.emit("get", &[obj, 0x50000003, 0x50000004], None).unwrap();
+    f.emit("field_get", &[value, obj, 7, 9, INT], None).unwrap();
+    f.emit(
+        "math_binary",
+        &[value, 6, value, 0x50000005, INT, INT, INT],
+        None,
+    )
+    .unwrap();
+    f.emit("field_set", &[value, obj, 7, 9, INT], None).unwrap();
+    f.emit("reset", &[obj, 0], None).unwrap();
+    f.finish().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert_eq!(
+        ir.matches("call ptr @godot_llvm_rt_field_payload").count(),
+        1
+    );
+    assert_eq!(ir.matches("store i64 ").count(), 1);
+    assert!(ir.contains("add i64") && ir.contains("call i32 @godot_llvm_rt_set_named"));
+    assert!(
+        ir.find("call i32 @godot_llvm_rt_get(").unwrap()
+            < ir.find("call ptr @godot_llvm_rt_field_payload").unwrap()
+    );
+}
+
+#[test]
+fn binary_profile_numbers_sites_across_functions_and_tracks_failed_guards() {
+    let ctx = Context::create();
+    let mut profile = profile::Profile::default();
+    profile.binary = true;
+    let profile = std::rc::Rc::new(profile);
+    for index in 0..2 {
+        let mut f =
+            native::Native::new(&ctx, ctx.create_module("report"), "report".into()).unwrap();
+        f.profile = profile.clone();
+        f.inline = true;
+        // A dynamic dictionary value multiplied by a known float.
+        f.emit(
+            "math_binary",
+            &[0x60000000, 8, 0x50000003, 0x50000004, 0, 0, function::FLOAT],
+            None,
+        )
+        .unwrap();
+        f.emit("line", &[8], None).unwrap();
+        f.emit(
+            "math_binary",
+            &[0x60000000, 24, 0x50000003, 0x50000004, BOOL, 4, 28],
+            None,
+        )
+        .unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(
+            ir.contains("fmul double") && !ir.contains("call i32 @godot_llvm_rt_binary("),
+            "{ir}"
+        );
+        let mut calls = ir
+            .lines()
+            .filter(|l| l.contains("call i32 @godot_llvm_rt_profile_binary("));
+        for site in [index * 2, index * 2 + 1] {
+            assert!(
+                calls
+                    .next()
+                    .unwrap()
+                    .contains(&format!(", i32 {site}, i32 %reason")),
+                "{ir}"
+            );
+        }
+        assert!(calls.next().is_none());
+    }
+}
+
+#[test]
+fn vector_sum_constrains_dynamic_products() {
+    use function::{FLOAT, VECTOR2};
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("scale"), "scale".into()).unwrap();
+    f.inline = true;
+    let [a, b, c] = [0x60000000, 0x60000001, 0x60000002];
+    for args in [
+        [a, 8, 0x50000003, 0x50000004, 0, 0, FLOAT],
+        [b, 8, a, 0x50000005, 0, 0, FLOAT],
+        [c, 6, 0x50000006, b, 0, VECTOR2, 0],
+    ] {
+        f.emit("math_binary", &args, None).unwrap();
+    }
+    f.finish().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    let primary = ir.split("call i32 @godot_llvm_rt_pair(").next().unwrap();
+    assert_eq!(primary.matches("fmul <2 x float>").count(), 2, "{ir}");
+    assert!(primary.contains("fadd <2 x float>"), "{ir}");
+    assert_eq!(ir.matches("call i32 @godot_llvm_rt_binary(").count(), 3);
+}
+
+#[test]
+fn vector_assignment_keeps_conversion_after_guarded_product() {
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("drift"), "drift".into()).unwrap();
+    f.inline = true;
+    f.emit(
+        "math_binary",
+        &[0x60000000, 8, 0x50000003, 0x50000004, 0, 0, function::FLOAT],
+        None,
+    )
+    .unwrap();
+    f.emit("assign", &[0x40000005, 0x60000000, function::VECTOR2], None)
+        .unwrap();
+    f.finish().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert!(ir.contains("fmul <2 x float>"), "{ir}");
+    assert!(ir.contains("call i32 @godot_llvm_rt_binary("));
+    assert_eq!(ir.matches("call i32 @godot_llvm_inline_assign(").count(), 1);
+}
+
+#[test]
+fn string_tests_and_boolean_match_operators_feed_branches() {
+    let ctx = Context::create();
+    for (op, left, right, needle) in [
+        (0, 4, 0, "@godot_llvm_rt_string_test"),
+        (24, 4, 4, "@godot_llvm_rt_string_test"),
+        (0, 0, INT, "icmp eq i64"),
+        (20, BOOL, BOOL, "and i1"),
+        (21, BOOL, BOOL, "or i1"),
+    ] {
+        let mut f =
+            native::Native::new(&ctx, ctx.create_module("compare"), "compare".into()).unwrap();
+        f.inline = true;
+        f.emit(
+            "math_binary",
+            &[0x60000000, op, 0x50000003, 0x50000004, BOOL, left, right],
+            None,
+        )
+        .unwrap();
+        f.emit("truth", &[0x60000000], None).unwrap();
+        f.control("if", 0).unwrap();
+        f.control("endif", 0).unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(ir.contains(needle) && !ir.contains("store "), "{ir}");
+        assert!(ir.contains("call i32 @godot_llvm_rt_binary") && !ir.contains("profile_binary"));
     }
 }

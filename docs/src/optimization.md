@@ -60,3 +60,29 @@ Measure only the final game. The training build locks its counters.
 
 The exporter rejects stale profiles and simultaneous generation and use.
 After a script or ABI change, repeat training.
+
+## Find remaining Variant operators
+
+Use the [desktop paths](desktop.md) to export and link a diagnostic release build. Build the editor and template from the same revision so the template includes the profiling entry point. Set the output path when running the game.
+
+```sh
+GODOT_LLVM_PROFILE_BINARY=1 "$editor" --headless --path "$project" \
+  --export-pack "$preset" "$game.pck"
+python3 scripts/build.py platform="$platform" arch="$arch" vulkan="$vulkan" target=template_release \
+  godot_llvm_generated="$dir"
+cp "$engine/bin/godot.$platform.template_release.$arch" "$game"
+GODOT_LLVM_BINARY_OUT="$game.tsv" "$game"
+```
+
+Each row counts executions of the general frame binary operator for a particular site, operand type pair and fallback reason. The report includes the script path, qualified method, statement line, operator and actual left and right types. The site number distinguishes multiple operators on one line within an export. Site numbers can change after another export. Compiler-generated comparisons in a `match` can share a source line.
+
+| Reason | Meaning |
+|---|---|
+| `unsupported_pair` | The compiler could not lower the operator with the predicted operand types. Actual types can differ. |
+| `result_type`, `destination` | The predicted result conflicts with the requested type or destination. |
+| `isolated_dynamic` | The target used a runtime call for an isolated operation. |
+| `operand_guard`, `temporary_guard`, `output_guard`, `return_guard` | An operand or cached value was unavailable, or a temporary, output or return slot required the engine. |
+| `field_guard`, `receiver_guard`, `lookup_guard`, `packed_guard` | A checked field, receiver, dictionary or packed array access required the engine. |
+| `arithmetic_guard`, `null_guard`, `string_guard` | An arithmetic safety check or a specialized null or string operation declined the operands. |
+
+If a guard fails, the frame replays the expression chain in source order. All binary operators replayed in that chain report the triggering guard. The runtime writes the file on normal shutdown when samples exist. Give concurrent processes separate output files. This report is independent of PGO training data. Export again without the diagnostic flag before measuring execution time.

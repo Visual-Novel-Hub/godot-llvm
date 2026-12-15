@@ -30,6 +30,11 @@ pub fn function<'c>(
     Ok(fun)
 }
 
+pub fn single(ctx: &Context, bits: u32) -> FloatValue<'_> {
+    let word = u64::from(bits);
+    unsafe { FloatValue::new(LLVMConstFPFromBits(ctx.f32_type().as_type_ref(), &word)) }
+}
+
 pub fn double(ctx: &Context, bits: u64) -> FloatValue<'_> {
     // One word for double. Keep signed zero and NaN payloads intact without
     // passing the literal through a host floating-point argument register.

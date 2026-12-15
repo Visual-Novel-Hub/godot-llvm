@@ -11,6 +11,7 @@ namespace {
 using Address = GDScriptCodeGenerator::Address;
 static_assert(Address::CONSTANT == 3 && Address::LOCAL_VARIABLE == 4 && Address::FUNCTION_PARAMETER == 5 && Address::TEMPORARY == 6);
 static_assert(Variant::BOOL == 1 && Variant::INT == 2 && Variant::FLOAT == 3);
+static_assert(Variant::STRING == 4 && Variant::OP_AND == 20 && Variant::OP_OR == 21 && Variant::OP_XOR == 22 && Variant::OP_IN == 24);
 static_assert(Variant::OP_DIVIDE == 9 && Variant::OP_MODULE == 12 && Variant::OP_POWER == 13 && Variant::OP_SHIFT_LEFT == 14 && Variant::OP_SHIFT_RIGHT == 15);
 static_assert(Variant::OP_EQUAL == 0 && Variant::OP_ADD == 6 && Variant::OP_NEGATE == 10 && Variant::OP_BIT_AND == 16 && Variant::OP_NOT == 23);
 
@@ -23,16 +24,24 @@ static_assert(Variant::ARRAY == 28 && Variant::PACKED_BYTE_ARRAY == 29 && Varian
 		Variant::PACKED_VECTOR2_ARRAY == 35 && Variant::PACKED_VECTOR3_ARRAY == 36 && Variant::PACKED_COLOR_ARRAY == 37 && Variant::PACKED_VECTOR4_ARRAY == 38);
 static_assert(Variant::VARIANT_MAX <= 256);
 
+static_assert(Variant::RECT2 == 7 && Variant::TRANSFORM2D == 11 && Variant::PLANE == 14 && Variant::QUATERNION == 15 &&
+		Variant::AABB == 16 && Variant::BASIS == 17 && Variant::TRANSFORM3D == 18);
+
 bool vector_type(uint32_t type) {
 	return type == Variant::VECTOR2 || type == Variant::VECTOR3 || type == Variant::VECTOR4 || type == Variant::COLOR;
 }
 
-// The low byte is the bit width. Only ABI tags use these values, never
-// Variant tags, addresses, script signatures or bytecode constants.
-enum CompactType : uint32_t {
+bool aggregate_type(uint32_t type) {
+	return vector_type(type) || type == Variant::RECT2 || type == Variant::TRANSFORM2D ||
+			(type >= Variant::PLANE && type <= Variant::TRANSFORM3D);
+}
+
+// Compact integers encode their bit width in the low byte. These ABI
+// tags never replace Variant tags in script signatures or bytecode.
+enum AbiType : uint32_t {
 	U8 = 0x108, U16 = 0x110, U32 = 0x120,
 	I8 = 0x208, I16 = 0x210, I32 = 0x220,
-	TYPE_TAG = 0x308,
+	TYPE_TAG = 0x308, VOID_RESULT = 0x501,
 };
 
 uint32_t enum_repr(const GDScriptParser::DataType &type) {
@@ -65,6 +74,13 @@ String abi_type(uint32_t type) {
 		case Variant::VECTOR3: return "Vector3";
 		case Variant::VECTOR4: return "Vector4";
 		case Variant::COLOR: return "Color";
+		case Variant::RECT2: return "Rect2";
+		case Variant::TRANSFORM2D: return "Transform2D";
+		case Variant::PLANE: return "Plane";
+		case Variant::QUATERNION: return "Quaternion";
+		case Variant::AABB: return "AABB";
+		case Variant::BASIS: return "Basis";
+		case Variant::TRANSFORM3D: return "Transform3D";
 		case U8: return "uint8_t";
 		case U16: return "uint16_t";
 		case U32: return "uint32_t";
@@ -110,9 +126,50 @@ class Generator final : public GDScriptCodeGenerator {
 	Vector<uint32_t> parameter_repr;
 	uint32_t result_repr = 0;
 	bool implicit_result = false;
+	bool explicit_void = false;
 	uint32_t projected_slot = UINT32_MAX;
 
-	AotAddress addr(const Address &value) const {
+	uint32_t describe(const GDScriptDataType &type) {
+		uint32_t script = 0;
+		if (auto *gd = Object::cast_to<GDScript>(type.script_type)) {
+			script = intern(gd->get_fully_qualified_name()) + 1;
+		} else if (type.script_type) {
+			script = intern(type.script_type->get_path()) + 1;
+		}
+		return godot_llvm_type(out, { uint32_t(type.kind), uint32_t(type.builtin_type),
+				type.native_type ? intern(type.native_type) + 1 : 0, script,
+				type.has_container_element_type(0) ? describe(type.container_element_types[0]) : 0,
+				type.has_container_element_type(1) ? describe(type.container_element_types[1]) : 0 });
+	}
+
+	void declaration(uint32_t slot, const GDScriptDataType &type) {
+		if (unit.targets) {
+			godot_llvm_declaration(out, slot, describe(type));
+		}
+	}
+
+	// Discovery records addresses, never offsets. The second pass must use
+	// exactly the same view. A miss rejects only the typed candidate.
+	int borrow(AotField field) {
+		for (int i = 0; i < binding.fields.size(); ++i) {
+			const auto &item = binding.fields[i];
+			if (item.base == field.base && item.index == field.index && item.script == field.script && item.type == field.type) {
+				return i;
+			}
+		}
+		if (!unit.targets && binding.fields.size() < 64) {
+			binding.fields.push_back(field);
+		}
+		godot_llvm_reject(out, "unresolved field");
+		return -1;
+	}
+
+	AotAddress addr(const Address &value) {
+		if (value.mode == Address::MEMBER) {
+			declaration(id(value), value.type);
+			check_precision(tag(value.type));
+			borrow({ id(Address(Address::MEMBER)), value.address, 0, tag(value.type) });
+		}
 		const bool projected = value.mode == Address::FUNCTION_PARAMETER && value.address == projected_slot;
 		return { uint32_t(value.mode), value.address, projected ? uint32_t(Variant::INT) : tag(value.type) };
 	}
@@ -158,6 +215,8 @@ class Generator final : public GDScriptCodeGenerator {
 		// Only the tools analyzer inherits a parent method's result when
 		// an override omits its return annotation. Templates use Variant.
 		// Generated accessors inherit the property's type in both builds.
+		explicit_void = fn->return_type && !fn->is_coroutine && fn->return_type_constraint.kind == GDScriptParser::DataType::BUILTIN &&
+				fn->return_type_constraint.builtin_type == Variant::NIL;
 		implicit_result = !fn->return_type && fn->identifier && !fn->source_lambda &&
 				!String(fn->identifier->name).begins_with("@") &&
 				fn->identifier->name != SNAME("_init") && fn->identifier->name != SNAME("_static_init");
@@ -458,7 +517,8 @@ class Generator final : public GDScriptCodeGenerator {
 			type_op("assign_object", dst, src, dst.type);
 		} else {
 			const bool different = tag(dst.type) && tag(src.type) && tag(dst.type) != tag(src.type);
-			if (!convert && !different && tag(dst.type) && tag(dst.type) == tag(src.type) && (dst.mode == Address::LOCAL_VARIABLE || (src.mode == Address::TEMPORARY && dst.mode == Address::MEMBER))) {
+			if (!convert && !different && tag(dst.type) && tag(dst.type) == tag(src.type) && (dst.mode == Address::LOCAL_VARIABLE ||
+					(src.mode == Address::TEMPORARY && (dst.mode == Address::MEMBER || dst.mode == Address::FUNCTION_PARAMETER)))) {
 				emit("typed_assign", { id(dst), id(src), tag(dst.type) });
 			} else {
 				emit("assign", { id(dst), id(src), convert || different ? tag(dst.type) : 0 });
@@ -565,23 +625,36 @@ class Generator final : public GDScriptCodeGenerator {
 		owner = script;
 		method = name;
 		binding.signature = String(is_static ? "S" : "I") + itos(tag(result));
-		const uint32_t abi = result_repr ? result_repr : tag(result);
-		binding.vector_result = vector_type(abi);
-		binding.result = abi_type(abi);
+		if (unit.targets && !lambda_id) {
+			const String key = owner->get_fully_qualified_name() + "::" + String(method);
+			if (const auto *fields = unit.names.layouts.getptr(key)) {
+				binding.fields = *fields;
+				binding.guarded = true;
+			}
+		}
+		const bool no_result = explicit_void && !binding.fields.is_empty();
+		const uint32_t abi = no_result ? uint32_t(VOID_RESULT) : result_repr ? result_repr : tag(result);
+		binding.vector_result = aggregate_type(abi);
+		binding.result = no_result ? String("void") : abi_type(abi);
 		const String symbol = unit.prefix + itos(unit.next++);
 		godot_llvm_begin_function(out, symbol.utf8().get_data(), abi);
+		declaration(UINT32_MAX, result);
+		if (!binding.fields.is_empty()) {
+			godot_llvm_fields(out, binding.fields.ptr(), binding.fields.size());
+		}
 		check_precision(abi);
 	}
 
 	void check_precision(uint32_t type) {
 		// Double precision builds retain Godot's Variant vector operators.
-		if (sizeof(real_t) != 4 && vector_type(type)) {
+		if (sizeof(real_t) != 4 && aggregate_type(type)) {
 			godot_llvm_reject(out, "double precision vectors");
 		}
 	}
 
 	void declare(Address::AddressMode mode, uint32_t slot, const GDScriptDataType &type) {
 		check_precision(tag(type));
+		declaration(id(Address(mode, slot)), type);
 		godot_llvm_declare(out, { uint32_t(mode), slot, tag(type) });
 	}
 
@@ -608,15 +681,27 @@ class Generator final : public GDScriptCodeGenerator {
 		const bool packed = (abi >= Variant::PACKED_BYTE_ARRAY && abi <= Variant::PACKED_FLOAT64_ARRAY) || packed_vector || abi == Variant::PACKED_COLOR_ARRAY;
 		if (abi == Variant::ARRAY && type.has_container_element_type(0)) {
 			const auto elem = tag(type.get_container_element_type_or_variant(0));
-			if (elem == Variant::INT || elem == Variant::FLOAT || (sizeof(real_t) == 4 && vector_type(elem))) {
+			// Only inline Variant payloads have the same stride as the array.
+			const bool inline_math = vector_type(elem) || elem == Variant::RECT2 || elem == Variant::PLANE || elem == Variant::QUATERNION;
+			if (elem == Variant::BOOL || elem == Variant::INT || elem == Variant::FLOAT || (sizeof(real_t) == 4 && inline_math)) {
 				// Let Godot check the element type before borrowing the buffer.
 				binding.checked = true;
 				abi = 0x400 | elem;
 			}
 		}
-		const String cpp = (packed || (abi & 0x400)) ? String("const Variant *") : abi_type(abi);
-		binding.parameters.push_back(vector_type(abi) ? "const " + cpp + " *" : cpp);
+		declaration(id(Address(Address::FUNCTION_PARAMETER, slot)), type);
+		const String cpp = (packed || (abi & 0x400) || type.kind == GDScriptDataType::GDSCRIPT) ? String("const Variant *") : abi_type(abi);
+		binding.parameters.push_back(aggregate_type(abi) ? "const " + cpp + " *" : cpp);
 		godot_llvm_parameter(out, { Address::FUNCTION_PARAMETER, slot, abi });
+	}
+
+	template <typename T>
+	void literal_components(uint32_t slot, const Variant &value) {
+		if constexpr (sizeof(real_t) == 4) {
+			float components[sizeof(T) / sizeof(float)];
+			memcpy(components, &VariantInternalAccessor<T>::get(&value), sizeof(T));
+			godot_llvm_vector_constant(out, slot, value.get_type(), components, std::size(components));
+		}
 	}
 
 	void literal(uint32_t slot, const Variant &value) {
@@ -654,26 +739,17 @@ class Generator final : public GDScriptCodeGenerator {
 		check_precision(value.get_type());
 		uint64_t bits = 0;
 		switch (value.get_type()) {
-			case Variant::VECTOR2: {
-				const Vector2 v = value;
-				godot_llvm_vector_constant(out, slot, Variant::VECTOR2, v.x, v.y, 0, 0);
-				return;
-			}
-			case Variant::VECTOR3: {
-				const Vector3 v = value;
-				godot_llvm_vector_constant(out, slot, Variant::VECTOR3, v.x, v.y, v.z, 0);
-				return;
-			}
-			case Variant::COLOR: {
-				const Color v = value;
-				godot_llvm_vector_constant(out, slot, Variant::COLOR, v.r, v.g, v.b, v.a);
-				return;
-			}
-			case Variant::VECTOR4: {
-				const Vector4 v = value;
-				godot_llvm_vector_constant(out, slot, Variant::VECTOR4, v.x, v.y, v.z, v.w);
-				return;
-			}
+			case Variant::VECTOR2: return literal_components<Vector2>(slot, value);
+			case Variant::VECTOR3: return literal_components<Vector3>(slot, value);
+			case Variant::VECTOR4: return literal_components<Vector4>(slot, value);
+			case Variant::COLOR: return literal_components<Color>(slot, value);
+			case Variant::RECT2: return literal_components<Rect2>(slot, value);
+			case Variant::PLANE: return literal_components<Plane>(slot, value);
+			case Variant::QUATERNION: return literal_components<Quaternion>(slot, value);
+			case Variant::AABB: return literal_components<AABB>(slot, value);
+			case Variant::BASIS: return literal_components<Basis>(slot, value);
+			case Variant::TRANSFORM2D: return literal_components<Transform2D>(slot, value);
+			case Variant::TRANSFORM3D: return literal_components<Transform3D>(slot, value);
 			case Variant::INT: bits = uint64_t(int64_t(value)); break;
 			case Variant::BOOL: bits = bool(value); break;
 			case Variant::FLOAT: {
@@ -701,9 +777,44 @@ class Generator final : public GDScriptCodeGenerator {
 		return name == SNAME("x") ? 0 : name == SNAME("y") ? 1 : name == SNAME("z") ? 2 : name == SNAME("w") ? 3 : -1;
 	}
 
+	void access(AotField field, const Address &value, bool write) {
+		check_precision(field.type);
+		const int index = borrow(field);
+		if (index >= 0) {
+			const AotAddress slot{ 8, uint32_t(index), field.type };
+			const AotAddress operand = addr(value);
+			godot_llvm_assign(out, write ? slot : operand, write ? operand : slot);
+		}
+	}
+
+	void static_access(const Address &value, const Address &base, int index, bool write) {
+		const uint32_t source = static_base(base);
+		if ((source >> 28) != Address::CLASS && (source >> 28) != Address::CONSTANT) {
+			godot_llvm_reject(out, "dynamic static receiver");
+			return;
+		}
+		access({ source, uint32_t(index), 0, tag(value.type) }, value, write);
+	}
+
 	void component(const Address &vector, const StringName &name, const Address &scalar, bool write) {
-		const int lane = component_lane(tag(vector.type), name);
-		if (lane < 0 || !vector_type(tag(vector.type))) {
+		if (vector.mode == Address::FUNCTION_PARAMETER && vector.type.kind == GDScriptDataType::GDSCRIPT) {
+			if (const auto *script = plain_field(vector, name, tag(scalar.type))) {
+				access({ id(vector), intern(name), intern(script->get_fully_qualified_name()), tag(scalar.type) }, scalar, write);
+				return;
+			}
+		}
+		const uint32_t type = tag(vector.type);
+		int lane = component_lane(type, name);
+		if (type == Variant::RECT2 || type == Variant::AABB) {
+			lane = name == SNAME("position") ? 0 : name == SNAME("size") ? (type == Variant::RECT2 ? 2 : 3) : -1;
+		} else if (type == Variant::PLANE) {
+			lane = name == SNAME("normal") ? 0 : name == SNAME("d") ? 3 : -1;
+		} else if (type == Variant::TRANSFORM2D) {
+			lane = name == SNAME("x") ? 0 : name == SNAME("y") ? 2 : name == SNAME("origin") ? 4 : -1;
+		} else if (type == Variant::TRANSFORM3D) {
+			lane = name == SNAME("basis") ? 0 : name == SNAME("origin") ? 9 : -1;
+		}
+		if (lane < 0 || !aggregate_type(type)) {
 			godot_llvm_reject(out, "named property");
 			return;
 		}
@@ -757,22 +868,31 @@ class Generator final : public GDScriptCodeGenerator {
 
 	// Pass names, never editor member offsets. The template checks the actual
 	// script and resolves its own layout before lending a numeric payload.
+	const GDScript *plain_field(const Address &base, const StringName &name, uint32_t type) {
+		if (base.type.kind != GDScriptDataType::GDSCRIPT) {
+			return nullptr;
+		}
+		if (type != Variant::FLOAT && type != Variant::INT && type != Variant::BOOL && !(sizeof(real_t) == 4 && aggregate_type(type))) {
+			return nullptr;
+		}
+		const GDScript *script = Object::cast_to<GDScript>(base.type.script_type);
+		if (!script || script->get_fully_qualified_name().is_empty()) {
+			return nullptr;
+		}
+		const auto *member = script->debug_get_member_indices().getptr(name);
+		return member && !member->getter && !member->setter && tag(member->data_type) == type ? script : nullptr;
+	}
+
 	bool field(bool write, const Address &base, const Address &value, const StringName &name) {
-		if (!unit.direct_fields || base.type.kind != GDScriptDataType::GDSCRIPT ||
-				(base.mode != Address::LOCAL_VARIABLE && base.mode != Address::FUNCTION_PARAMETER) ||
+		// An indexed Array[Class] expression owns its element in a temporary.
+		// Keep the normal index operation and its reference lifetime intact.
+		if (!unit.direct_fields || (base.mode != Address::LOCAL_VARIABLE && base.mode != Address::FUNCTION_PARAMETER && base.mode != Address::TEMPORARY) ||
 				(!write && value.mode != Address::TEMPORARY)) {
 			return false;
 		}
 		const uint32_t type = tag(value.type);
-		if (type != Variant::FLOAT && type != Variant::INT && type != Variant::BOOL && !(sizeof(real_t) == 4 && vector_type(type))) {
-			return false;
-		}
-		const GDScript *script = Object::cast_to<GDScript>(base.type.script_type);
-		if (!script || script->get_fully_qualified_name().is_empty()) {
-			return false;
-		}
-		const auto *member = script->debug_get_member_indices().getptr(name);
-		if (!member || member->getter || member->setter || tag(member->data_type) != type) {
+		const auto *script = plain_field(base, name, type);
+		if (!script || (aggregate_type(type) && !vector_type(type))) {
 			return false;
 		}
 		emit(write ? "field_set" : "field_get", { id(value), id(base), intern(name), intern(script->get_fully_qualified_name()), type });
@@ -822,7 +942,53 @@ class Generator final : public GDScriptCodeGenerator {
 		}
 	}
 
+	// Only constructors that copy components directly are eligible. Rotation,
+	// axis-angle and other computed overloads keep Godot's implementation.
+	bool construct_parts(const Address &dst, Variant::Type type, const Vector<Address> &args) {
+		if (!aggregate_type(type) || vector_type(type) || tag(dst.type) != uint32_t(type)) {
+			return false;
+		}
+		auto matches = [&](std::initializer_list<Variant::Type> signature) {
+			if (int(signature.size()) != args.size()) {
+				return false;
+			}
+			int i = 0;
+			for (auto expected : signature) {
+				const uint32_t actual = tag(args[i++].type);
+				if (actual != uint32_t(expected) && !(expected == Variant::FLOAT && actual == Variant::INT)) {
+					return false;
+				}
+			}
+			return true;
+		};
+		using V = Variant;
+		uint32_t step = 0;
+		if ((type == V::RECT2 || type == V::PLANE || type == V::QUATERNION) && matches({ V::FLOAT, V::FLOAT, V::FLOAT, V::FLOAT })) {
+			step = 1;
+		} else if (type == V::BASIS && matches({ V::VECTOR3, V::VECTOR3, V::VECTOR3 })) {
+			step = 1; // The LLVM component writer scatters columns into rows.
+		} else if ((type == V::RECT2 && matches({ V::VECTOR2, V::VECTOR2 })) ||
+				(type == V::TRANSFORM2D && matches({ V::VECTOR2, V::VECTOR2, V::VECTOR2 }))) {
+			step = 2;
+		} else if ((type == V::AABB && matches({ V::VECTOR3, V::VECTOR3 })) ||
+				(type == V::PLANE && (matches({ V::VECTOR3 }) || matches({ V::VECTOR3, V::FLOAT })))) {
+			step = 3;
+		} else if (type == V::TRANSFORM3D && matches({ V::BASIS, V::VECTOR3 })) {
+			step = 9;
+		} else if (!args.is_empty()) {
+			return false;
+		}
+		godot_llvm_zero(out, addr(dst));
+		for (int i = 0; i < args.size(); ++i) {
+			godot_llvm_component(out, addr(dst), i * step, addr(args[i]), true);
+		}
+		return true;
+	}
+
 	void scalar_construct(const Address &dst, Variant::Type type, const Vector<Address> &args) {
+		if (construct_parts(dst, type, args)) {
+			return;
+		}
 		const int lanes = type == Variant::VECTOR2 ? 2 : type == Variant::VECTOR3 ? 3 : (type == Variant::VECTOR4 || type == Variant::COLOR) ? 4 : 0;
 		if (lanes && tag(dst.type) == uint32_t(type) && (args.is_empty() || args.size() == lanes || (type == Variant::COLOR && args.size() == 3))) {
 			godot_llvm_zero(out, addr(dst));
@@ -832,7 +998,8 @@ class Generator final : public GDScriptCodeGenerator {
 		} else if (type == Variant::COLOR && args.size() == 2 && tag(args[0].type) == Variant::COLOR && tag(dst.type) == Variant::COLOR) {
 			godot_llvm_assign(out, addr(dst), addr(args[0]));
 			godot_llvm_component(out, addr(dst), 3, addr(args[1]), true);
-		} else if (args.size() == 1 && tag(dst.type) == uint32_t(type)) {
+		} else if (args.size() == 1 && tag(dst.type) == uint32_t(type) &&
+				(!aggregate_type(type) || tag(args[0].type) == uint32_t(type))) {
 			godot_llvm_assign(out, addr(dst), addr(args[0]));
 		} else {
 			godot_llvm_reject(out, "Variant constructor");
@@ -925,6 +1092,11 @@ class Generator final : public GDScriptCodeGenerator {
 			binding.function = fn;
 			binding.lambda_id = lambda_id;
 			binding.frame = godot_llvm_uses_frame(out);
+			if (unit.targets && unit.names.report_types) {
+				String kind = binding.frame ? "frame " + String::utf8(godot_llvm_frame_reason(out)) :
+						binding.fields.is_empty() ? String("typed") : "typed fields=" + itos(binding.fields.size());
+				print_line("godot-llvm type " + binding.key + " " + kind);
+			}
 			binding.symbol = message;
 			unit.bindings.push_back(binding);
 		} else if (status > 0 && unit.targets) {

@@ -15,6 +15,14 @@ func change(amount: int = 2, extra: int = 3) -> void:
 static func read_total() -> int:
 	return shared_total
 
+static func accumulate_shared(n: int) -> int:
+	var before := shared_total
+	for i in n:
+		shared_total += i
+	var result := shared_total
+	shared_total = before
+	return result
+
 func constant_math(n: int) -> int:
 	@warning_ignore("integer_division")
 	return ((n / 3) << 2) + n % 3 + (n >> 1)
@@ -271,13 +279,45 @@ func frame_integer(x: int, divisor: int, shift: int) -> int:
 	@warning_ignore("integer_division")
 	return ((x / divisor) << shift) + (x % divisor)
 
+func build_transform(x: Vector3, y: Vector3, z: Vector3, origin: Vector3) -> Transform3D:
+	return Transform3D(Basis(x, y, z), origin)
+
+func shape_array(rects: Array[Rect2], enabled: Array[bool]) -> float:
+	var result := 0.0
+	for r in rects:
+		result += r.size.x
+	for flag in enabled:
+		if flag:
+			result *= 2.0
+	return result
+
+func shape_sum(rect: Rect2, box: AABB, rotation: Quaternion, plane: Plane) -> float:
+	const BOUNDS := Rect2(1, 2, 3, 4)
+	var size := rect.size
+	size.x += box.position.y
+	return size.x + box.size.z + rotation.w + plane.normal.y + plane.d + BOUNDS.size.y
+
+func apply_transform(t: Transform2D, b: Basis, m: Transform3D, v: Vector3) -> Vector3:
+	var p := t * Vector2(2, 3)
+	return b * v + m * v + m.origin + b.y + Vector3(p.x, p.y, 0)
+
 func check_math() -> bool:
+	if shape_array([Rect2(0,0,3,2), Rect2(1,2,4,0)], [true, false, true]) != 28.0:
+		return false
+	if accumulate_shared(4) != shared_total + 6:
+		return false
+	if shape_sum(Rect2(1,2,3,4), AABB(Vector3(1,2,3), Vector3(4,5,6)), Quaternion.IDENTITY, Plane(Vector3.UP, 7)) != 24.0:
+		return false
 	if scalar_integer_power(-3, 3, 2.5) != -19 or scalar_integer_power(2, -2, -2.5) != -8:
 		return false
 	if not frame_extrema(5.0, -2.0):
 		return false
 	var basis := Basis(Vector3(1,2,3), Vector3(4,5,6), Vector3(7,8,9))
 	var t := Transform2D(Vector2(1,2), Vector2(3,4), Vector2(5,6))
+	if build_transform(basis.x, basis.y, basis.z, Vector3.ONE) != Transform3D(basis, Vector3.ONE):
+		return false
+	if apply_transform(t, basis, Transform3D(basis, Vector3(1,2,3)), Vector3(1,2,3)) != Vector3(82,103,96):
+		return false
 	if not frame_transforms(t, basis, Transform3D(basis, Vector3(1,2,3)), Vector3(1,2,3)):
 		return false
 	if scalar_direction(Vector3.ZERO, Vector3.ONE) != 0.0 or scalar_direction(Vector3.RIGHT, Vector3.RIGHT) != 0.0:
@@ -477,6 +517,30 @@ func check_specializations(n: int) -> bool:
 	return before == total and ints.min() == smallest and ints.max() == n and copied.max() == 8. and numbers.min() == -7.
 
 func check_optimized() -> bool:
+	var word := "пыль"
+	var suffix: Variant = "ца"
+	word += suffix
+	if word != "пыльца" or "ыль" not in word or "ла" in word:
+		return false
+	word += word
+	suffix = &"пыльцапыльца"
+	if word != suffix or word + "!" != "пыльцапыльца!":
+		return false
+	var props: Dictionary = {"rate": 1.5, "mask": 6, "tint": Color(0.5, 1, 0.5)}
+	if "mask" not in props or "rate" not in props.keys() or "missing" in PackedStringArray(["rate"]):
+		return false
+	props["velocity"] = Vector2(3, -1)
+	var drift: Vector2 = props["velocity"] * 2.0
+	if drift != Vector2(6, -2):
+		return false
+	for scale: Variant in [2.0, 2]:
+		var point: Vector2 = Vector2.ONE + props["velocity"] * scale * 0.5
+		if point != Vector2(4, 0):
+			return false
+	var value: float = props["rate"] * 4.0
+	var tint: Color = Color(1, 0.5, 1) * props["tint"]
+	if value != 6.0 or (props["mask"] & 3) != 2 or tint != Color(0.5, 0.5, 0.5):
+		return false
 	if not check_specializations(5) or not check_motion(5.):
 		return false
 	if scaled_point_at([Vector3.ONE, Vector3(3, 4, 5)], -1) != Vector3(6, 8, 10):

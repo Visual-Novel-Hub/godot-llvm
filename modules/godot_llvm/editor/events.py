@@ -27,6 +27,8 @@ hooks = {
     "write_return": "godot_llvm_return_value(out, addr(p_return_value))",
     "write_assign_with_conversion": "godot_llvm_assign(out, addr(p_target), addr(p_source))",
     "write_cast": "godot_llvm_assign(out, addr(p_target), addr(p_source))",
+    "write_get_static_variable": "static_access(p_target, p_class, p_index, false)",
+    "write_set_static_variable": "static_access(p_value, p_class, p_index, true)",
     "write_get_named": "component(p_source, p_name, p_target, false)",
     "write_set_named": "component(p_target, p_name, p_source, true)",
     "write_construct": "scalar_construct(p_target, p_type, p_arguments)",

@@ -5,13 +5,13 @@ The compiler selects a path for each function. By default a script can contain b
 
 | Category | What the compiler supports |
 |---|---|
-| Values | `Variant`, strings, `Vector2/3/4`, `Transform2D/3D`, objects and references, `is` and `as` |
+| Values | `Variant`, strings, [vectors, colors, shapes and transforms](math.md#colors-vectors-and-transforms), objects and references, `is` and `as` |
 | Collections | Arrays and dictionaries, including typed collections, indexed reads and writes, iteration |
 | Expressions | Arithmetic, integer division and remainder, exponentiation, shifts, comparisons and short-circuit logic |
 | Control flow | `if`, `while`, `for`, `range`, `break`, `continue`, `match`, ternary expressions |
 | Functions | `void`, default arguments, closures that capture variables and `self`, `await` on signals and coroutines |
 | Calls | Methods on objects, built-in types and engine classes, static methods, Godot and GDScript functions, `super` and cross-script calls |
-| State | Instance fields, properties, static variables, global names and autoloads |
+| State | [Typed access to instance fields and static variables](frames.md#typed-field-access), properties, global names and autoloads |
 | Initialization | Instance fields (`@implicit_new`), `@onready` fields (`@implicit_ready`), static class fields (`@static_initializer`) |
 | Conversions | Explicit constructors and `as`, mixed numeric expressions, assignments, arguments and return values |
 | Debugging | `assert` with or without a message, `breakpoint` in the Godot debugger |

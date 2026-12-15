@@ -48,8 +48,28 @@ pub(crate) fn lanes(tag: u32) -> Option<u32> {
     }
 }
 
+const RECT2: u32 = 7;
+const PLANE: u32 = 14;
+const QUATERNION: u32 = 15;
+const AABB: u32 = 16;
+const BASIS: u32 = 17;
+
+// Storage width does not imply vector arithmetic. In particular Quaternion
+// multiplication and Transform3D multiplication are not component-wise.
+pub(crate) fn width(tag: u32) -> Option<u32> {
+    match tag {
+        RECT2 | PLANE | QUATERNION => Some(4),
+        AABB => Some(6),
+        _ => lanes(tag).or_else(|| crate::math::transform_width(tag)),
+    }
+}
+
 fn typed_array(tag: u32) -> bool {
-    tag & !255 == 0x400 && matches!(tag & 255, INT | FLOAT | VECTOR2 | VECTOR3 | VECTOR4 | COLOR)
+    tag & !255 == 0x400
+        && matches!(
+            tag & 255,
+            BOOL | INT | FLOAT | VECTOR2 | VECTOR3 | VECTOR4 | COLOR | RECT2 | PLANE | QUATERNION
+        )
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +82,20 @@ struct ArrayView<'c> {
 
 fn packed(tag: u32) -> bool {
     matches!(tag, 29..=33 | 35..=38)
+}
+
+const MEMBER: u32 = 2;
+const FIELD: u32 = 8;
+const RECEIVER: u32 = 0x500;
+const VOID: u32 = 0x501;
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub(crate) struct Field {
+    pub base: u32,
+    pub index: u32,
+    pub script: u32,
+    pub ty: u32,
 }
 
 pub const CONSTANT: u32 = 3;
@@ -83,8 +117,17 @@ pub(crate) fn default_color(c: &Context) -> inkwell::values::VectorValue<'_> {
 }
 
 fn initial(c: &Context, tag: u32) -> Result<Value<'_>> {
-    Ok(if tag == COLOR {
+    Ok(if matches!(tag, COLOR | QUATERNION) {
         default_color(c).into()
+    } else if let Some(n) = crate::math::transform_width(tag) {
+        let diag = if n == 6 { &[0, 3][..] } else { &[0, 4, 8][..] };
+        let values = (0..n)
+            .map(|i| {
+                c.f32_type()
+                    .const_float(if diag.contains(&i) { 1. } else { 0. })
+            })
+            .collect::<Vec<_>>();
+        inkwell::types::VectorType::const_vector(&values).into()
     } else {
         ty(c, tag, false)?.const_zero()
     })
@@ -92,7 +135,9 @@ fn initial(c: &Context, tag: u32) -> Result<Value<'_>> {
 
 fn ty(c: &Context, tag: u32, abi: bool) -> Result<BasicTypeEnum<'_>> {
     Ok(match tag {
-        _ if abi && (packed(tag) || typed_array(tag)) => c.ptr_type(Default::default()).into(),
+        _ if abi && (packed(tag) || typed_array(tag) || tag == RECEIVER) => {
+            c.ptr_type(Default::default()).into()
+        }
         BOOL if abi => c.i32_type().into(),
         BOOL => c.bool_type().into(),
         INT => c.i64_type().into(),
@@ -108,8 +153,8 @@ fn ty(c: &Context, tag: u32, abi: bool) -> Result<BasicTypeEnum<'_>> {
                 }
             }
         }
-        _ if lanes(tag).is_some() && abi => c.ptr_type(Default::default()).into(),
-        _ if lanes(tag).is_some() => c.f32_type().vec_type(lanes(tag).unwrap()).into(),
+        _ if width(tag).is_some() && abi => c.ptr_type(Default::default()).into(),
+        _ if width(tag).is_some() => c.f32_type().vec_type(width(tag).unwrap()).into(),
         _ => return unsupported("dynamic or unsupported type"),
     })
 }
@@ -136,6 +181,7 @@ enum Flow<'c> {
 enum Slot<'c> {
     Literal(Value<'c>),
     Variable(PointerValue<'c>),
+    Borrowed(PointerValue<'c>),
 }
 
 pub struct Function<'c> {
@@ -147,6 +193,8 @@ pub struct Function<'c> {
     result: u32,
     params: Vec<Address>,
     pub guarded: bool,
+    fields: Vec<Field>,
+    pub(crate) declarations: HashMap<u32, crate::TypeInfo>,
     for_limit: Option<IntValue<'c>>,
     array_loop: Option<ArrayView<'c>>,
     arrays: HashMap<u32, ArrayView<'c>>,
@@ -161,7 +209,9 @@ impl<'c> Function<'c> {
         if packed(result) || typed_array(result) {
             return unsupported("packed return");
         }
-        ty(c, result, true)?;
+        if result != VOID && ty(c, result, true).is_err() {
+            return unsupported(format!("dynamic or unsupported result (tag {result})"));
+        }
         Ok(Self {
             c,
             module,
@@ -171,6 +221,8 @@ impl<'c> Function<'c> {
             alloc: c.create_builder(),
             params: vec![],
             guarded: false,
+            fields: vec![],
+            declarations: HashMap::new(),
             for_limit: None,
             array_loop: None,
             arrays: HashMap::new(),
@@ -181,11 +233,50 @@ impl<'c> Function<'c> {
         })
     }
 
-    pub fn parameter(&mut self, a: Address) -> Result<()> {
+    pub(crate) fn fields(&mut self, fields: &[Field]) -> Result<()> {
+        if self.function.is_some() || !self.fields.is_empty() {
+            return unsupported("late field view");
+        }
+        for field in fields {
+            if !matches!(field.base >> 28, 1 | MEMBER | CONSTANT | PARAMETER)
+                || !(matches!(field.ty, BOOL | INT | FLOAT) || width(field.ty).is_some())
+            {
+                return unsupported("unsupported field");
+            }
+        }
+        self.fields.extend_from_slice(fields);
+        self.guarded = true;
+        Ok(())
+    }
+
+    pub fn parameter(&mut self, mut a: Address) -> Result<()> {
         if self.function.is_some() || a.kind != PARAMETER {
             return unsupported("invalid parameter declaration");
         }
-        ty(self.c, a.ty, true)?;
+        let slot = PARAMETER << 28 | a.index;
+        if let Some(info) = self.declarations.get(&slot)
+            && info.kind == 4
+            && info.script != 0
+            && self.fields.iter().any(|field| field.base == slot)
+        {
+            if self
+                .fields
+                .iter()
+                .any(|field| field.base == slot && field.script + 1 != info.script)
+            {
+                return unsupported("inconsistent receiver class");
+            }
+            // Only checked named accesses may consume the object. No slot is
+            // created, so reassigning or escaping it rejects this candidate.
+            a.ty = RECEIVER;
+        }
+        if ty(self.c, a.ty, true).is_err() {
+            return unsupported(format!(
+                "dynamic or unsupported parameter {} (tag {})",
+                self.params.len() + 1,
+                a.ty
+            ));
+        }
         self.guarded |= compact(a.ty);
         self.params.push(a);
         Ok(())
@@ -202,9 +293,15 @@ impl<'c> Function<'c> {
             .iter()
             .map(|p| ty(self.c, p.ty, true).map(Into::into))
             .collect::<Result<_>>()?;
-        let indirect = lanes(self.result).is_some();
-        let ft = if indirect {
-            params.insert(0, self.c.ptr_type(Default::default()).into());
+        let indirect = width(self.result).is_some();
+        let ptr = self.c.ptr_type(Default::default());
+        if !self.fields.is_empty() {
+            params.insert(0, ptr.into());
+        }
+        if indirect {
+            params.insert(0, ptr.into());
+        }
+        let ft = if indirect || self.result == VOID {
             self.c.void_type().fn_type(&params, false)
         } else {
             ty(self.c, self.result, true)?.fn_type(&params, false)
@@ -221,12 +318,39 @@ impl<'c> Function<'c> {
             }
         };
         extend(self.result, AttributeLoc::Return);
-        let offset = usize::from(indirect);
+        let mut offset = usize::from(indirect);
+        if !self.fields.is_empty() {
+            // A view of borrowed payloads, not the physical Godot class.
+            // Two parameters can alias. Preserve ordinary load/store order.
+            let view = self
+                .c
+                .struct_type(&vec![ptr.into(); self.fields.len()], false);
+            let state = f.get_nth_param(offset as u32).unwrap().into_pointer_value();
+            offset += 1;
+            for (i, field) in self.fields.iter().enumerate() {
+                let address = self
+                    .b
+                    .build_struct_gep(view, state, i as u32, "field.addr")?;
+                let data = self
+                    .b
+                    .build_load(ptr, address, "field")?
+                    .into_pointer_value();
+                let key = if field.base >> 28 == MEMBER {
+                    (MEMBER, field.index)
+                } else {
+                    (FIELD, i as u32)
+                };
+                self.slots.insert(key, (field.ty, Slot::Borrowed(data)));
+            }
+        }
         for (i, (mut addr, mut value)) in std::mem::take(&mut self.params)
             .into_iter()
             .zip(f.get_param_iter().skip(offset))
             .enumerate()
         {
+            if addr.ty == RECEIVER {
+                continue;
+            }
             if packed(addr.ty) || typed_array(addr.ty) {
                 let ptr = self.c.ptr_type(Default::default());
                 let size = self.b.build_alloca(self.c.i64_type(), "size")?;
@@ -284,7 +408,7 @@ impl<'c> Function<'c> {
                 }
                 .into();
                 addr.ty = INT;
-            } else if lanes(addr.ty).is_some() {
+            } else if width(addr.ty).is_some() {
                 value = self.b.build_load(
                     ty(self.c, addr.ty, false)?,
                     value.into_pointer_value(),
@@ -334,15 +458,29 @@ impl<'c> Function<'c> {
         } else if a.kind != LOCAL {
             return unsupported("invalid variable declaration");
         }
-        self.allocate(a, initial(self.c, a.ty)?)
+        let value = initial(self.c, a.ty).map_err(|error| match error {
+            Error::Unsupported(_) => {
+                let kind = if a.kind == LOCAL {
+                    "local"
+                } else {
+                    "temporary"
+                };
+                Error::Unsupported(format!(
+                    "dynamic or unsupported {kind} {} (tag {})",
+                    a.index, a.ty
+                ))
+            }
+            error => error,
+        })?;
+        self.allocate(a, value)
     }
 
     pub fn pop(&mut self) -> Result<()> {
-        let index = self
-            .temps
+        // Godot returns a slot to its pool before the final set_named in
+        // a compound assignment. Its value lives until the next declaration.
+        self.temps
             .pop()
             .ok_or(Error::Unsupported("temporary stack underflow".into()))?;
-        self.slots.remove(&(TEMPORARY, index));
         Ok(())
     }
 
@@ -364,22 +502,15 @@ impl<'c> Function<'c> {
         Ok(())
     }
 
-    pub fn vector_constant(&mut self, index: u32, tag: u32, values: &[f64]) -> Result<()> {
-        let n = lanes(tag).ok_or_else(|| crate::fatal("invalid vector literal"))?;
-        let elements: Vec<_> = values[..n as usize]
-            .iter()
-            .map(|&v| self.c.f32_type().const_float(v))
-            .collect();
-        let value = inkwell::types::VectorType::const_vector(&elements);
+    pub fn vector_constant(&mut self, index: u32, tag: u32, value: Value<'c>) {
         self.slots
-            .insert((CONSTANT, index), (tag, Slot::Literal(value.into())));
-        Ok(())
+            .insert((CONSTANT, index), (tag, Slot::Literal(value)));
     }
 
     fn slot(&self, a: Address) -> Result<Slot<'c>> {
         match self.slots.get(&(a.kind, a.index)) {
             Some(&(tag, slot)) if tag == a.ty || (a.kind == CONSTANT && a.ty == 0) => Ok(slot),
-            _ if a.kind == 2 => unsupported("direct script member access"),
+            _ if a.kind == MEMBER => unsupported("unresolved script member"),
             _ => unsupported(format!("unknown address or type mismatch {a:?}")),
         }
     }
@@ -387,6 +518,25 @@ impl<'c> Function<'c> {
     fn load(&self, a: Address) -> Result<Value<'c>> {
         Ok(match self.slot(a)? {
             Slot::Literal(v) => v,
+            Slot::Borrowed(ptr) if a.ty == BOOL => {
+                let byte = self.c.i8_type();
+                let raw = self.b.build_load(byte, ptr, "field.byte")?.into_int_value();
+                self.b
+                    .build_int_compare(IP::NE, raw, byte.const_zero(), "field.bool")?
+                    .into()
+            }
+            Slot::Borrowed(ptr) => {
+                let value = self
+                    .b
+                    .build_load(ty(self.c, a.ty, false)?, ptr, "field.value")?;
+                if let Value::VectorValue(v) = value {
+                    v.as_instruction()
+                        .unwrap()
+                        .set_alignment(4)
+                        .map_err(crate::fatal)?;
+                }
+                value
+            }
             Slot::Variable(ptr) => self.b.build_load(ty(self.c, a.ty, false)?, ptr, "v")?,
         })
     }
@@ -400,13 +550,24 @@ impl<'c> Function<'c> {
     }
 
     fn store(&self, a: Address, v: Value<'c>) -> Result<()> {
-        let Slot::Variable(ptr) = self.slot(a)? else {
+        let slot = self.slot(a)?;
+        let (Slot::Variable(ptr) | Slot::Borrowed(ptr)) = slot else {
             return unsupported("assignment to constant");
         };
         if v.get_type() != ty(self.c, a.ty, false)? {
             return unsupported("implicit conversion");
         }
-        self.b.build_store(ptr, v)?;
+        let v = if matches!(slot, Slot::Borrowed(_)) && a.ty == BOOL {
+            self.b
+                .build_int_z_extend(v.into_int_value(), self.c.i8_type(), "field.byte")?
+                .into()
+        } else {
+            v
+        };
+        let store = self.b.build_store(ptr, v)?;
+        if matches!(slot, Slot::Borrowed(_)) && width(a.ty).is_some() {
+            store.set_alignment(4).map_err(crate::fatal)?;
+        }
         Ok(())
     }
 
@@ -490,6 +651,30 @@ impl<'c> Function<'c> {
         if lane >= v.get_type().get_size() {
             return unsupported("invalid vector component");
         }
+        if let Some(count) = width(scalar.ty) {
+            let stride = if vector.ty == BASIS { 3 } else { 1 };
+            if lane + (count - 1) * stride >= v.get_type().get_size() {
+                return unsupported("invalid aggregate field");
+            }
+            let index = |i: u32| self.c.i32_type().const_int(i.into(), false);
+            if write != 0 {
+                let input = self.load(scalar)?.into_vector_value();
+                let mut out = v;
+                for i in 0..count {
+                    let x = self.b.build_extract_element(input, index(i), "lane")?;
+                    out =
+                        self.b
+                            .build_insert_element(out, x, index(lane + i * stride), "update")?;
+                }
+                return self.store(vector, out.into());
+            }
+            let indices = (0..count)
+                .map(|i| index(lane + i * stride))
+                .collect::<Vec<_>>();
+            let mask = inkwell::types::VectorType::const_vector(&indices);
+            let result = self.b.build_shuffle_vector(v, v, mask, "part")?;
+            return self.store(scalar, result.into());
+        }
         let i = self.c.i32_type().const_int(lane.into(), false);
         if write != 0 {
             let value = real(self.c, &self.b, self.load(scalar)?)?;
@@ -514,7 +699,24 @@ impl<'c> Function<'c> {
 
     pub fn binary(&self, dst: Address, op: u32, a: Address, b: Address) -> Result<()> {
         let math = crate::math::Math::new(self.c, &self.b, &self.module);
-        let out = math.binary(dst.ty, op, self.load(a)?, self.load(b)?, None)?;
+        let out = if op == 8
+            && crate::math::transform_width(a.ty).is_some()
+            && b.ty
+                == if a.ty == crate::math::TRANSFORM2D {
+                    VECTOR2
+                } else {
+                    VECTOR3
+                } {
+            math.transform(self.load(a)?, self.load(b)?)?
+        } else {
+            if [a.ty, b.ty]
+                .iter()
+                .any(|&t| width(t).is_some() && lanes(t).is_none())
+            {
+                return unsupported("aggregate operator");
+            }
+            math.binary(dst.ty, op, self.load(a)?, self.load(b)?, None)?
+        };
         self.store(dst, out)
     }
 
@@ -569,8 +771,8 @@ impl<'c> Function<'c> {
     // A zero-argument bool method (including a property getter) uses the
     // normal GDScript dispatcher. The bridge returns -1 on a failed call.
     pub fn call_self(&self, dst: Address, name: &str) -> Result<()> {
-        if !self.arrays.is_empty() {
-            return unsupported("callback with borrowed packed storage");
+        if !self.arrays.is_empty() || !self.fields.is_empty() {
+            return unsupported("callback with borrowed storage");
         }
         if dst.ty != BOOL {
             return unsupported("self call requires a bool result");
@@ -626,6 +828,11 @@ impl<'c> Function<'c> {
     }
 
     pub fn return_value(&self, a: Address) -> Result<()> {
+        if self.result == VOID {
+            self.b.build_return(None)?;
+            self.dead();
+            return Ok(());
+        }
         let mut v = self.convert(self.load(a)?, self.result)?;
         if self.result == BOOL {
             v = self
@@ -649,7 +856,7 @@ impl<'c> Function<'c> {
     }
 
     fn emit_return(&self, v: Value<'c>) -> Result<()> {
-        if lanes(self.result).is_some() {
+        if width(self.result).is_some() {
             let out = self
                 .function
                 .unwrap()
@@ -668,10 +875,14 @@ impl<'c> Function<'c> {
     }
 
     fn return_default(&self) -> Result<()> {
-        if self.result == COLOR {
-            return self.emit_return(default_color(self.c).into());
+        if self.result == VOID {
+            self.b.build_return(None)?;
+            return Ok(());
         }
-        self.emit_return(ty(self.c, self.result, lanes(self.result).is_none())?.const_zero())
+        if width(self.result).is_some() {
+            return self.emit_return(initial(self.c, self.result)?);
+        }
+        self.emit_return(ty(self.c, self.result, true)?.const_zero())
     }
 
     pub fn for_list(&mut self, list: Address) -> Result<()> {

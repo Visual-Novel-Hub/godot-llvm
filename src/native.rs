@@ -12,7 +12,7 @@ use inkwell::{
     builder::Builder,
     context::Context,
     module::{Linkage, Module},
-    types::{BasicMetadataTypeEnum, BasicTypeEnum},
+    types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum},
     values::{
         BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue,
         IntValue, PointerValue,
@@ -45,19 +45,20 @@ struct StoredElement<'c> {
 
 // Collect only the innermost loop. A nested loop abandons its parent's
 // candidates, so its effects never have to be summarized for the parent.
-struct LoopLengths<'c> {
+struct LoopInvariants<'c> {
     preheader: BasicBlock<'c>,
-    sites: BTreeMap<(u32, u32), Vec<InstructionValue<'c>>>,
+    sizes: BTreeMap<(u32, u32), Vec<InstructionValue<'c>>>,
+    guards: RefCell<BTreeMap<(u32, u32), Vec<InstructionValue<'c>>>>,
 }
 
 // Prove invariance over the entire loop, including operations before the
 // first size() and after the last. Reject calls and mutations even on other
 // receivers: arrays may alias. Numeric element writes preserve packed length.
-fn preserves_lengths(helper: &str, fixed: &[u32]) -> bool {
+fn preserves_invariants(helper: &str, fixed: &[u32]) -> bool {
     let scalar = |tag| matches!(tag, BOOL | INT | FLOAT);
     match (helper, fixed) {
         ("line" | "truth", _) => true,
-        ("iterate_int" | "range", &[_, _, 0 | INT, 0]) => true,
+        ("iterate_int" | "range", &[_, dst, 0 | INT, 0]) => dst >> 28 == function::LOCAL,
         ("math_binary", &[dst, _, _, _, out, a, b]) => {
             dst >> 28 == function::TEMPORARY && scalar(out) && scalar(a) && scalar(b)
         }
@@ -72,7 +73,45 @@ fn preserves_lengths(helper: &str, fixed: &[u32]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sink {
+    Slot,
+    Branch,
+    Return,
+}
+
+// Keep in sync with binary_reasons in variant.cpp.
+#[repr(u32)]
+enum Miss {
+    Unsupported,
+    ResultType,
+    Destination,
+    Isolated,
+    Temporary,
+    Operand,
+    Field,
+    Packed,
+    Lookup,
+    Arithmetic,
+    Null,
+    Receiver,
+    Output,
+    Return,
+    String,
+}
+
 enum Operation {
+    StringTest {
+        lhs: u32,
+        rhs: u32,
+        op: u32,
+    },
+    NullTest {
+        lhs: u32,
+        rhs: u32,
+        object: u32,
+        op: u32,
+    },
     FieldRead {
         base: u32,
         name: u32,
@@ -150,7 +189,7 @@ impl Expression {
             )
         };
         match &self.op {
-            Operation::FieldRead { .. } => true,
+            Operation::FieldRead { base, .. } => stable(*base),
             Operation::PackedRead { base, .. } => stable(*base) && stable(self.inputs[0].0),
             Operation::Lookup(q) => {
                 // Scalar, String or StringName key, checked by dict_payload.
@@ -173,6 +212,9 @@ fn id(a: Address) -> u32 {
 }
 
 fn binary_type(op: u32, left: u32, right: u32) -> Option<u32> {
+    if matches!(op, 0 | 1 | 20..=22) && left == BOOL && right == BOOL {
+        return Some(BOOL);
+    }
     if op == 8
         && math::transform_width(left).is_some()
         && right
@@ -223,7 +265,9 @@ enum Scope<'c> {
 }
 
 pub struct Native<'c> {
+    pub(crate) declarations: HashMap<u32, crate::TypeInfo>,
     pub profile: std::rc::Rc<profile::Profile>,
+    miss: Option<PointerValue<'c>>,
     pub inline: bool,
     required: [Cell<u32>; 2],
     limits: Option<[u32; 2]>,
@@ -240,7 +284,7 @@ pub struct Native<'c> {
     status: Option<IntValue<'c>>,
     locals: Locals<'c>,
     stored: Option<StoredElement<'c>>,
-    lengths: Option<LoopLengths<'c>>,
+    invariants: Option<LoopInvariants<'c>>,
     // SROA promotes these private cells even across loop backedges.
     // Allocate from the entry block, including uses before a loop's first
     // assignment. Resume enters with all private tags invalid.
@@ -252,6 +296,7 @@ pub struct Native<'c> {
     siblings: Vec<Vec<Expression>>,
     // Source locations are restored in order on the diagnostic path.
     lines: Vec<(usize, u32)>,
+    nil_constant: Option<u32>,
     constants: HashMap<u32, (u32, BasicValueEnum<'c>)>,
     frozen: HashMap<u32, (u32, PointerValue<'c>)>,
     // Only the next operator may consume an anonymous array literal.
@@ -275,7 +320,9 @@ impl<'c> Native<'c> {
         b.build_return(Some(&i.const_all_ones()))?;
         b.position_at_end(first);
         Ok(Self {
+            declarations: HashMap::new(),
             profile: Default::default(),
+            miss: None,
             inline: false,
             required: Default::default(),
             limits: None,
@@ -292,12 +339,13 @@ impl<'c> Native<'c> {
             status: None,
             locals: Locals::new(),
             stored: None,
-            lengths: None,
+            invariants: None,
             private: Default::default(),
             suspension: Vec::new(),
             chain: Vec::new(),
             siblings: Vec::new(),
             lines: Vec::new(),
+            nil_constant: None,
             constants: HashMap::new(),
             frozen: HashMap::new(),
             literal_array: None,
@@ -354,15 +402,28 @@ impl<'c> Native<'c> {
 
     pub fn constant(&mut self, index: u32, tag: u32, bits: u64) {
         let v = match tag {
+            0 => {
+                self.nil_constant = Some(function::CONSTANT << 28 | index);
+                return;
+            }
             INT => self.ctx.i64_type().const_int(bits, false).into(),
             FLOAT => crate::llvm::double(self.ctx, bits).into(),
+            BOOL => self
+                .ctx
+                .bool_type()
+                .const_int(u64::from(bits != 0), false)
+                .into(),
             _ => return,
         };
-        self.constants
-            .insert(function::CONSTANT << 28 | index, (tag, v));
+        self.literal(index, tag, v);
     }
 
-    fn hint(&self, slot: u32, tag: u32) -> u32 {
+    pub fn literal(&mut self, index: u32, tag: u32, value: BasicValueEnum<'c>) {
+        self.constants
+            .insert(function::CONSTANT << 28 | index, (tag, value));
+    }
+
+    fn known_tag(&self, slot: u32, tag: u32) -> u32 {
         if tag != 0 {
             return tag;
         }
@@ -371,9 +432,65 @@ impl<'c> Native<'c> {
         {
             return last.tag;
         }
+        // A missing operand tag can still have a hard declaration. Reused
+        // temporary and local slots are overwritten by the next declaration.
+        if let Some(info) = self.declarations.get(&slot)
+            && info.kind == 1
+            && info.builtin != 0
+        {
+            return info.builtin;
+        }
+        self.constants.get(&slot).map_or(0, |v| v.0)
+    }
+
+    fn hint(&self, slot: u32, tag: u32) -> u32 {
         // Untyped inputs such as delta are speculative. payload() always
         // checks the actual tag before reading an unpacked value.
-        self.constants.get(&slot).map_or(FLOAT, |v| v.0)
+        match self.known_tag(slot, tag) {
+            0 => FLOAT,
+            t => t,
+        }
+    }
+
+    // A vector sum or typed assignment can constrain dict[key] * scale.
+    // Only retype a contiguous dynamic product rooted at a frame value.
+    // The usual payload guards and ordered fallback cover wrong predictions.
+    fn vector_product(&mut self, mut slot: u32, vector: u32) -> bool {
+        let mut start = self.chain.len();
+        while start > 0 {
+            let e = &self.chain[start - 1];
+            if e.dst != slot {
+                break;
+            }
+            if !e.dynamic
+                || e.dst >> 28 != function::TEMPORARY
+                || e.tag != FLOAT
+                || !matches!(e.op, Operation::Binary(8))
+                || e.inputs[0].1 != FLOAT
+                || !matches!(e.inputs[1].1, INT | FLOAT)
+                || e.inputs[0].0 == e.inputs[1].0
+            {
+                return false;
+            }
+            slot = e.inputs[0].0;
+            start -= 1;
+        }
+        if start != 0
+            || self.chain.is_empty()
+            || !self.siblings.is_empty()
+            || self.constants.contains_key(&slot)
+            || self
+                .declarations
+                .get(&slot)
+                .is_some_and(|t| t.kind == 1 && t.builtin != 0)
+        {
+            return false;
+        }
+        for e in &mut self.chain {
+            e.tag = vector;
+            e.inputs[0].1 = vector;
+        }
+        true
     }
 
     pub fn direct(
@@ -385,7 +502,7 @@ impl<'c> Native<'c> {
         script: u32,
         args: &[Address],
     ) -> Result<()> {
-        self.lengths = None;
+        self.invariants = None;
         self.enqueue(
             Expression {
                 dst: id(dst),
@@ -411,7 +528,7 @@ impl<'c> Native<'c> {
         index: u32,
         args: &[Address],
     ) -> Result<()> {
-        if self.lengths.is_some()
+        if self.invariants.is_some()
             && method
             && name == "size"
             && dst.kind == function::TEMPORARY
@@ -419,13 +536,13 @@ impl<'c> Native<'c> {
             && matches!(base.kind, function::PARAMETER | function::LOCAL)
             && matches!(base.ty, 28..=33 | 35..=38)
         {
-            self.flush(false)?;
+            self.flush(Sink::Slot)?;
             self.call("size", &[id(dst), id(*base), index], None)?;
             let site = self.status.unwrap().as_instruction_value().unwrap();
-            self.lengths
+            self.invariants
                 .as_mut()
                 .unwrap()
-                .sites
+                .sizes
                 .entry((id(*base), base.ty))
                 .or_default()
                 .push(site);
@@ -455,7 +572,7 @@ impl<'c> Native<'c> {
             || dst.kind != function::TEMPORARY
             || args.iter().any(|a| !matches!(a.ty, INT | FLOAT))
         {
-            self.lengths = None;
+            self.invariants = None;
         }
         self.enqueue(
             Expression {
@@ -474,8 +591,8 @@ impl<'c> Native<'c> {
     }
 
     pub fn emit(&mut self, helper: &str, fixed: &[u32], operands: Option<&[u32]>) -> Result<()> {
-        if self.lengths.is_some() && !preserves_lengths(helper, fixed) {
-            self.lengths = None;
+        if self.invariants.is_some() && !preserves_invariants(helper, fixed) {
+            self.invariants = None;
         }
         if let Some((array, items)) = self.literal_array.take() {
             if let ("math_binary", &[dst, 24, lhs, rhs, expected, left, right]) = (helper, fixed)
@@ -512,7 +629,7 @@ impl<'c> Native<'c> {
                         .iter()
                         .all(|id| matches!(self.constants.get(id), Some((INT, _)))) =>
             {
-                self.flush(false)?;
+                self.flush(Sink::Slot)?;
                 self.literal_array = Some((fixed.to_vec(), items.to_vec()));
                 Ok(())
             }
@@ -538,11 +655,14 @@ impl<'c> Native<'c> {
                 let write = helper == "field_set";
                 // Only stable receivers can be implicit inputs to sibling trees.
                 if !self.inline
-                    || !matches!(base >> 28, function::LOCAL | function::PARAMETER)
+                    || !matches!(
+                        base >> 28,
+                        function::LOCAL | function::PARAMETER | function::TEMPORARY
+                    )
                     || (!matches!(tag, BOOL | INT | FLOAT) && function::lanes(tag).is_none())
                     || (!write && value >> 28 != function::TEMPORARY)
                 {
-                    self.flush(false)?;
+                    self.flush(Sink::Slot)?;
                     return if write {
                         self.call("set_named", &[base, value, name], None)
                     } else {
@@ -582,7 +702,7 @@ impl<'c> Native<'c> {
                 let write = helper == "packed_set";
                 if !self.inline || tag != element || (!write && value >> 28 != function::TEMPORARY)
                 {
-                    self.flush(false)?;
+                    self.flush(Sink::Slot)?;
                     return if write {
                         self.call("set", &[base, index, value], None)
                     } else {
@@ -643,7 +763,7 @@ impl<'c> Native<'c> {
             ("dict_method", &[dst, base, op @ (1 | 2), name, shape])
                 if self.frozen.contains_key(&base) && dst >> 28 == function::TEMPORARY =>
             {
-                self.flush(false)?;
+                self.flush(Sink::Slot)?;
                 let ids = operands.ok_or_else(|| fatal("missing dictionary key"))?;
                 let key = *ids.first().ok_or_else(|| fatal("missing dictionary key"))?;
                 let tag = if op == 1 { BOOL } else { INT };
@@ -680,6 +800,12 @@ impl<'c> Native<'c> {
                 self.lines.push((self.chain.len(), line));
                 Ok(())
             }
+            ("assign", &[_, src, tag]) if self.inline && function::lanes(tag).is_some() => {
+                // Preserve the converting assignment even on a failed prediction.
+                self.vector_product(src, tag);
+                self.flush(Sink::Slot)?;
+                self.call(helper, fixed, operands)
+            }
             ("typed_assign", &[dst, src, tag]) => {
                 if (matches!(tag, INT | FLOAT) || function::lanes(tag).is_some())
                     && ((self.inline
@@ -704,7 +830,7 @@ impl<'c> Native<'c> {
                         tag,
                     );
                 }
-                self.flush(false)?;
+                self.flush(Sink::Slot)?;
                 self.call("assign", &[dst, src, 0], None)
             }
             ("component", &[dst, src, index, tag, lane])
@@ -722,7 +848,7 @@ impl<'c> Native<'c> {
                 )
             }
             ("component", &[dst, src, index, _, _]) => {
-                self.flush(false)?;
+                self.flush(Sink::Slot)?;
                 self.call("get_named", &[dst, src, index], None)
             }
             ("numeric_cast", &[dst, tag, src, input]) => {
@@ -744,7 +870,7 @@ impl<'c> Native<'c> {
                         tag,
                     )
                 } else {
-                    self.flush(false)?;
+                    self.flush(Sink::Slot)?;
                     self.call("construct", &[dst, tag], Some(&[src]))
                 }
             }
@@ -774,17 +900,17 @@ impl<'c> Native<'c> {
                         tag,
                     )
                 } else {
-                    self.flush(false)?;
+                    self.flush(Sink::Slot)?;
                     self.call("construct", &[dst, tag], operands)
                 }
             }
             ("math_binary", &[dst, op, lhs, rhs, expected, left, right]) => {
-                let mut hints = (self.hint(lhs, left), self.hint(rhs, right));
+                let mut hints = (self.known_tag(lhs, left), self.known_tag(rhs, right));
                 if left == 0 || right == 0 {
                     let site = profile::site(&self.symbol, self.expressions, false);
                     self.expressions += 1;
                     if self.profile.generate {
-                        self.flush(false)?;
+                        self.flush(Sink::Slot)?;
                         self.call("profile_tags", &[site, lhs, rhs], None)?;
                     }
                     if let Some((a, b)) = self.profile.tags(site) {
@@ -796,7 +922,97 @@ impl<'c> Native<'c> {
                         }
                     }
                 }
-                let (l, r) = hints;
+                // A zero type tag alone can also mean Object or Variant.
+                // Only an actual nil literal permits this specialization.
+                let nil = |slot: u32| slot >> 28 == 7 || Some(slot) == self.nil_constant;
+                if self.inline && op <= 1 && (nil(lhs) || nil(rhs)) {
+                    let object = if nil(lhs) { rhs } else { lhs };
+                    self.flush(Sink::Slot)?;
+                    return self.enqueue(
+                        Expression {
+                            dst,
+                            tag: BOOL,
+                            dynamic: expected == 0,
+                            op: Operation::NullTest {
+                                lhs,
+                                rhs,
+                                object,
+                                op,
+                            },
+                            inputs: vec![],
+                        },
+                        expected,
+                    );
+                }
+                let (mut l, mut r) = hints;
+                if self.inline
+                    && (matches!(op, 0 | 1 | 6 | 24) && matches!((l, r), (4, 0 | 4) | (0, 4))
+                        || op == 24 && matches!(l, 0 | 4) && matches!(r, 27 | 28 | 34))
+                {
+                    self.flush(Sink::Slot)?;
+                    if op == 6 {
+                        self.call("string_concat", &[dst, lhs, rhs], None)?;
+                        let done = self.block("concat.end");
+                        let slow = self.block("concat.dynamic");
+                        let ok = self.b.build_int_compare(
+                            IntPredicate::NE,
+                            self.status.take().unwrap(),
+                            self.int(0),
+                            "strings",
+                        )?;
+                        self.b.build_conditional_branch(ok, done, slow)?;
+                        self.at(slow);
+                        self.mark_miss(Miss::String)?;
+                        self.call("binary", &[dst, op, lhs, rhs], None)?;
+                        self.jump(done)?;
+                        self.at(done);
+                        self.status = None;
+                        return Ok(());
+                    }
+                    return self.enqueue(
+                        Expression {
+                            dst,
+                            tag: BOOL,
+                            dynamic: expected == 0,
+                            op: Operation::StringTest { lhs, rhs, op },
+                            inputs: vec![],
+                        },
+                        expected,
+                    );
+                }
+                if self.inline && matches!(op, 6 | 7) {
+                    if left == 0
+                        && l == FLOAT
+                        && function::lanes(r).is_some()
+                        && self.vector_product(lhs, r)
+                    {
+                        l = r;
+                    } else if right == 0
+                        && r == FLOAT
+                        && function::lanes(l).is_some()
+                        && self.vector_product(rhs, l)
+                    {
+                        r = l;
+                    }
+                }
+                // Match lowering compares typeof results held in untyped
+                // temporaries. Bitwise and boolean operators also constrain
+                // their operands. These predictions still require tag guards.
+                let predict = |other| match op {
+                    0 | 1 if other == 0 => INT,
+                    0..=7 if other == INT => INT,
+                    0 | 1 if other == BOOL => BOOL,
+                    12 | 14..=18 => INT,
+                    20..=22 => BOOL,
+                    6..=8 if function::lanes(other).is_some() => other,
+                    _ => FLOAT,
+                };
+                if l == 0 {
+                    l = predict(r);
+                }
+                if r == 0 {
+                    r = predict(l);
+                }
                 let tag = binary_type(op, l, r).unwrap_or(0);
                 self.enqueue(
                     Expression {
@@ -830,15 +1046,29 @@ impl<'c> Native<'c> {
                     expected,
                 )
             }
+            ("result", &[src, 0])
+                if self.inline
+                    && src >> 28 == function::TEMPORARY
+                    && self.chain.last().is_some_and(|e| {
+                        e.dst == src
+                            && !e.dynamic
+                            && self
+                                .declarations
+                                .get(&u32::MAX)
+                                .is_some_and(|ty| ty.kind == 1 && ty.builtin == e.tag)
+                    }) =>
+            {
+                self.flush(Sink::Return)
+            }
             ("truth", &[src])
                 if self.chain.last().is_some_and(|e| {
                     e.dst == src && e.tag == BOOL && src >> 28 == function::TEMPORARY
                 }) =>
             {
-                self.flush(true)
+                self.flush(Sink::Branch)
             }
             _ => {
-                self.flush(false)?;
+                self.flush(Sink::Slot)?;
                 self.call(helper, fixed, operands)
             }
         }
@@ -848,8 +1078,15 @@ impl<'c> Native<'c> {
         let eligible =
             e.tag != 0 && (expected == 0 || expected == e.tag) && matches!(e.dst >> 28, 2 | 4..=6);
         if self.literal_array.is_some() || !eligible {
-            self.flush(false)?;
+            self.flush(Sink::Slot)?;
             if !eligible {
+                self.mark_miss(if e.tag == 0 {
+                    Miss::Unsupported
+                } else if expected != 0 && expected != e.tag {
+                    Miss::ResultType
+                } else {
+                    Miss::Destination
+                })?;
                 return self.fallback(&e);
             }
         } else if let Some(prev) = self.chain.last() {
@@ -864,7 +1101,7 @@ impl<'c> Native<'c> {
                 {
                     self.siblings.push(std::mem::take(&mut self.chain));
                 } else {
-                    self.flush(false)?;
+                    self.flush(Sink::Slot)?;
                 }
             } else {
                 while let Some(left) = self.siblings.last()
@@ -885,15 +1122,35 @@ impl<'c> Native<'c> {
                     e.dst == slot || e.inputs.iter().any(|arg| arg.0 == slot)
                 }))
         {
-            self.flush(false)?;
+            self.flush(Sink::Slot)?;
         }
         let local = matches!(e.op, Operation::Assign)
             && e.dst >> 28 == function::LOCAL
             && self.chain.len() < 24;
-        let commit = e.dst >> 28 != function::TEMPORARY && !local;
+        let commit = matches!(e.op, Operation::FieldWrite { .. })
+            || e.dst >> 28 != function::TEMPORARY && !local;
         self.chain.push(e);
         if commit {
-            self.flush(false)?;
+            self.flush(Sink::Slot)?;
+        }
+        Ok(())
+    }
+
+    // The failed guard can belong to a different operation in the same
+    // chain. Keep its reason through ordered replay. SROA promotes this
+    // per-invocation slot to SSA, including at the shared slow block.
+    fn mark_miss(&mut self, reason: Miss) -> Result<()> {
+        if self.profile.binary {
+            let slot = if let Some(slot) = self.miss {
+                slot
+            } else {
+                let init = self.ctx.create_builder();
+                init.position_at_end(self.fun.get_first_basic_block().unwrap());
+                let slot = init.build_alloca(self.ctx.i32_type(), "binary.reason")?;
+                self.miss = Some(slot);
+                slot
+            };
+            self.b.build_store(slot, self.int(reason as u32))?;
         }
         Ok(())
     }
@@ -901,6 +1158,9 @@ impl<'c> Native<'c> {
     fn fallback(&mut self, e: &Expression) -> Result<()> {
         let ids = e.inputs.iter().map(|i| i.0).collect::<Vec<_>>();
         match &e.op {
+            Operation::NullTest { lhs, rhs, op, .. } | Operation::StringTest { lhs, rhs, op } => {
+                self.call("binary", &[e.dst, *op, *lhs, *rhs], None)
+            }
             Operation::FieldRead { base, name, .. } => {
                 self.call("get_named", &[e.dst, *base, *name], None)
             }
@@ -1053,6 +1313,18 @@ impl<'c> Native<'c> {
             .try_as_basic_value()
             .unwrap_basic()
             .into_pointer_value();
+        if !output
+            && id >> 28 == function::PARAMETER
+            && matches!(tag, BOOL | INT | FLOAT)
+            && let Some(invariants) = &self.invariants
+        {
+            invariants
+                .guards
+                .borrow_mut()
+                .entry((id, tag))
+                .or_default()
+                .push(ptr.as_instruction_value().unwrap());
+        }
         let ok = self.b.build_is_not_null(ptr, "typed")?;
         let next = self.block("typed");
         self.b.build_conditional_branch(ok, next, slow)?;
@@ -1147,6 +1419,28 @@ impl<'c> Native<'c> {
     }
 
     // Borrow one numeric payload for an immediate load or final store only.
+    fn frame_query(
+        &self,
+        name: &str,
+        args: &[u32],
+        ty: BasicTypeEnum<'c>,
+    ) -> Result<BasicValueEnum<'c>> {
+        let p = self.ctx.ptr_type(Default::default());
+        let mut types = vec![p.into()];
+        types.resize(args.len() + 1, self.ctx.i32_type().into());
+        let fun = crate::llvm::function(&self.module, name, ty.fn_type(&types, false))?;
+        let mut values = vec![self.fun.get_first_param().unwrap().into()];
+        values.extend(
+            args.iter()
+                .map(|&v| BasicMetadataValueEnum::from(self.int(v))),
+        );
+        Ok(self
+            .b
+            .build_call(fun, &values, "query")?
+            .try_as_basic_value()
+            .unwrap_basic())
+    }
+
     fn field_payload(
         &self,
         base: u32,
@@ -1418,39 +1712,37 @@ impl<'c> Native<'c> {
         Ok(())
     }
 
-    fn flush(&mut self, branch: bool) -> Result<()> {
+    fn flush(&mut self, sink: Sink) -> Result<()> {
         for left in std::mem::take(&mut self.siblings) {
-            self.lower_chain(left, Vec::new(), false)?;
+            self.lower_chain(left, Vec::new(), Sink::Slot)?;
         }
         if let Some((array, items)) = self.literal_array.take() {
             self.call("container", &array, Some(&items))?;
         }
         let chain = std::mem::take(&mut self.chain);
         let lines = std::mem::take(&mut self.lines);
-        self.lower_chain(chain, lines, branch)
+        self.lower_chain(chain, lines, sink)
     }
 
     fn lower_chain(
         &mut self,
         chain: Vec<Expression>,
         lines: Vec<(usize, u32)>,
-        branch: bool,
+        sink: Sink,
     ) -> Result<()> {
+        let branch = sink == Sink::Branch;
         let Some(last) = chain.last() else {
             return Ok(());
         };
-        // Isolated cheap operators cost less as a single runtime call.
+        // An isolated binary expression can consume a dynamic dictionary
+        // value through the same guarded loads as a longer chain.
         if chain.len() == 1
-            && !branch
+            && sink == Sink::Slot
+            && (!self.inline || last.dynamic && !matches!(last.op, Operation::Binary(_)))
             && matches!(last.op, Operation::NumericCast | Operation::Unary(_) | Operation::Binary(0..=8 | 16..=18))
             && math::transform_width(last.inputs[0].1).is_none()
-            && !(self.inline
-                && matches!(last.op, Operation::Binary(0..=5))
-                && last
-                    .inputs
-                    .iter()
-                    .any(|(slot, _)| self.constants.contains_key(slot)))
         {
+            self.mark_miss(Miss::Isolated)?;
             return self.fallback(last);
         }
         let stored = self
@@ -1465,7 +1757,9 @@ impl<'c> Native<'c> {
         // A read-modify-write with a stable index needs one bounds check and
         // one writable view. Never borrow across a callback or another access.
         let mut writable = None;
+        let mut field_output = None;
         for (i, e) in chain.iter().enumerate() {
+            self.mark_miss(Miss::Temporary)?;
             if matches!(e.op, Operation::Assign) && i + 1 < chain.len() {
                 // Deferred writes may only target scalar or vector locals.
                 // Preflight them before modifying any externally visible slot.
@@ -1483,6 +1777,7 @@ impl<'c> Native<'c> {
             if let Operation::Direct { base, script, .. } = &e.op
                 && *script != u32::MAX
             {
+                self.mark_miss(Miss::Receiver)?;
                 self.call("exact_script", &[*base, *script], None)?;
                 let checked = self.block("receiver");
                 self.test(checked, slow)?;
@@ -1493,6 +1788,7 @@ impl<'c> Native<'c> {
                 && let Some(prev) = &stored
                 && (base, e.inputs[0].0, packed) == (prev.base, prev.index, prev.packed)
             {
+                self.mark_miss(Miss::Packed)?;
                 let valid = self.block("packed.forward");
                 self.b.build_conditional_branch(prev.valid, valid, slow)?;
                 self.at(valid);
@@ -1505,16 +1801,80 @@ impl<'c> Native<'c> {
                 let v = if let Some(&v) = values.get(&key) {
                     v
                 } else {
+                    self.mark_miss(Miss::Operand)?;
                     let v = self.read(slot, tag, slow)?;
                     values.insert(key, v);
                     v
                 };
                 args.push(v);
             }
+            self.mark_miss(match e.op {
+                Operation::NullTest { .. } => Miss::Null,
+                Operation::StringTest { .. } => Miss::String,
+                Operation::FieldRead { .. } => Miss::Field,
+                Operation::PackedRead { .. } | Operation::PackedWrite { .. } => Miss::Packed,
+                Operation::Lookup(_) => Miss::Lookup,
+                _ => Miss::Arithmetic,
+            })?;
             let math = math::Math::new(self.ctx, &self.b, &self.module);
             let out = match &e.op {
+                Operation::StringTest { lhs, rhs, op } => {
+                    self.publish(*lhs)?;
+                    self.publish(*rhs)?;
+                    let result = self
+                        .frame_query(
+                            "godot_llvm_rt_string_test",
+                            &[*op, *lhs, *rhs],
+                            self.ctx.i32_type().into(),
+                        )?
+                        .into_int_value();
+                    let ok = self.b.build_int_compare(
+                        IntPredicate::SGE,
+                        result,
+                        self.int(0),
+                        "strings",
+                    )?;
+                    let next = self.block("string.test");
+                    self.b.build_conditional_branch(ok, next, slow)?;
+                    self.at(next);
+                    self.b
+                        .build_int_compare(IntPredicate::NE, result, self.int(0), "matched")?
+                        .into()
+                }
+                Operation::NullTest { object, op, .. } => {
+                    self.publish(*object)?;
+                    let status = self
+                        .frame_query(
+                            "godot_llvm_rt_is_null",
+                            &[*object],
+                            self.ctx.i32_type().into(),
+                        )?
+                        .into_int_value();
+                    let ok = self.b.build_int_compare(
+                        IntPredicate::SGE,
+                        status,
+                        self.int(0),
+                        "object.or.nil",
+                    )?;
+                    let next = self.block("null.test");
+                    self.b.build_conditional_branch(ok, next, slow)?;
+                    self.at(next);
+                    self.b
+                        .build_int_compare(IntPredicate::NE, status, self.int(*op), "is.null")?
+                        .into()
+                }
                 Operation::FieldRead { base, name, script } => {
                     let ptr = self.field_payload(*base, *name, *script, e.tag, slow)?;
+                    // Reuse a checked field for read-modify-write only
+                    // across pure, callback-free arithmetic and plain reads.
+                    if let Operation::FieldWrite { name: n, script: s } = last.op
+                        && (last.dst, n, s, last.tag) == (*base, *name, *script, e.tag)
+                        && chain[i + 1..chain.len() - 1].iter().all(|op| {
+                            op.pure_temp() || matches!(op.op, Operation::FieldRead { .. })
+                        })
+                    {
+                        field_output = Some(ptr);
+                    }
                     self.load_numeric(ptr, e.tag)?
                 }
                 Operation::PackedRead { base, packed } => {
@@ -1638,9 +1998,31 @@ impl<'c> Native<'c> {
                 "predicate",
             )?)
         } else {
-            let out = if let Operation::FieldWrite { name, script } = last.op {
-                self.field_payload(last.dst, name, script, last.tag, slow)?
+            let out = if sink == Sink::Return {
+                // Skipping the source slot must never postpone a destructor.
+                self.mark_miss(Miss::Temporary)?;
+                self.payload(last.dst, last.tag | 0x100, slow, false)?;
+                self.mark_miss(Miss::Return)?;
+                let ptr = self
+                    .frame_query(
+                        "godot_llvm_rt_result_payload",
+                        &[last.tag],
+                        self.ctx.ptr_type(Default::default()).into(),
+                    )?
+                    .into_pointer_value();
+                let valid = self.b.build_is_not_null(ptr, "result.valid")?;
+                let next = self.block("return.value");
+                self.b.build_conditional_branch(valid, next, slow)?;
+                self.at(next);
+                ptr
+            } else if let Operation::FieldWrite { name, script } = last.op {
+                self.mark_miss(Miss::Field)?;
+                match field_output {
+                    Some(ptr) => ptr,
+                    None => self.field_payload(last.dst, name, script, last.tag, slow)?,
+                }
             } else {
+                self.mark_miss(Miss::Output)?;
                 self.payload(last.dst, last.tag, slow, true)?
             };
             if last.tag == BOOL {
@@ -1671,7 +2053,7 @@ impl<'c> Native<'c> {
         self.jump(done)?;
         self.at(slow);
         let mut before = std::mem::take(&mut self.locals);
-        if !branch {
+        if sink == Sink::Slot {
             self.alternatives(&chain, done)?;
         }
         let mut locations = lines.into_iter().peekable();
@@ -1686,6 +2068,8 @@ impl<'c> Native<'c> {
         }
         if branch {
             self.call("truth", &[last.dst], None)?;
+        } else if sink == Sink::Return {
+            self.call("result", &[last.dst, 0], None)?;
         }
         let slow_block = self.b.get_insert_block().unwrap();
         self.jump(done)?;
@@ -1821,6 +2205,21 @@ impl<'c> Native<'c> {
                 .iter()
                 .map(|&v| BasicMetadataValueEnum::from(self.int(v))),
         );
+        let helper = if self.profile.binary && helper == "binary" {
+            let slot = self
+                .miss
+                .ok_or_else(|| fatal("missing binary fallback reason"))?;
+            args.push(self.int(self.profile.binary_site()?).into());
+            args.push(
+                self.b
+                    .build_load(self.ctx.i32_type(), slot, "reason")?
+                    .into_int_value()
+                    .into(),
+            );
+            "profile_binary"
+        } else {
+            helper
+        };
         if let Some(ids) = operands {
             let ptr = if ids.is_empty() {
                 self.ctx.ptr_type(Default::default()).const_null()
@@ -1884,7 +2283,7 @@ impl<'c> Native<'c> {
         arms: u32,
         fallback: u32,
     ) -> Result<()> {
-        self.flush(false)?;
+        self.flush(Sink::Slot)?;
         self.locals.clear();
         let exit = self.block("match.end");
         let blocks: Vec<_> = (0..arms).map(|_| self.block("case")).collect();
@@ -1993,12 +2392,27 @@ impl<'c> Native<'c> {
         Ok(())
     }
 
-    fn hoist_lengths(&mut self) -> Result<()> {
-        let Some(lengths) = self.lengths.take().filter(|l| !l.sites.is_empty()) else {
+    fn hoist_invariants(&mut self) -> Result<()> {
+        let Some(invariants) = self.invariants.take() else {
             return Ok(());
         };
         let init = self.ctx.create_builder();
-        init.position_before(&lengths.preheader.get_terminator().unwrap());
+        init.position_before(&invariants.preheader.get_terminator().unwrap());
+        // Parameter slots are disjoint from locals and cannot be rebound in
+        // this loop. Move only the non-throwing tag probe. A mismatched tag
+        // still selects the original fallback at the point of use.
+        for sites in invariants.guards.into_inner().into_values() {
+            let (first, rest) = sites.split_first().unwrap();
+            first.remove_from_basic_block();
+            init.insert_instruction(first, Some("loop.parameter"));
+            for site in rest {
+                site.replace_all_uses_with(first);
+                site.erase_from_basic_block();
+            }
+        }
+        if invariants.sizes.is_empty() {
+            return Ok(());
+        }
         let ptr = self.ctx.ptr_type(Default::default());
         let i = self.ctx.i32_type();
         let ty = self
@@ -2006,7 +2420,7 @@ impl<'c> Native<'c> {
             .i64_type()
             .fn_type(&[ptr.into(), i.into(), i.into()], false);
         let length = crate::llvm::function(&self.module, "godot_llvm_inline_length", ty)?;
-        for ((base, tag), sites) in lengths.sites {
+        for ((base, tag), sites) in invariants.sizes {
             let args = [
                 self.base(base).unwrap().into(),
                 self.int(base).into(),
@@ -2026,11 +2440,12 @@ impl<'c> Native<'c> {
     }
 
     pub fn control(&mut self, action: &str, dst: u32) -> Result<()> {
-        self.flush(false)?;
+        self.flush(Sink::Slot)?;
         if self.inline && matches!(action, "for" | "loop") {
-            self.lengths = Some(LoopLengths {
+            self.invariants = Some(LoopInvariants {
                 preheader: self.b.get_insert_block().unwrap(),
-                sites: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                guards: RefCell::default(),
             });
         }
         if !matches!(action, "if" | "unless" | "else" | "endif") {
@@ -2142,7 +2557,7 @@ impl<'c> Native<'c> {
                 let Some(Scope::Loop(check, exit)) = self.scopes.pop() else {
                     return Err(bad());
                 };
-                self.hoist_lengths()?;
+                self.hoist_invariants()?;
                 self.jump(check)?;
                 self.at(exit);
             }
@@ -2213,7 +2628,7 @@ impl<'c> Native<'c> {
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
-        self.flush(false)?;
+        self.flush(Sink::Slot)?;
         if !self.scopes.is_empty() {
             return Err(fatal("unclosed native control flow"));
         }
