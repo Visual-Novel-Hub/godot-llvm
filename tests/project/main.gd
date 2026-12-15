@@ -39,6 +39,16 @@ func tint_color(c: Color, v: Vector3) -> Color:
 class HookedCard extends Control:
 	var writes := 0
 	var reads := 0
+	var inferred := 0
+	var elapsed := 0.125
+	var point := Vector2(1.0, -0.5)
+	var velocity := Vector2(2.0, 0.25)
+	var enabled := true
+	var adjusted: int:
+		get:
+			return inferred + 3
+		set(value):
+			inferred = value * 2
 
 	func _set(property: StringName, _value: Variant) -> bool:
 		if property == &"visible":
@@ -100,7 +110,22 @@ func packed_updates(colors: PackedColorArray, goal: Color, n: int) -> Array:
 	card.rotation = 0.25
 	card.z_index = 5
 	result.append([card.visible, card.modulate, card.position, card.scale, card.rotation, card.z_index, card.writes, card.reads])
+	var receiver: Variant = card
+	result.append([receiver == null, receiver != null, null == receiver, null != receiver])
+	# Same name as Globals.inferred, but plain storage instead of a getter.
+	for i in 3:
+		receiver.inferred = i
+		result.append(receiver.inferred)
+		card.elapsed += 0.25
+		card.point += card.velocity * card.elapsed
+		card.enabled = !card.enabled
+		card.adjusted += card.inferred
+		result.append([card.point, card.elapsed, card.enabled, card.inferred, card.adjusted])
+	var weights: Dictionary[String, float] = {"a": 0.75, "b": -2.0}
+	var samples := PackedFloat32Array([0.25, 1.5])
+	result.append(weights["a"] * samples[0] + weights["b"] * samples[1])
 	card.free()
+	result.append([receiver == null, receiver != null, null == receiver, null != receiver])
 	var label := Label.new()
 	var material := ShaderMaterial.new()
 	label.material = material

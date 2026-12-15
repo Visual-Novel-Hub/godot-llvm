@@ -39,7 +39,11 @@ static func run_initializers(parent: Node) -> bool:
 		var ordered := child.history == ["parent", "child", "init", "parent_ready", "child_ready", "ready"]
 		var ready_ok := child.first == 4 and child.last == 5 and child.anchor == marker
 		var shared := child.snapshot == 42 and child.values["number"] == i + 1
+		# A statically known parent can hold a different runtime class.
+		var as_parent: Parent = child
+		as_parent.first += child.sequence
+		var inherited := as_parent.first == 6 and child.first == 6
 		child.free()
-		if not (before and ordered and ready_ok and shared):
+		if not (before and ordered and ready_ok and shared and inherited):
 			return false
 	return true

@@ -1,0 +1,76 @@
+--- a/modules/gdscript/gdscript.cpp
++++ b/modules/gdscript/gdscript.cpp
+@@ -1559,10 +1559,52 @@
+ //         INSTANCE         //
+ //////////////////////////////
+ 
++#ifdef GODOT_LLVM_STRICT
++// Linked scripts cannot reload. Their member table keeps the interned key
++// alive for the lifetime of the script ID. Never cache instance storage.
++struct AOTPlainMember {
++	ObjectID script_id;
++	const void *key = nullptr;
++	int index = -1;
++	Variant::Type type = Variant::NIL;
++
++	static _FORCE_INLINE_ AOTPlainMember &slot(const StringName &p_name) {
++		static thread_local AOTPlainMember cache[128];
++		return cache[p_name.hash() % 128];
++	}
++
++	_FORCE_INLINE_ bool matches(ObjectID p_script, const StringName &p_name) const {
++		return script_id == p_script && key == p_name.data_unique_pointer();
++	}
++
++	template <typename Member>
++	_FORCE_INLINE_ void remember(ObjectID p_script, const StringName &p_name, const Member &p_member) {
++		if (p_member.getter || p_member.setter || p_member.data_type.kind != GDScriptDataType::BUILTIN) {
++			return;
++		}
++		const Variant::Type tag = p_member.data_type.builtin_type;
++		if (tag == Variant::FLOAT || tag == Variant::VECTOR2 || tag == Variant::BOOL || tag == Variant::INT) {
++			*this = { p_script, p_name.data_unique_pointer(), p_member.index, tag };
++		}
++	}
++};
++#endif
++
+ bool GDScriptInstance::set(const StringName &p_name, const Variant &p_value) {
++#ifdef GODOT_LLVM_STRICT
++	AOTPlainMember &cached = AOTPlainMember::slot(p_name);
++	const ObjectID script_id = script->get_instance_id();
++	if (cached.matches(script_id, p_name) && cached.type == p_value.get_type() && uint32_t(cached.index) < members.size()) {
++		members[cached.index] = p_value;
++		return true;
++	}
++#endif
+ 	{
+ 		HashMap<StringName, GDScript::MemberInfo>::Iterator E = script->member_indices.find(p_name);
+ 		if (E) {
++#ifdef GODOT_LLVM_STRICT
++			cached.remember(script_id, p_name, E->value);
++#endif
+ 			const GDScript::MemberInfo *member = &E->value;
+ 			Variant tmp;
+ 			const Variant *value = &p_value;
+@@ -1637,9 +1679,20 @@
+ }
+ 
+ bool GDScriptInstance::get(const StringName &p_name, Variant &r_ret) const {
++#ifdef GODOT_LLVM_STRICT
++	AOTPlainMember &cached = AOTPlainMember::slot(p_name);
++	const ObjectID script_id = script->get_instance_id();
++	if (cached.matches(script_id, p_name) && uint32_t(cached.index) < members.size()) {
++		r_ret = members[cached.index];
++		return true;
++	}
++#endif
+ 	{
+ 		HashMap<StringName, GDScript::MemberInfo>::ConstIterator E = script->member_indices.find(p_name);
+ 		if (E) {
++#ifdef GODOT_LLVM_STRICT
++			cached.remember(script_id, p_name, E->value);
++#endif
+ 			if (likely(script->valid) && E->value.getter) {
+ 				Callable::CallError err;
+ 				const Variant ret = const_cast<GDScriptInstance *>(this)->callp(E->value.getter, nullptr, 0, err);

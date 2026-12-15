@@ -111,6 +111,41 @@ static inline void set_integer(Byte *slot, Integer n) {
 	__builtin_memcpy(slot + 8, &n, sizeof(n));
 }
 
+extern "C" const void *godot_llvm_packed_data(const void *, Integer *);
+extern "C" const void *godot_llvm_array_data(const void *, Integer *, Integer *);
+extern "C" int godot_llvm_rt_call(void *, Id, Id, Id, const Id *, Id);
+
+// A preheader may run even when the size expression is never reached.
+// Only inspect a matching builtin. Discard the borrowed pointer immediately:
+// element writes can detach a packed buffer without changing its length.
+FRAME_OP Integer godot_llvm_inline_length(const Byte *stack, Id base, Id tag) {
+	if (!stack) {
+		return -1;
+	}
+	const Byte *slot = stack + 24ull * (base & 0x0fffffffu);
+	if (type(slot) != tag) {
+		return -1;
+	}
+	Integer count, stride;
+	if (tag == 28) {
+		godot_llvm_array_data(slot, &count, &stride);
+	} else {
+		godot_llvm_packed_data(slot, &count);
+	}
+	return count;
+}
+
+FRAME_OP int godot_llvm_inline_size(void *frame, Byte *temps, Integer count, Id dst, Id base, Id method) {
+	if (temps && count >= 0) {
+		Byte *slot = temps + 24ull * (dst & 0x0fffffffu);
+		if (type(slot) == 0 || type(slot) == 2) {
+			set_integer(slot, count);
+			return 0;
+		}
+	}
+	return godot_llvm_rt_call(frame, dst, base, method, nullptr, 0);
+}
+
 // Keep the counter separate from the user variable. Both slots must be
 // safe to overwrite before advancing, since the fallback retries this step.
 FRAME_OP int godot_llvm_inline_iterate(void *frame, Byte *stack, Id base, Id dst, Id expected, Id first) {

@@ -151,6 +151,12 @@ struct LinkInputs {
 
 	Error write(const AotTarget &target, const String &digest) {
 		String source = declarations + vformat("static_assert(sizeof(real_t) == %d, \"Editor and export template precision must match.\");\n", int(sizeof(real_t)));
+		// Older ABI 17 templates can still execute the original named accesses.
+		if (target.strict && !target.debug) {
+			source += "#ifndef GODOT_LLVM_HAS_FIELD_PAYLOAD\n"
+					  "extern \"C\" void *godot_llvm_rt_field_payload(void *, uint32_t, uint32_t, uint32_t, uint32_t) { return nullptr; }\n"
+					  "#endif\n";
+		}
 		source += "namespace GodotLLVM {\nstatic const Entry methods[] = {\n" + entries;
 		source += "\t{nullptr, nullptr}\n";
 		source += "};\nstatic const char *const linked_names[] = {\n";
@@ -245,6 +251,7 @@ Error compile_project(const AotTarget &target, String &digest) {
 		ScriptExport unit{ inputs.names, out, path, "godot_llvm_fn_" + id + "_", 0, {}, &targets };
 		unit.metadata = &inputs.metadata;
 		unit.full_bytecode = target.full_bytecode;
+		unit.direct_fields = target.strict && !target.debug;
 		err = unit.run(script.ptr(), target.debug);
 		ERR_FAIL_COND_V_MSG(err != OK, err, path);
 		ERR_FAIL_COND_V_MSG(target.strict && !unit.fallback.is_empty(), ERR_COMPILATION_FAILED, "godot-llvm strict: no native body for " + unit.fallback);

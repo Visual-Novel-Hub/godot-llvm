@@ -424,6 +424,32 @@ func check_motion(n: float) -> bool:
 	return ok and material.get_shader_parameter(&"strength") == n + 1.
 
 func check_specializations(n: int) -> bool:
+	var samples := PackedFloat32Array([1.0, 2.0])
+	var original := samples.duplicate()
+	var count := 0
+	for i in n:
+		if i >= samples.size():
+			break
+		samples[i] += 1.0
+		count += samples.size()
+	if count != 4 or samples[-1] != 3.0 or original[-1] != 2.0:
+		return false
+	# Mutating another reference changes the next iteration's length.
+	var alias := samples
+	count = 0
+	for i in 3:
+		count += samples.size()
+		alias.append(0.0)
+	if count != 9:
+		return false
+	var items: Array[int] = [1, 2]
+	var same := items
+	count = 0
+	while count < items.size():
+		count += 1
+		same.pop_back()
+	if count != 1:
+		return false
 	if not literal_contains(-5) or literal_contains(8) or literal_contains("9"):
 		return false
 	if not literal_contains(9223372036854775807) or n not in [3, 5, 7]:
@@ -648,6 +674,11 @@ func check_dictionaries() -> bool:
 	if order != 42:
 		return false
 	var mixed: Dictionary[String, Variant] = {"n": null}
+	for value: Variant in [3, 0.25, Vector2.LEFT, Color.RED, [42], "text", null]:
+		mixed["n"] = value
+		var actual: Variant = mixed["n"]
+		if typeof(actual) != typeof(value) or actual != value:
+			return false
 	return mixed.has("n") and mixed.get("n", 7) == null and mixed.get("x", 7) == 7
 
 func dictionary_error(mode: String) -> int:

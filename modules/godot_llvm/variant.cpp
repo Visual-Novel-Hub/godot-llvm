@@ -474,6 +474,17 @@ static int32_t evaluate(Frame *f, Id dst, Variant::Operator op, const Variant &l
 		}
 	} else {
 		switch (lhs.get_type()) {
+			case Variant::OBJECT:
+			case Variant::NIL:
+				if ((op == Variant::OP_EQUAL || op == Variant::OP_NOT_EQUAL) &&
+						((lhs.get_type() == Variant::OBJECT && rhs.get_type() == Variant::NIL) ||
+								(lhs.get_type() == Variant::NIL && rhs.get_type() == Variant::OBJECT))) {
+					// Godot also compares a freed Object equal to null.
+					const Variant &object = lhs.get_type() == Variant::OBJECT ? lhs : rhs;
+					const bool is_null = object.get_validated_object() == nullptr;
+					return store_inline(f, dst, op == Variant::OP_EQUAL ? is_null : !is_null);
+				}
+				break;
 			case Variant::VECTOR2: return vector_op<Vector2>(f, dst, op, lhs, rhs);
 			case Variant::VECTOR3: return vector_op<Vector3>(f, dst, op, lhs, rhs);
 			case Variant::VECTOR4: return vector_op<Vector4>(f, dst, op, lhs, rhs);
@@ -735,7 +746,7 @@ extern "C" int32_t godot_llvm_rt_dict_get(Frame *f, Id dst, Id base, Id index, I
 	}
 	const Dictionary &map = *VariantInternal::get_dictionary(&v);
 	if (const Variant *value = map.getptr(key)) {
-		return store_item(f, dst, *value, shape);
+		return store_element(f, dst, *value);
 	}
 #ifdef DEBUG_ENABLED
 	if (shape & 0x10000u) {
@@ -1092,6 +1103,45 @@ static const Resolved *site_for(Id &name) {
 	name = r.name;
 	return &r;
 }
+
+#ifdef GODOT_LLVM_STRICT
+// The linked script owns an immutable member table. Cache only the checked
+// offset, and obtain fresh instance storage for each access.
+extern "C" void *godot_llvm_rt_field_payload(Frame *f, Id base, Id name, Id expected, Id tag) {
+	const Variant &receiver = slot(f, base);
+	if (receiver.get_type() != Variant::OBJECT || (tag > Variant::FLOAT && sizeof(real_t) != 4)) {
+		return nullptr;
+	}
+	Object *object = receiver.get_validated_object();
+	ScriptInstance *instance = object ? object->get_script_instance() : nullptr;
+	if (!instance || instance->is_placeholder() || instance->get_language() != GDScriptLanguage::get_singleton()) {
+		return nullptr;
+	}
+	auto *script = static_cast<GDScript *>(instance->get_script());
+	if (!script || !script->is_script_valid()) {
+		return nullptr;
+	}
+	struct Field {
+		ObjectID owner;
+		Id name, expected, tag, index;
+	};
+	static thread_local Field cache[128] = {};
+	Field &hit = cache[(expected * 31 + name) % std::size(cache)];
+	if (hit.owner != script->get_instance_id() || hit.name != name || hit.expected != expected || hit.tag != tag) {
+		if (script->get_fully_qualified_name() != names[expected].string()) {
+			return nullptr;
+		}
+		const auto *member = script->debug_get_member_indices().getptr(names[name]);
+		if (!member || member->getter || member->setter || member->data_type.kind != GDScriptDataType::BUILTIN ||
+				uint32_t(member->data_type.builtin_type) != tag) {
+			return nullptr;
+		}
+		hit = { script->get_instance_id(), name, expected, tag, uint32_t(member->index) };
+	}
+	Variant *value = static_cast<GDScriptInstance *>(instance)->aot_member_slot(hit.index);
+	return value && uint32_t(value->get_type()) == tag ? math_payload(*value, tag) : nullptr;
+}
+#endif
 
 extern "C" int32_t godot_llvm_rt_get_named(Frame *f, Id dst, Id base, Id name) {
 	const Variant &v = slot(f, base);

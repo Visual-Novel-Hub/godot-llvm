@@ -1,0 +1,14 @@
+--- a/modules/gdscript/gdscript.h
++++ b/modules/gdscript/gdscript.h
+@@ -364,6 +364,11 @@
+ 	void _call_implicit_ready_recursively(GDScript *p_script);
+ 
+ public:
++	// Only the linked runtime may borrow a slot, after validating its
++	// script and member declaration. Never keep it past a callback.
++	_FORCE_INLINE_ Variant *aot_member_slot(uint32_t p_index) {
++		return p_index < members.size() ? &members[p_index] : nullptr;
++	}
+ 	bool aot_owns_members(uint64_t p_epoch, const Variant *p_members) const {
+ 		return aot_storage_epoch <= p_epoch && members.ptr() == p_members;
+ 	}

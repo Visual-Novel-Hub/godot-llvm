@@ -13,7 +13,10 @@ use inkwell::{
     context::Context,
     module::{Linkage, Module},
     types::{BasicMetadataTypeEnum, BasicTypeEnum},
-    values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue},
+    values::{
+        BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, InstructionValue,
+        IntValue, PointerValue,
+    },
 };
 
 use std::{
@@ -40,7 +43,45 @@ struct StoredElement<'c> {
     valid: IntValue<'c>,
 }
 
+// Collect only the innermost loop. A nested loop abandons its parent's
+// candidates, so its effects never have to be summarized for the parent.
+struct LoopLengths<'c> {
+    preheader: BasicBlock<'c>,
+    sites: BTreeMap<(u32, u32), Vec<InstructionValue<'c>>>,
+}
+
+// Prove invariance over the entire loop, including operations before the
+// first size() and after the last. Reject calls and mutations even on other
+// receivers: arrays may alias. Numeric element writes preserve packed length.
+fn preserves_lengths(helper: &str, fixed: &[u32]) -> bool {
+    let scalar = |tag| matches!(tag, BOOL | INT | FLOAT);
+    match (helper, fixed) {
+        ("line" | "truth", _) => true,
+        ("iterate_int" | "range", &[_, _, 0 | INT, 0]) => true,
+        ("math_binary", &[dst, _, _, _, out, a, b]) => {
+            dst >> 28 == function::TEMPORARY && scalar(out) && scalar(a) && scalar(b)
+        }
+        ("math_unary", &[dst, _, _, out, a]) | ("numeric_cast", &[dst, out, _, a]) => {
+            dst >> 28 == function::TEMPORARY && scalar(out) && scalar(a)
+        }
+        ("typed_assign", &[dst, _, tag]) => dst >> 28 == function::LOCAL && scalar(tag),
+        ("packed_get" | "packed_set", &[value, _, _, _, tag]) => {
+            (helper == "packed_set" || value >> 28 == function::TEMPORARY) && scalar(tag)
+        }
+        _ => false,
+    }
+}
+
 enum Operation {
+    FieldRead {
+        base: u32,
+        name: u32,
+        script: u32,
+    },
+    FieldWrite {
+        name: u32,
+        script: u32,
+    },
     PackedRead {
         base: u32,
         packed: u32,
@@ -96,6 +137,30 @@ impl Expression {
                     | Operation::NumericCast
                     | Operation::Builtin { .. }
             )
+    }
+
+    // Independent reads can feed one expression, but cannot be treated as
+    // arithmetic while a writable packed buffer is borrowed. Hidden inputs
+    // must not refer to a temporary waiting to be materialized.
+    fn sibling_temp(&self) -> bool {
+        let stable = |id: u32| {
+            matches!(
+                id >> 28,
+                function::CONSTANT | function::LOCAL | function::PARAMETER
+            )
+        };
+        match &self.op {
+            Operation::FieldRead { .. } => true,
+            Operation::PackedRead { base, .. } => stable(*base) && stable(self.inputs[0].0),
+            Operation::Lookup(q) => {
+                // Scalar, String or StringName key, checked by dict_payload.
+                q.method.is_none()
+                    && stable(q.base)
+                    && stable(q.key)
+                    && matches!((q.shape >> 8) & 255, BOOL | INT | FLOAT | 4 | 21)
+            }
+            _ => self.pure_temp(),
+        }
     }
 
     fn consumes(&self, prev: &Expression) -> bool {
@@ -175,6 +240,7 @@ pub struct Native<'c> {
     status: Option<IntValue<'c>>,
     locals: Locals<'c>,
     stored: Option<StoredElement<'c>>,
+    lengths: Option<LoopLengths<'c>>,
     // SROA promotes these private cells even across loop backedges.
     // Allocate from the entry block, including uses before a loop's first
     // assignment. Resume enters with all private tags invalid.
@@ -226,6 +292,7 @@ impl<'c> Native<'c> {
             status: None,
             locals: Locals::new(),
             stored: None,
+            lengths: None,
             private: Default::default(),
             suspension: Vec::new(),
             chain: Vec::new(),
@@ -318,6 +385,7 @@ impl<'c> Native<'c> {
         script: u32,
         args: &[Address],
     ) -> Result<()> {
+        self.lengths = None;
         self.enqueue(
             Expression {
                 dst: id(dst),
@@ -343,6 +411,26 @@ impl<'c> Native<'c> {
         index: u32,
         args: &[Address],
     ) -> Result<()> {
+        if self.lengths.is_some()
+            && method
+            && name == "size"
+            && dst.kind == function::TEMPORARY
+            && let [base] = args
+            && matches!(base.kind, function::PARAMETER | function::LOCAL)
+            && matches!(base.ty, 28..=33 | 35..=38)
+        {
+            self.flush(false)?;
+            self.call("size", &[id(dst), id(*base), index], None)?;
+            let site = self.status.unwrap().as_instruction_value().unwrap();
+            self.lengths
+                .as_mut()
+                .unwrap()
+                .sites
+                .entry((id(*base), base.ty))
+                .or_default()
+                .push(site);
+            return Ok(());
+        }
         let mut inputs = args
             .iter()
             .map(|&a| (id(a), self.hint(id(a), a.ty)))
@@ -362,6 +450,13 @@ impl<'c> Native<'c> {
         }
         let tags = inputs.iter().map(|a| a.1).collect::<Vec<_>>();
         let tag = math::result(method, name, &tags);
+        if method
+            || tag.is_none()
+            || dst.kind != function::TEMPORARY
+            || args.iter().any(|a| !matches!(a.ty, INT | FLOAT))
+        {
+            self.lengths = None;
+        }
         self.enqueue(
             Expression {
                 dst: id(dst),
@@ -379,6 +474,9 @@ impl<'c> Native<'c> {
     }
 
     pub fn emit(&mut self, helper: &str, fixed: &[u32], operands: Option<&[u32]>) -> Result<()> {
+        if self.lengths.is_some() && !preserves_lengths(helper, fixed) {
+            self.lengths = None;
+        }
         if let Some((array, items)) = self.literal_array.take() {
             if let ("math_binary", &[dst, 24, lhs, rhs, expected, left, right]) = (helper, fixed)
                 && rhs == array[0]
@@ -436,6 +534,41 @@ impl<'c> Native<'c> {
                 }
                 Ok(())
             }
+            ("field_get" | "field_set", &[value, base, name, script, tag]) => {
+                let write = helper == "field_set";
+                // Only stable receivers can be implicit inputs to sibling trees.
+                if !self.inline
+                    || !matches!(base >> 28, function::LOCAL | function::PARAMETER)
+                    || (!matches!(tag, BOOL | INT | FLOAT) && function::lanes(tag).is_none())
+                    || (!write && value >> 28 != function::TEMPORARY)
+                {
+                    self.flush(false)?;
+                    return if write {
+                        self.call("set_named", &[base, value, name], None)
+                    } else {
+                        self.call("get_named", &[value, base, name], None)
+                    };
+                }
+                let (dst, op, inputs) = if write {
+                    (
+                        base,
+                        Operation::FieldWrite { name, script },
+                        vec![(value, tag)],
+                    )
+                } else {
+                    (value, Operation::FieldRead { base, name, script }, vec![])
+                };
+                self.enqueue(
+                    Expression {
+                        dst,
+                        tag,
+                        dynamic: false,
+                        op,
+                        inputs,
+                    },
+                    tag,
+                )
+            }
             ("packed_get" | "packed_set", &[value, base, index, packed, tag]) => {
                 let element = match packed {
                     29..=31 => INT,
@@ -486,7 +619,6 @@ impl<'c> Native<'c> {
                     && (self.frozen.contains_key(&base)
                         || matches!(shape & 255, INT | FLOAT | 5 | 9 | 12)) =>
             {
-                self.flush(false)?;
                 let tag = if self.frozen.contains_key(&base) {
                     INT
                 } else {
@@ -725,10 +857,10 @@ impl<'c> Native<'c> {
             // Only join adjacent trees, keeping the fallback in source order.
             if !e.consumes(prev) {
                 if self.inline
-                    && e.pure_temp()
+                    && e.sibling_temp()
                     && self.siblings.len() < 4
                     && self.chain.len() < 24
-                    && self.chain.iter().all(Expression::pure_temp)
+                    && self.chain.iter().all(Expression::sibling_temp)
                 {
                     self.siblings.push(std::mem::take(&mut self.chain));
                 } else {
@@ -747,7 +879,7 @@ impl<'c> Native<'c> {
         }
         // Unmatched roots must be written before slot reuse or a side effect.
         if !self.siblings.is_empty()
-            && (!e.pure_temp()
+            && (!e.sibling_temp()
                 || self.siblings.iter().any(|left| {
                     let slot = left.last().unwrap().dst;
                     e.dst == slot || e.inputs.iter().any(|arg| arg.0 == slot)
@@ -769,6 +901,12 @@ impl<'c> Native<'c> {
     fn fallback(&mut self, e: &Expression) -> Result<()> {
         let ids = e.inputs.iter().map(|i| i.0).collect::<Vec<_>>();
         match &e.op {
+            Operation::FieldRead { base, name, .. } => {
+                self.call("get_named", &[e.dst, *base, *name], None)
+            }
+            Operation::FieldWrite { name, .. } => {
+                self.call("set_named", &[e.dst, ids[0], *name], None)
+            }
             Operation::PackedRead { base, .. } => self.call("get", &[e.dst, *base, ids[0]], None),
             Operation::PackedWrite { .. } => self.call("set", &[e.dst, ids[1], ids[0]], None),
             Operation::Contains { array, items } => {
@@ -1006,6 +1144,46 @@ impl<'c> Native<'c> {
         self.b.build_conditional_branch(ok, next, slow)?;
         self.at(next);
         self.load_numeric(data, tag)
+    }
+
+    // Borrow one numeric payload for an immediate load or final store only.
+    fn field_payload(
+        &self,
+        base: u32,
+        name: u32,
+        script: u32,
+        tag: u32,
+        slow: BasicBlock<'c>,
+    ) -> Result<PointerValue<'c>> {
+        self.publish(base)?;
+        let p = self.ctx.ptr_type(Default::default());
+        let i = self.ctx.i32_type();
+        let callee = crate::llvm::function(
+            &self.module,
+            "godot_llvm_rt_field_payload",
+            p.fn_type(&[p.into(), i.into(), i.into(), i.into(), i.into()], false),
+        )?;
+        let ptr = self
+            .b
+            .build_call(
+                callee,
+                &[
+                    self.fun.get_first_param().unwrap().into(),
+                    self.int(base).into(),
+                    self.int(name).into(),
+                    self.int(script).into(),
+                    self.int(tag).into(),
+                ],
+                "member",
+            )?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_pointer_value();
+        let valid = self.b.build_is_not_null(ptr, "field.valid")?;
+        let next = self.block("field");
+        self.b.build_conditional_branch(valid, next, slow)?;
+        self.at(next);
+        Ok(ptr)
     }
 
     fn packed_at(
@@ -1296,6 +1474,9 @@ impl<'c> Native<'c> {
                     writes.push((e.dst, e.tag));
                 }
             }
+            if matches!(e.op, Operation::FieldRead { .. }) && (i + 1 < chain.len() || branch) {
+                self.payload(e.dst, e.tag | 0x100, slow, false)?;
+            }
             if e.dynamic && (i + 1 < chain.len() || branch) {
                 self.payload(e.dst, 0, slow, false)?;
             }
@@ -1332,6 +1513,10 @@ impl<'c> Native<'c> {
             }
             let math = math::Math::new(self.ctx, &self.b, &self.module);
             let out = match &e.op {
+                Operation::FieldRead { base, name, script } => {
+                    let ptr = self.field_payload(*base, *name, *script, e.tag, slow)?;
+                    self.load_numeric(ptr, e.tag)?
+                }
                 Operation::PackedRead { base, packed } => {
                     let key = e.inputs[0].0;
                     let update = matches!(last.op, Operation::PackedWrite { packed: t } if t == *packed)
@@ -1380,7 +1565,7 @@ impl<'c> Native<'c> {
                     found.into()
                 }
                 Operation::Lookup(query) => self.lookup(query, e.tag, slow)?,
-                Operation::Assign => args[0],
+                Operation::Assign | Operation::FieldWrite { .. } => args[0],
                 Operation::Component { lane, .. } => {
                     let value = self
                         .b
@@ -1453,7 +1638,11 @@ impl<'c> Native<'c> {
                 "predicate",
             )?)
         } else {
-            let out = self.payload(last.dst, last.tag, slow, true)?;
+            let out = if let Operation::FieldWrite { name, script } = last.op {
+                self.field_payload(last.dst, name, script, last.tag, slow)?
+            } else {
+                self.payload(last.dst, last.tag, slow, true)?
+            };
             if last.tag == BOOL {
                 value = self
                     .b
@@ -1591,6 +1780,12 @@ impl<'c> Native<'c> {
             vec![self.fun.get_first_param().unwrap().into()];
         let mut inline = false;
         match (helper, fixed) {
+            ("size", &[dst, _, _]) => {
+                // Until endloop proves invariance, -1 folds to the original call.
+                args.push(self.base(dst).unwrap().into());
+                args.push(self.ctx.i64_type().const_all_ones().into());
+                inline = true;
+            }
             ("line", &[line]) if self.inline => {
                 let ptr = self.fun.get_nth_param(4).unwrap().into_pointer_value();
                 self.b.build_store(ptr, self.int(line))?;
@@ -1663,7 +1858,6 @@ impl<'c> Native<'c> {
             .unwrap_basic()
             .into_int_value();
         if helper == "await" && self.inline {
-            use inkwell::values::BasicValue;
             self.suspension.push(status.as_instruction_value().unwrap());
         }
         // The source location setter is infallible. Keep the write for
@@ -1799,8 +1993,46 @@ impl<'c> Native<'c> {
         Ok(())
     }
 
+    fn hoist_lengths(&mut self) -> Result<()> {
+        let Some(lengths) = self.lengths.take().filter(|l| !l.sites.is_empty()) else {
+            return Ok(());
+        };
+        let init = self.ctx.create_builder();
+        init.position_before(&lengths.preheader.get_terminator().unwrap());
+        let ptr = self.ctx.ptr_type(Default::default());
+        let i = self.ctx.i32_type();
+        let ty = self
+            .ctx
+            .i64_type()
+            .fn_type(&[ptr.into(), i.into(), i.into()], false);
+        let length = crate::llvm::function(&self.module, "godot_llvm_inline_length", ty)?;
+        for ((base, tag), sites) in lengths.sites {
+            let args = [
+                self.base(base).unwrap().into(),
+                self.int(base).into(),
+                self.int(tag).into(),
+            ];
+            let count = init
+                .build_call(length, &args, "loop.length")?
+                .try_as_basic_value()
+                .unwrap_basic();
+            for site in sites {
+                if !site.set_operand(2, count) {
+                    return Err(fatal("missing array size operand"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn control(&mut self, action: &str, dst: u32) -> Result<()> {
         self.flush(false)?;
+        if self.inline && matches!(action, "for" | "loop") {
+            self.lengths = Some(LoopLengths {
+                preheader: self.b.get_insert_block().unwrap(),
+                sites: BTreeMap::new(),
+            });
+        }
         if !matches!(action, "if" | "unless" | "else" | "endif") {
             self.locals.clear();
         }
@@ -1910,6 +2142,7 @@ impl<'c> Native<'c> {
                 let Some(Scope::Loop(check, exit)) = self.scopes.pop() else {
                     return Err(bad());
                 };
+                self.hoist_lengths()?;
                 self.jump(check)?;
                 self.at(exit);
             }

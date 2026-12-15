@@ -418,6 +418,83 @@ fn packed_updates_forward_only_across_an_uninterrupted_access() {
 }
 
 #[test]
+fn frame_hoists_one_length_per_array_only_in_safe_loops() {
+    let owner = session(c"aarch64-linux-android24", 1);
+    let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
+    let ctx = Context::create();
+    let packed = Address { ty: 32, ..ARG };
+    let array = Address {
+        kind: function::LOCAL,
+        index: 6,
+        ty: 28,
+    };
+    for effect in ["none", "alias", "resize", "rebind", "suspend", "early"] {
+        let mut f =
+            native::Native::new(&ctx, module(&ctx, machine, effect), effect.into()).unwrap();
+        f.inline = true;
+        f.control("loop", 0).unwrap();
+        f.emit("truth", &[0x50000004], None).unwrap();
+        f.control("body", 0).unwrap();
+        if effect == "early" {
+            f.emit("call", &[0x70000000, 0x50000005, 2], Some(&[]))
+                .unwrap();
+        }
+        for base in [packed, array, packed] {
+            f.math(TMP, true, "size", 0, &[base]).unwrap();
+        }
+        match effect {
+            "alias" => f
+                .emit("call", &[0x70000000, 0x50000005, 2], Some(&[]))
+                .unwrap(),
+            "resize" => f.math(TMP, true, "resize", 1, &[packed, ONE]).unwrap(),
+            "rebind" => f
+                .emit("assign", &[0x40000006, 0x50000005, 0], None)
+                .unwrap(),
+            "suspend" => {
+                f.emit("await", &[0x60000000, 0x50000005], None).unwrap();
+                f.control("await", 0x60000000).unwrap();
+            }
+            _ => f
+                .emit(
+                    "packed_set",
+                    &[0x60000001, 0x50000003, 0x50000004, 32, function::FLOAT],
+                    None,
+                )
+                .unwrap(),
+        }
+        f.control("endloop", 0).unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        let expected = if effect == "none" { 2 } else { 0 };
+        assert_eq!(
+            ir.matches("call i64 @godot_llvm_inline_length").count(),
+            expected,
+            "{effect}"
+        );
+        if expected != 0 {
+            assert!(
+                ir.rfind("call i64 @godot_llvm_inline_length").unwrap()
+                    < ir.find("check:").unwrap()
+            );
+        }
+        frame::link(&f.module).unwrap();
+        f.module
+            .run_passes("default<O2>", machine, PassBuilderOptions::create())
+            .unwrap();
+        f.module.verify().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        for name in ["packed_data", "array_data"] {
+            assert_eq!(
+                ir.contains(&format!("call ptr @godot_llvm_{name}")),
+                expected != 0,
+                "{effect}"
+            );
+        }
+        assert!(ir.contains("call i32 @godot_llvm_rt_call"), "{effect}");
+    }
+}
+
+#[test]
 fn frame_iterators_inline_checked_steps_with_a_runtime_fallback() {
     let owner = session(c"aarch64-linux-android24", 1);
     let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
@@ -538,6 +615,92 @@ fn guarded_vector_motion_uses_ssa_and_keeps_dynamic_calls() {
             "{ir}"
         );
     }
+}
+
+#[test]
+fn frame_updates_checked_fields_with_one_store_and_ordered_fallback() {
+    use function::{FLOAT, VECTOR2};
+    let ctx = Context::create();
+    for inline in [true, false] {
+        let mut f =
+            native::Native::new(&ctx, ctx.create_module("fields"), "fields".into()).unwrap();
+        f.inline = inline;
+        let (obj, dt) = (0x50000000, 0x50000001);
+        let [pos, vel, step] = [0x60000000, 0x60000001, 0x60000002];
+        f.emit("field_get", &[pos, obj, 7, 9, VECTOR2], None)
+            .unwrap();
+        f.emit("field_get", &[vel, obj, 8, 9, VECTOR2], None)
+            .unwrap();
+        f.emit(
+            "math_binary",
+            &[step, 8, vel, dt, VECTOR2, VECTOR2, FLOAT],
+            None,
+        )
+        .unwrap();
+        f.emit(
+            "math_binary",
+            &[vel, 6, pos, step, VECTOR2, VECTOR2, VECTOR2],
+            None,
+        )
+        .unwrap();
+        f.emit("field_set", &[vel, obj, 7, 9, VECTOR2], None)
+            .unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        if inline {
+            assert_eq!(
+                ir.matches("call ptr @godot_llvm_rt_field_payload").count(),
+                3
+            );
+            assert!(
+                ir.contains("fmul <2 x float>") && ir.contains("fadd <2 x float>"),
+                "{ir}"
+            );
+            assert_eq!(ir.matches("store ").count(), 1, "{ir}");
+            assert!(ir.contains("store <2 x float>"), "{ir}");
+        } else {
+            assert!(!ir.contains("godot_llvm_rt_field_payload"));
+            assert_eq!(ir.matches("call i32 @godot_llvm_rt_get_named").count(), 2);
+            assert_eq!(ir.matches("call i32 @godot_llvm_rt_set_named").count(), 1);
+            continue;
+        }
+        let calls: Vec<_> = ir
+            .lines()
+            .filter_map(|line| line.split_once("call i32 @godot_llvm_rt_"))
+            .map(|(_, call)| call.split_once('(').unwrap().0)
+            .collect();
+        assert_eq!(
+            calls,
+            ["get_named", "get_named", "binary", "binary", "set_named"]
+        );
+    }
+}
+
+#[test]
+fn frame_joins_independent_container_reads_before_comparison() {
+    use function::FLOAT;
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("reads"), "reads".into()).unwrap();
+    f.inline = true;
+    let [a, b, test] = [0x60000000, 0x60000001, 0x60000002];
+    f.emit("packed_get", &[a, 0x50000000, 0x50000001, 32, FLOAT], None)
+        .unwrap();
+    f.emit(
+        "dict_get",
+        &[b, 0x50000002, 0x50000003, INT << 8 | FLOAT],
+        None,
+    )
+    .unwrap();
+    f.emit("math_binary", &[test, 5, a, b, BOOL, FLOAT, FLOAT], None)
+        .unwrap();
+    f.emit("truth", &[test], None).unwrap();
+    f.finish().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert!(
+        ir.contains("fcmp oge") && ir.contains("godot_llvm_rt_dict_payload"),
+        "{ir}"
+    );
+    assert!(!ir.contains("store "), "{ir}");
 }
 
 #[test]

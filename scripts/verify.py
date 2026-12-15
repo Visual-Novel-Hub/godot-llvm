@@ -55,6 +55,14 @@ def export(name, preset, debug=False):
     return log
 
 
+def check_samples(vm, *runs):
+    for prefix in ("CONVERSION_EDGES ", "VARIANT_TEXT ", "MATH_SAMPLES ", "SHAPE_SAMPLES ", "ARRAY_SAMPLES "):
+        samples = [line for line in vm.splitlines() if line.startswith(prefix)]
+        require(len(samples) == 1, prefix + vm[:1000])
+        for run in runs:
+            require(samples[0] in run.splitlines(), prefix + run[:1000])
+
+
 def check(profile):
     log = export(profile, PRESET, profile == "debug")
     require("godot-llvm VM " not in log, log)
@@ -123,15 +131,14 @@ def check(profile):
     untraced = execute(profile + "-fast", command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="0")
     require(marker in untraced and "fingerprint mismatch" not in untraced, untraced[-1000:])
     require(marker in native and marker in vm and "godot-llvm returned" not in vm, native[-1000:] + vm)
-    for prefix in ("CONVERSION_EDGES ", "VARIANT_TEXT ", "MATH_SAMPLES ", "SHAPE_SAMPLES ", "ARRAY_SAMPLES "):
-        samples = [line for line in vm.splitlines() if line.startswith(prefix)]
-        require(len(samples) == 1 and samples[0] in native.splitlines() and samples[0] in untraced.splitlines(), prefix + native[:1000])
+    check_samples(vm, native, untraced)
     calls = [line.removeprefix("godot-llvm returned ") for line in native.splitlines() if line.startswith("godot-llvm returned ")]
     require(calls.count("mul_add") == 344 and calls.count("probe") == 1 and calls.count("guarded") == 3, native[-1000:])
     require(calls.count("transform_tree") == 8 and calls.count("transform_leaf") == 2 and calls.count("unwrap") == 6, native[-1000:])
     expected = {
         "transform_tree", "transform_leaf", "unwrap", "weak_reference_samples", "packed_updates", "_get", "array_samples", "array_odd", "array_sum", "array_less",
-        "slot_name", "_set", "@inferred_getter", "math_samples", "shape_samples", "color_kernel", "tint_color",
+        "slot_name", "_set", "@inferred_getter", "@adjusted_getter", "@adjusted_setter",
+        "math_samples", "shape_samples", "color_kernel", "tint_color",
         "frozen_read", "frozen_contains", "frozen_index", "vector_score", "check_dictionaries",
         "ordered_dict_sum", "typed_vector_energy", "scaled_point_at", "packed_length_squared_at",
         "literal_contains", "check_specializations", "check_motion", "follow_point",
@@ -302,6 +309,8 @@ def check_strict():
             folder = project / ".godot/godot-llvm" / SYSTEM / ARCH / profile
             manifest = (folder / "godot_llvm.objects").read_text().splitlines()
             require(manifest[6] == "godot-llvm/17-strict", manifest)
+            fields = any(b"godot_llvm_rt_field_payload" in (folder / obj).read_bytes() for obj in manifest[7:])
+            require(fields == (profile == "release"), f"unexpected checked field access in {profile}")
             build(*FLAGS, f"target=template_{profile}", f"godot_llvm_generated={folder}")
             shutil.copy2(binary("template_" + profile), game)
             saved = (DEST / ("regular" if profile == "release" else profile)).stat().st_size - game.stat().st_size
@@ -310,6 +319,7 @@ def check_strict():
             output = execute(game.name, command, GODOT_LLVM_TRACE="1")
             require("GODOT_LLVM_PASS 343 11 4" in output and "godot-llvm unbound" not in output, output[-1500:])
             require(returns(output) == returns((DEST / f"{profile}.log").read_text()), "strict native trace differs")
+            check_samples((DEST / f"{profile}-vm.log").read_text(), output)
             require("invalid UID" not in output, output[:1200])
             metadata = execute(game.name + "-metadata", [*command, "--", "test-metadata"])
             require("NATIVE_METADATA_PASS" in metadata, metadata)

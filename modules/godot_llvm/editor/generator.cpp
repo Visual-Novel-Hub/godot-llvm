@@ -19,7 +19,7 @@ uint32_t tag(const GDScriptDataType &type) {
 }
 
 static_assert(Variant::VECTOR2 == 5 && Variant::VECTOR3 == 9 && Variant::VECTOR4 == 12 && Variant::COLOR == 20);
-static_assert(Variant::PACKED_BYTE_ARRAY == 29 && Variant::PACKED_FLOAT64_ARRAY == 33 &&
+static_assert(Variant::ARRAY == 28 && Variant::PACKED_BYTE_ARRAY == 29 && Variant::PACKED_FLOAT64_ARRAY == 33 &&
 		Variant::PACKED_VECTOR2_ARRAY == 35 && Variant::PACKED_VECTOR3_ARRAY == 36 && Variant::PACKED_COLOR_ARRAY == 37 && Variant::PACKED_VECTOR4_ARRAY == 38);
 static_assert(Variant::VARIANT_MAX <= 256);
 
@@ -755,7 +755,34 @@ class Generator final : public GDScriptCodeGenerator {
 		emit("bound", { id(dst), id(base), intern(cls), intern(name), uint32_t(call) }, &args);
 	}
 
+	// Pass names, never editor member offsets. The template checks the actual
+	// script and resolves its own layout before lending a numeric payload.
+	bool field(bool write, const Address &base, const Address &value, const StringName &name) {
+		if (!unit.direct_fields || base.type.kind != GDScriptDataType::GDSCRIPT ||
+				(base.mode != Address::LOCAL_VARIABLE && base.mode != Address::FUNCTION_PARAMETER) ||
+				(!write && value.mode != Address::TEMPORARY)) {
+			return false;
+		}
+		const uint32_t type = tag(value.type);
+		if (type != Variant::FLOAT && type != Variant::INT && type != Variant::BOOL && !(sizeof(real_t) == 4 && vector_type(type))) {
+			return false;
+		}
+		const GDScript *script = Object::cast_to<GDScript>(base.type.script_type);
+		if (!script || script->get_fully_qualified_name().is_empty()) {
+			return false;
+		}
+		const auto *member = script->debug_get_member_indices().getptr(name);
+		if (!member || member->getter || member->setter || tag(member->data_type) != type) {
+			return false;
+		}
+		emit(write ? "field_set" : "field_get", { id(value), id(base), intern(name), intern(script->get_fully_qualified_name()), type });
+		return true;
+	}
+
 	void frame_set(const Address &base, const Address &src, const StringName &name) {
+		if (field(true, base, src, name)) {
+			return;
+		}
 		const auto type = Variant::Type(tag(base.type));
 		const bool exact = type && Variant::get_member_validated_setter(type, name) && tag(src.type) == Variant::get_member_type(type, name);
 		emit("set_named", { id(base), id(src), exact ? unit.names.validated(4, type, name) : intern(name) });
@@ -768,6 +795,9 @@ class Generator final : public GDScriptCodeGenerator {
 			return;
 		}
 		flush_autoload();
+		if (field(false, base, dst, name)) {
+			return;
+		}
 		const auto type = Variant::Type(tag(base.type));
 		const uint32_t site = type && Variant::get_member_validated_getter(type, name) ? unit.names.validated(3, type, name) : intern(name);
 		const int lane = component_lane(tag(base.type), name);

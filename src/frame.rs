@@ -68,6 +68,7 @@ pub fn link(m: &Module<'_>) -> Result<()> {
     m.link_in_module(runtime)?;
     for name in [
         "payload", "assign", "reset", "truth", "publish", "lookup", "copy", "iterate", "range",
+        "length", "size",
     ] {
         if let Some(f) = m.get_function(&format!("godot_llvm_inline_{name}")) {
             f.set_linkage(Linkage::Internal);

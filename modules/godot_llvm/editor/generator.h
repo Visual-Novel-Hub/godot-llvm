@@ -59,6 +59,7 @@ struct ScriptExport {
 	String fallback;
 	class GodotLLVMMetadata *metadata = nullptr;
 	bool full_bytecode = false;
+	bool direct_fields = false;
 
 	Error run(GDScript *script, bool debug);
 };

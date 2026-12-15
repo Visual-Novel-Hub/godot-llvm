@@ -50,6 +50,9 @@ struct Table {
 Table linked_scripts();
 
 #ifdef GODOT_LLVM_LINKED
+#ifdef GODOT_LLVM_STRICT
+#define GODOT_LLVM_HAS_FIELD_PAYLOAD
+#endif
 // Immutable from activation until shutdown.
 extern LocalVector<StringName> names;
 // Allocated once. Worker threads may resolve the same autoload concurrently.
