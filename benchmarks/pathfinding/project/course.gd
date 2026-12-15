@@ -118,8 +118,8 @@ func start_run(mode: int) -> void:
 	refresh()
 
 func refresh() -> void:
-	var status := "Цель найдена" if finished else "В пути"
-	hud.update_info(paths, times, lane, "Пауза" if paused else status)
+	var status := "Target reached" if finished else "Moving"
+	hud.update_info(paths, times, lane, "Paused" if paused else status)
 
 func _unhandled_key_input(event: InputEvent) -> void:
 	if checking or paths.is_empty() or not event.is_pressed() or event.is_echo():

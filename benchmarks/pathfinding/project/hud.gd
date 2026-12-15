@@ -20,8 +20,8 @@ func update_info(paths: Array, times: Array, mode: int, status: String) -> void:
 	cards.clear()
 	for i in 2:
 		var n: int = paths[i].size() - 1
-		var units := "шага" if n % 10 in [2, 3, 4] and n % 100 not in [12, 13, 14] else "шагов"
-		cards.append("%d %s  ·  %.1f мкс" % [n, units, times[i]])
+		var units := "step" if n == 1 else "steps"
+		cards.append("%d %s  ·  %.1f µs" % [n, units, times[i]])
 	queue_redraw()
 
 func progress(value: int) -> void:
@@ -72,7 +72,7 @@ func _draw() -> void:
 	draw_circle(points[0], 6, cyan, true, -1, true)
 	draw_circle(points[3], 6, gold, true, -1, true)
 	text_at(Vector2(86, 47), "RELAY   ·   " + ("2D" if get_parent().get_parent() is Node2D else "3D"), 27, TEXT)
-	text_at(Vector2(86, 70), "Рекурсивный поиск пути", 15, MUTED)
+	text_at(Vector2(86, 70), "Recursive pathfinding", 15, MUTED)
 	for i in 2:
 		var rect := card(i)
 		var pos := rect.position
@@ -94,7 +94,7 @@ func _draw() -> void:
 	text_at(Vector2(418, y + 6), "%d / %d" % [step, total], 16, MUTED)
 	key(Vector2(size.x - 505, y - 14), "Tab", 44)
 	text_at(Vector2(size.x - 450, y + 6), "2D / 3D", 15, MUTED)
-	key(Vector2(size.x - 357, y - 14), "Пробел", 82)
-	text_at(Vector2(size.x - 264, y + 6), "Пауза / пуск", 15, MUTED)
+	key(Vector2(size.x - 357, y - 14), "Space", 82)
+	text_at(Vector2(size.x - 264, y + 6), "Pause / play", 15, MUTED)
 	key(Vector2(size.x - 146, y - 14), "R", 30)
-	text_at(Vector2(size.x - 104, y + 6), "Заново", 15, MUTED)
+	text_at(Vector2(size.x - 104, y + 6), "Restart", 15, MUTED)
