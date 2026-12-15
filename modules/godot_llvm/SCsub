@@ -32,8 +32,10 @@ if env.editor_build:
     lib = "godot_llvm.lib" if os.name == "nt" else "libgodot_llvm.a"
     env.Append(LIBS=[env.File(str(root / "target" / "release" / lib))])
     if os.name == "nt":
+        # Godot adds its build suffix to bare LIBS names on MSVC.
         libdir = subprocess.check_output([config, "--libdir"], text=True).strip()
-        env.Append(LIBPATH=[libdir], LIBS=["LLVM-C", "userenv", "synchronization", "dbghelp", "legacy_stdio_definitions"])
+        env.Append(LIBS=[env.File(str(Path(libdir) / "LLVM-C.lib"))])
+        env.AppendUnique(LINKFLAGS=["userenv.lib", "synchronization.lib", "dbghelp.lib", "legacy_stdio_definitions.lib"])
     else:
         flags = subprocess.check_output([config, "--link-shared", "--ldflags", "--libs", "--system-libs"], text=True)
         env.MergeFlags(flags, unique=False)
