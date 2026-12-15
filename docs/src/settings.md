@@ -18,6 +18,8 @@ Keep the export command, generated directory and SCons target consistent.
 | Setting | Default | Effect |
 |---|---|---|
 | `godot_llvm/export/enabled` | `true` | The project runs the AOT exporter. |
+| `godot_llvm/export/full_bytecode` | `false` | Keeps every VM body for comparisons with native execution. |
+| `godot_llvm/export/strict` | `false` | Requires native functions and removes the GDScript interpreter from the template. |
 | `godot_llvm/export/generated_directory` | `res://.godot/godot-llvm` | The exporter stores link inputs here. |
 | `godot_llvm/<arch>/cpu` | `generic` | The preset selects an explicit LLVM CPU. Empty names and `native` cause errors. |
 | `godot_llvm/<arch>/features` | Empty | The preset provides LLVM target features. |
@@ -26,12 +28,48 @@ Pass the absolute leaf directory as `godot_llvm_generated` when you build a temp
 For a custom CPU or features, pass the same values as `godot_llvm_cpu` and `godot_llvm_features`.
 Set engine C++ flags separately. Use the same precision for both builds.
 
+## Execution modes
+
+Every AOT template includes class declarations, fields, constants, signals and function metadata. The PCK keeps resource UIDs and global class names. It omits the selected `.gd` files, token buffers and script remaps. Script paths and literal strings can still be visible in the game.
+
+| Build | VM in template | Linked bytecode |
+|---|---|---|
+| Default | Yes | Only functions without a native body |
+| Strict | No | None |
+| Full bytecode | Yes | Every function |
+
+Leave both switches off for the default build. In `project.godot`, place the chosen switch under the existing `[godot_llvm]` section or create that section. Enabling both switches stops the export.
+
+Keep AOT enabled, export the pack and relink each template. SCons reads the mode from line 7 of the manifest. Switching modes changes the fingerprint, so repeat both steps and collect a new training profile if you use PGO. All linked templates stop at startup if the pack fingerprint is missing or mismatched.
+
+Save built-in GDScripts as external `.gd` files. Include all referenced scripts in the preset. The exporter rejects built-in scripts and precompiled `.gdc` inputs. For a standard Godot export, turn off both mode switches and set `godot_llvm/export/enabled` to `false`.
+
+Godot resolves `load()`, `preload()`, autoloads and scene references by the original script path. Reading an exported script returns empty source. Linked classes cannot be recompiled. The default and full-bytecode templates still support creating new scripts at runtime.
+
+## Strict mode
+
+```ini
+[godot_llvm]
+export/strict=true
+```
+
+The exporter stops if any function needs the VM. Look for its name, line and reason in the export log. Both typed and frame-based native bodies are valid. Runtime compilation with `GDScript.reload()` is disabled. The editor still uses the VM.
+
+## Full bytecode
+
+```ini
+[godot_llvm]
+export/full_bytecode=true
+```
+
+Run the resulting game normally for native execution. Set `GODOT_LLVM_DISABLE=1` to run the same game entirely on the VM. Only this build accepts that switch. Compare the results using the [troubleshooting guide](troubleshooting.md).
+
 ## Export files
 
 For example, the Linux preset writes these files under `.godot/godot-llvm/linuxbsd/x86_64/release/`.
 
-- `bindings.gen.cpp` declares native symbols and maps script functions to their adapters.
-- `godot_llvm.objects` identifies the current build. Lines 1–7 give the platform, architecture, target, LLVM triple, CPU, features and ABI.
+- `bindings.gen.cpp` contains the native entry table and a compressed archive of class metadata and any retained VM bodies.
+- `godot_llvm.objects` identifies the current build. Lines 1–7 give the platform, architecture, target, LLVM triple, CPU, features and ABI (`godot-llvm/17`, `godot-llvm/17-strict` or `godot-llvm/17-full`).
 - The remaining lines list object files. Windows uses `.obj`. Other targets use `.o`.
 
 Line 6 can be empty. Preserve it when you inspect the manifest.
@@ -48,8 +86,9 @@ Use only the listed files. The directory can contain objects from earlier export
 | Release export | `GODOT_LLVM_PROFILE_GENERATE=1` | Adds training counters |
 | Training run | `GODOT_LLVM_PROFILE_OUT` | File for counters at normal exit |
 | Release export | `GODOT_LLVM_PROFILE_USE` | File with matching training data |
-| Game | `GODOT_LLVM_TRACE=1` | Prints native returns and unbound methods |
+| Export | `GODOT_LLVM_VM_ONLY` | Forces one qualified method such as `res://features.gd::suspended` through fallback for diagnostics. Strict mode rejects the fallback. |
+| Game | `GODOT_LLVM_TRACE=1` | Prints native returns |
 | Game | `GODOT_LLVM_TRACE_BINDINGS=1` | Prints bindings and adds qualified names to return traces |
-| Game | `GODOT_LLVM_DISABLE=1` | Runs the same pack on the VM |
+| Game | `GODOT_LLVM_DISABLE=1` | Runs the same pack on the VM in a full-bytecode template |
 
 See [LTO and profiling](optimization.md) for a complete training run.

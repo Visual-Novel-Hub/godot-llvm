@@ -36,7 +36,10 @@ Rendering, physics and engine calls still cost time. In the [Metal demo](benchma
 2. Export your game. The editor compiles eligible functions ahead of time (AOT) and writes the game pack.
 3. Link the compiled functions into a custom Godot template for each target. Ship it with the matching game data.
 
-Godot keeps bytecode for functions that need the virtual machine (VM). You can run the same game with AOT disabled for comparison.
+The executable includes class metadata. The exporter omits GDScript files from the pack.
+By default, only functions that need the virtual machine (VM) retain bytecode.
+Choose [strict mode](docs/src/settings.md#strict-mode) to remove the interpreter or [full bytecode](docs/src/settings.md#full-bytecode) to compare native and VM execution.
+For an existing build, follow the [ABI 17 upgrade steps](docs/src/project.md#upgrading-from-abi-16).
 Players need neither LLVM nor Rust. After script changes, export again and relink the template.
 
 ## Install from a release

@@ -2,12 +2,16 @@
 
 The application binary interface (ABI) defines how compiled functions exchange values with Godot. A frame stores arguments, local variables and temporary values.
 
-## Frames and local values in ABI 16
+## Linked frames in ABI 17
+
+The editor records the stack size, temporary slots, argument and return types, constants and nested lambdas for each function. The [class loader](architecture.md#linked-class-metadata) reconstructs the frame layout from the executable. A native entry uses its index in the linked table. A VM body uses its own instruction stream and target-specific bindings.
+
+## Frames and local values
 
 [Clang](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/build.rs) precompiles [frame slot operations](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/frame.cpp) to bitcode for macOS, Linux, Android and Windows on ARM64 and x86-64, and for Web on wasm32. The [backend](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/frame.rs) selects the target module and links it before O2 even without whole-project LTO. The wrappers use integer and vector operations without platform headers. The target export profile supplies the CPU settings.
 
 - The analyzer checks calls to built-in methods, utilities and accessors. For these calls, the editor passes the type, operation kind and name index. The template resolves pointers at load time. The runtime checks actual types before the call. Object files contain no addresses from the editor process.
-- Direct stack access requires the expected `Variant` layout. The compiler and loader check stack sizes and the base of the temporary storage area at export and binding time. Godot handles reference values and incompatible types. The 32-bit ARM and x86 targets use the general frame wrappers.
+- Direct stack access requires the expected `Variant` layout. The compiler records the stack size and the base of temporary storage during export. The loader restores both before the first call. Godot handles reference values and incompatible types. The 32-bit ARM and x86 targets use the general frame wrappers.
 - In release builds, local scalars and vectors can stay in private LLVM slots. Scalar replacement of aggregates (SROA) and promotion to SSA eliminate memory accesses where possible, including across loop back edges. Generated code synchronizes affected slots before runtime access, flushes all pending writes before `await` and updates the line number with a direct store. Debug builds retain the standard debugger frame.
 - For `Array[int]`, `Array[float]` and arrays of `Color` or `Vector2/3/4`, numeric loops without callbacks can fetch the data address and element stride once. Godot checks the element types of parameters first. If resizing or suspension is possible, the frame-based loop fetches the length and element again at each step.
 

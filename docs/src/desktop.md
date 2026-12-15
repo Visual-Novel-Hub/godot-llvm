@@ -47,7 +47,9 @@ python3 scripts/build.py platform="$platform" arch="$arch" vulkan="$vulkan" targ
   godot_llvm_generated="$dir"
 cp "$engine/bin/godot.$platform.template_release.$arch" "$game"
 GODOT_LLVM_TRACE=1 "$game" --headless --quit-after 10
-GODOT_LLVM_DISABLE=1 "$game" --headless --quit-after 10
+if grep -qx 'godot-llvm/17-full' "$dir/godot_llvm.objects"; then
+  GODOT_LLVM_DISABLE=1 "$game" --headless --quit-after 10
+fi
 ```
 
 Run `"$game"` without the test flags for an interactive session.

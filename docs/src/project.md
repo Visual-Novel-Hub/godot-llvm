@@ -1,7 +1,15 @@
 # Prepare your project
 
-An **export preset** selects the target and its options. An **export template** contains Godot and your compiled functions.
-The **pack** contains the game data and the script fingerprint. Keep the template and pack together.
+An **export preset** selects the target, resources and build options. The **export template** contains Godot, native functions, class metadata and any required VM bytecode. The **pack** contains assets, scenes, resource identifiers and the script fingerprint. Ship the matching template and pack together.
+
+## Upgrading from ABI 16
+
+1. Use an editor and template sources from the same ABI 17 revision. [Build the editor from source](build-from-source.md) if your release predates ABI 17.
+2. Save GDScripts embedded in scenes or resources as separate `.gd` files. Include all scripts used at runtime in the export preset, including scripts loaded by a computed path.
+3. Choose an [execution mode](settings.md#execution-modes) before the first export. Leave both mode switches off for the default build. The sample project enables full bytecode for VM comparisons.
+4. Export the pack again. Check line 7 of `godot_llvm.objects` for the [expected ABI](settings.md#export-files). Relink every target from the new export and collect a new training profile if you use [PGO](optimization.md).
+
+If your game reads GDScript source as text, move that data into a separate resource. Linked scripts still resolve by their original paths, but reading those paths returns empty source.
 
 ## 1. Choose the host editor
 
@@ -46,5 +54,5 @@ Use its exact spelling in every export command.
 The export plugin enables AOT by default. It writes one directory per target architecture.
 The first export uses `--export-pack`. It produces the object files before you build the template.
 
-> After a script change, export the pack again. Relink the template for each target.
+> After changing scripts, the selected script set or the execution mode, export the pack again and relink each template.
 > If you upgrade the compiler, also rebuild the editor and collect a new training profile.

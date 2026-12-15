@@ -1,7 +1,7 @@
 # Architecture
 
 The editor compiles scripts. The template runs them. Only the editor needs Rust and LLVM.
-The game keeps Godot's bytecode so the engine can load scripts and run functions that lack a native binding.
+By default the game keeps Godot's bytecode for functions that lack a native binding. [Strict mode](settings.md#strict-mode) removes the interpreter from the template.
 
 ## Export and link
 
@@ -29,6 +29,14 @@ flowchart TD
 An unknown generator event disqualifies one function. A failure during LLVM verification or object emission stops the export.
 The exporter removes the previous manifest before compilation. It publishes the new manifest after the registry and objects succeed.
 
+### Linked class metadata
+
+The [exporter](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/metadata.cpp) records the classes selected by the export preset. Each record describes inheritance, fields and their accessors, constants, signals, method signatures, lambdas and native stack slots. References to scripts and resources use paths. The editor compresses the records together with Zstandard and writes them into `bindings.gen.cpp`.
+
+At startup the [loader](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/metadata.cpp) decompresses the archive and registers virtual script paths. The per-script records stay in memory while the game runs. On first load, the loader decodes the record and declares the class and its nested classes before resolving their references. Godot owns static storage and per-instance field values. Native initializers populate them in the usual order. All three modes load linked classes without parsing GDScript.
+
+The default exporter captures VM instructions only for functions that require fallback. The full-bytecode exporter captures every function before static initializers can populate inline caches. The archive stores symbolic references to global slots, operators, built-in methods, accessors and constructors. The loader resolves these in the target engine before executing VM code. Strict templates omit the interpreter and the VM binding loader.
+
 ## How a function becomes native
 
 ```mermaid
@@ -37,7 +45,9 @@ flowchart TD
     B -->|Yes| C["Typed LLVM instructions"]
     B -->|No| D{"Frame body?"}
     D -->|Yes| E["IR + runtime calls"]
-    D -->|No| F["Keep VM function"]
+    D -->|No| F{"Strict export?"}
+    F -->|Yes| H["Fail export"]
+    F -->|No| I["Keep VM function"]
     C --> G["Register native entry"]
     E --> G
 ```
@@ -56,11 +66,17 @@ At `await`, the engine saves the frame in `GDScriptFunctionState`. The signal re
 
 ```mermaid
 flowchart TD
-    A["Load the pack"] --> B{"AOT active and<br/>digest matches?"}
-    B -->|No| V["Run bytecode"]
-    B -->|Yes| C{"Key and<br/>signature match?"}
-    C -->|No| V
-    C -->|Yes| D["Invoke native entry"]
+    A["Load the pack"] --> B{"Fingerprint matches?"}
+    B -->|No| X["Stop startup"]
+    B -->|Yes| S{"VM forced?"}
+    S -->|Yes| C{"Full bytecode?"}
+    C -->|No| X
+    C -->|Yes| V["Run linked bytecode"]
+    S -->|No| M{"Native entry?"}
+    M -->|Yes| D["Invoke native entry"]
+    M -->|No| L{"Linked VM body?"}
+    L -->|Yes| V
+    L -->|No| K["Fail class load"]
     D --> E{"Native result"}
     E -->|Success| F["Return to caller"]
     E -->|Suspended| G["Save frame"]
@@ -68,7 +84,7 @@ flowchart TD
     E -->|Error| H["Report error and stop the call"]
 ```
 
-The fingerprint covers the ABI, profile, sorted script paths and source text.
+The fingerprint covers the ABI, profile, execution mode, forced fallback selection, sorted script paths and source text.
 The [loader](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/register_types.cpp) compares it with the digest in the template.
 The runtime distinguishes lambdas on the same line by compilation order. [Adapters](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/runtime.h) handle each calling convention.
 

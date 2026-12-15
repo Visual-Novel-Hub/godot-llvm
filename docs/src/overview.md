@@ -32,9 +32,9 @@ Use the patched Godot 4.8-stable editor to export the game.
 Link the generated objects into a custom export template for each target.
 After you change a script, repeat both steps. Players need no compiler or GDExtension.
 
-Godot still loads scripts and handles objects, signals and resources.
-The VM runs functions without a native binding.
-You can compare the same executable and pack with AOT on and off.
+Godot loads linked classes and handles objects, signals and resources. The pack omits GDScript files.
+By default the VM runs functions without a native binding.
+Use [full bytecode](settings.md#full-bytecode) to compare the same executable and pack with AOT on and off, or build a [strict template](settings.md#strict-mode) without the interpreter.
 
 ## Choose a path
 

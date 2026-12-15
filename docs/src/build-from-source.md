@@ -63,7 +63,7 @@ cargo test --locked --offline
 ```
 
 Check the LLVM version and target list. For example, Web export requires `WebAssembly`.
-The preparation step checks the Godot archive, applies ten patches and installs SCons in `target/venv`.
+The preparation step checks the Godot archive, applies the engine patches and installs SCons in `target/venv`.
 Its last line gives the absolute engine directory. The Rust tests check code generation without building the editor.
 
 If you use Python 3.12 or 3.13, install `zstandard` after preparation with `target/venv/bin/python -m pip install zstandard`

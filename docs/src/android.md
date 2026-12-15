@@ -66,7 +66,7 @@ unzip -l "$out/android/game.apk" | grep libgodot_android.so
 "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify "$out/android/game.apk"
 ```
 
-Install the final `game.apk` on a test device. Start the game and check `adb logcat` for script errors or a fingerprint warning.
+Install the final `game.apk` on a test device. Start the game and check `adb logcat` for script errors or a fingerprint error.
 The APK in `$engine/bin` is only the template.
 
 ## Gradle projects and app bundles

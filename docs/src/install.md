@@ -8,6 +8,8 @@ These examples use [v0.1.0-480](https://github.com/Visual-Novel-Hub/godot-llvm/r
 which pairs godot-llvm 0.1.0 with Godot 4.8.0. Under **Assets**, download the editor ZIP for your host.
 The **Source code** archives contain the sources for building Godot.
 
+This book describes ABI 17. Older editor releases can use a different [manifest format](settings.md#export-files). Follow the book in the matching tag for those releases, or [build from source](build-from-source.md) to use the current execution modes.
+
 The editor includes LLVM. You can open projects and export packs without installing Rust, Python or a separate LLVM toolchain.
 
 ## Apple Silicon on macOS 26 or later

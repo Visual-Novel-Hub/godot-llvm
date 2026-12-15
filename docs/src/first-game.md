@@ -14,7 +14,7 @@ python3 scripts/verify.py
 ```
 
 The first run compiles Godot. Set `JOBS=4` before the command to limit the number of parallel build jobs.
-The script builds a minimal editor and two templates. It runs each template with its matching game data pack (PCK).
+The script builds a minimal editor and templates for each execution mode. It runs each template with its matching game data pack (PCK).
 It also checks Android and Web object files. These checks require no device, Android SDK or Emscripten.
 
 ## Read the result
@@ -41,9 +41,9 @@ func mul_add(a: int, b: int, c: int) -> int:
 
 The game checks 343 combinations of integer inputs and one call that requires a conversion.
 The native trace contains 344 returns from `mul_add`.
-The VM run uses the same executable and pack. The environment variable changes which code runs.
+The test project enables [full bytecode](settings.md#full-bytecode) so the VM run uses the same executable and pack. The environment variable changes which code runs.
 
-The test also pairs an old template with a changed script. A fingerprint warning in `mismatch.log` shows that Godot selected bytecode.
-A fingerprint warning in the normal run indicates a [build problem](troubleshooting.md).
+The test also pairs an old template with a changed script. A fingerprint error in `mismatch.log` confirms that the template rejected the changed pack.
+A fingerprint error in the normal run indicates a [build problem](troubleshooting.md).
 
 The test configuration disables many engine modules. [Build a full editor](project.md) before you import your own game.

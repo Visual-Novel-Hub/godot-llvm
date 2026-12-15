@@ -90,8 +90,8 @@ If the user requests PGO, follow [training and final export](../../../docs/src/o
 
 ## Check the game and report results
 
-Run the desktop game with `GODOT_LLVM_TRACE=1`. Compare its output with `GODOT_LLVM_DISABLE=1` on the same pack.
-Check for native returns and fingerprint warnings. Disable tracing for timings.
+Run the desktop game with `GODOT_LLVM_TRACE=1`. For [ABI 17](../../../docs/src/settings.md#execution-modes), only a full-bytecode build supports comparison with `GODOT_LLVM_DISABLE=1` on the same pack. Check the manifest for `godot-llvm/17-full` before using that switch.
+Check for native returns and fingerprint errors. Disable tracing for timings.
 For Android, inspect the final package ABIs and signing status. Test on an available device.
 For Web, serve the output over HTTP. Check the browser console and cross-origin isolation for threads.
 

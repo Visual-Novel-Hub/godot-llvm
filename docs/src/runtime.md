@@ -2,9 +2,9 @@
 
 ## Names and branches
 
-ABI `godot-llvm/16` stores class, field, method and function names in a shared project table. The editor passes numeric indices to LLVM. The template creates each `StringName` once at load time. **Export the project again and relink the template after upgrading.** SCons rejects the old manifest format.
+ABI `godot-llvm/17` stores class, field, method and function names in a shared project table. The editor passes numeric indices to LLVM. The template creates each `StringName` once at load time. **Export the project again and relink the template after upgrading.** SCons rejects the old manifest format.
 
-Godot's VM (`gdscript_vm.cpp`) uses a jump table for opcode dispatch. AOT emits LLVM blocks and branches directly. [Structured match events](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/patches/0008-match-hooks.patch) let the compiler optimize branches on integers and enums. For four or more consecutive keys, [Rust](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/native.rs) checks the index bounds and generates a table of block addresses with `indirectbr`. Multiple keys can share a branch. Short or sparse sets use `switch i64`. For patterns with `when`, bindings, duplicate keys or other types, native code preserves the original sequence of checks.
+The default and full-bytecode templates include Godot’s VM (`gdscript_vm.cpp`), which uses a jump table for opcode dispatch. [Strict mode](settings.md#strict-mode) removes this interpreter loop. AOT emits LLVM blocks and branches directly. [Structured match events](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/patches/0008-match-hooks.patch) let the compiler optimize branches on integers and enums. For four or more consecutive keys, [Rust](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/native.rs) checks the index bounds and generates a table of block addresses with `indirectbr`. Multiple keys can share a branch. Short or sparse sets use `switch i64`. For patterns with `when`, bindings, duplicate keys or other types, native code preserves the original sequence of checks.
 
 The [runtime](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/variant.cpp) checks actual operand types before taking fast paths for numbers and vectors. It uses Godot's data layout and `real_t` type. `Variant::evaluate` handles other combinations.
 
@@ -19,11 +19,10 @@ The [runtime](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules
 
 - For a bound `Object.get_instance_id()` call, the runtime reads the full ID held by the receiver's `Variant`. A reference-counted receiver already has a live reference. For other objects the runtime checks that the instance still exists before returning the ID.
 - A single-argument `weakref()` call uses Godot's utility implementation directly and moves the result into the destination slot. Each call creates a distinct weak reference. A dictionary assignment still uses `Dictionary.set` to enforce key and value types and read-only state.
-- These specializations use existing ABI 16 calls. Relink the export template with the updated runtime. Unchanged ABI 16 project objects can be reused.
 
 ## Theme fonts and text
 
-- ABI 16 interns literal keys for single-argument calls to `Control.get_theme_font` and `Control.get_theme_font_size`. The runtime looks up the current theme on every call, so changes to overrides take effect immediately. Dynamic keys and explicit theme types keep their existing call paths.
+- The compiler interns literal keys for single-argument calls to `Control.get_theme_font` and `Control.get_theme_font_size`. The runtime looks up the current theme on every call, so changes to overrides take effect immediately. Dynamic keys and explicit theme types keep their existing call paths.
 - For bound calls to `Font.get_string_size` with one to four arguments, the runtime can call the virtual C++ method directly. It checks the font, text, alignment, width and font size before calling. Other signatures and conversions use the method binding. Godot still measures the text on every call.
 - Object method calls skip builtin value dispatch and use Godot's normal call mechanism. The runtime can transfer ownership of a fresh result into its destination slot. Casts between temporary slots can use the reference held by a reference-counted source. Borrowed objects keep their lifetime checks.
 
