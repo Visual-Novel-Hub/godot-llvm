@@ -65,6 +65,21 @@ def check_samples(vm, *runs):
             require(samples[0] in run.splitlines(), prefix + run[:1000])
 
 
+def check_direct(game, vm=False):
+    mode = "-vm" if vm else ""
+    log = execute(game.name + "-direct" + mode, [game, "--headless", "--quit-after", "10", "--", "test-direct"],
+                  GODOT_LLVM_DISABLE=str(int(vm)), GODOT_LLVM_TRACE="0")
+    require("DIRECT_CALLS true" in log, log[-1200:])
+
+
+def check_dispatch(folder, strict):
+    registry = (folder / "bindings.gen.cpp").read_text().splitlines()
+    for method, typed in [("folded_chain", True), ("move_if", True), ("parent_offset", True),
+                          ("resolved_self", strict), ("virtual_offset", False), ("countdown", False)]:
+        row = next(row for row in registry if f"::{method}:" in row)
+        require(("&Adapter<" if typed else "&invoke_frame<") in row, row)
+
+
 def check(profile):
     log = export(profile, PRESET, profile == "debug")
     require("godot-llvm VM " not in log, log)
@@ -122,6 +137,7 @@ def check(profile):
                        b"godot_llvm_rt_packed_at", b"godot_llvm_rt_shader_parameter", b"godot_llvm_rt_theme_font",
                        b"godot_llvm_rt_recursive", b"godot_llvm_rt_recursive_self", b"godot_llvm_rt_array_index"):
             require(any(helper + b"\0" in data for data in objects), f"missing {helper!r}")
+        check_dispatch(folder, False)
         require(any("::linked_math:" in row and "&Adapter<" in row for row in registry), "missing cross-script call")
         require(any(b"godot_llvm_rt_exact_script" in data for data in objects), "missing script guard")
     for method in ("color_kernel", "tint_color", "typed_sum", "typed_energy", "packed_sum", "packed_energy", "packed_float", "packed_numbers", "packed_vectors",
@@ -137,6 +153,8 @@ def check(profile):
     command = [game, "--headless", "--quit-after", "10"]
     vm = execute(profile + "-vm", command, GODOT_LLVM_DISABLE="1", GODOT_LLVM_TRACE="1")
     native = execute(profile, command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
+    check_direct(game)
+    check_direct(game, vm=True)
     marker = "GODOT_LLVM_PASS 343 11 4"
     untraced = execute(profile + "-fast", command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="0")
     require(marker in untraced and "fingerprint mismatch" not in untraced, untraced[-1000:])
@@ -155,7 +173,7 @@ def check(profile):
         "ordered_dict_sum", "typed_vector_energy", "scaled_point_at", "packed_length_squared_at",
         "literal_contains", "check_specializations", "check_motion", "follow_point",
         "typed_sum", "typed_energy", "resized_array", "frame_accumulator",
-        "packed_sum", "packed_float", "packed_energy", "guarded_leaf", "offset_leaf", "linked_math",
+        "packed_sum", "packed_float", "packed_energy", "guarded_leaf", "offset_leaf",
         "variant_chain", "copy_slots", "local_chain", "branch_chain", "check_optimized", "packed_numbers", "packed_vectors",
         "scalar_limits", "scalar_mix", "scalar_angles", "scalar_rounding", "scalar_power", "scalar_class",
         "scalar_reduce", "scalar_direction", "scalar_integer_power", "frame_extrema", "frame_transforms", "frame_math", "frame_integer", "check_math",
@@ -170,7 +188,7 @@ def check(profile):
         "@implicit_new", "@implicit_ready", "@static_initializer", "_init", "_static_init", "record_step", "run_initializers",
     }
     if profile == "debug":
-        expected.update(("bump", "scale_leaf", "local_leaf"))
+        expected.update(("bump", "scale_leaf", "local_leaf", "linked_math"))
     require("godot-llvm unbound" not in native and calls.count("truncate_number") == 7, native[:1200])
     require(set(calls) == expected, f"unexpected native coverage: {set(calls) ^ expected}")
     # Both Parent and Child initialize each instance and its @onready fields.
@@ -370,6 +388,8 @@ def check_strict():
             folder = project / ".godot/godot-llvm" / SYSTEM / ARCH / profile
             manifest = (folder / "godot_llvm.objects").read_text().splitlines()
             require(manifest[6] == "godot-llvm/17-strict", manifest)
+            if profile == "release":
+                check_dispatch(folder, True)
             fields = any(b"godot_llvm_rt_field_payload" in (folder / obj).read_bytes() for obj in manifest[7:])
             require(fields == (profile == "release"), f"unexpected checked field access in {profile}")
             build(*FLAGS, f"target=template_{profile}", f"godot_llvm_generated={folder}")
@@ -377,6 +397,7 @@ def check_strict():
             saved = (DEST / ("regular" if profile == "release" else profile)).stat().st_size - game.stat().st_size
             require(saved > 0, f"{profile}: strict template did not shrink ({saved} bytes saved)")
             command = [game, *flags]
+            check_direct(game)
             output = execute(game.name, command, GODOT_LLVM_TRACE="1")
             require("GODOT_LLVM_PASS 343 11 4" in output and "godot-llvm unbound" not in output, output[-1500:])
             require(returns(output) == returns((DEST / f"{profile}.log").read_text()), "strict native trace differs")

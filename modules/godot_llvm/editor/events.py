@@ -47,6 +47,7 @@ hooks = {
     "write_endwhile": "godot_llvm_while_end(out)",
     "write_break": "godot_llvm_loop_jump(out, 0)",
     "write_continue": "godot_llvm_loop_jump(out, 1)",
+    "write_super_call": "super_call(p_target, p_function_name, p_arguments)",
     "write_call_self": "script_call(p_target, Address(Address::SELF), p_function_name, p_arguments)",
     "write_call": "script_call(p_target, p_base, p_function_name, p_arguments)",
 }
@@ -113,7 +114,6 @@ native = {
     "write_construct_dictionary": "container(p_target, {}, {}, p_arguments, true)",
     "write_construct_typed_dictionary": "container(p_target, p_key_type, p_value_type, p_arguments, true)",
     "write_call_gdscript_utility": 'emit("gd_utility", {id(p_target), intern(p_function)}, &p_arguments)',
-    "write_super_call": 'emit("super", {id(p_target), intern(p_function_name)}, &p_arguments)',
     "write_call_builtin_type_static": 'emit("builtin_static", {id(p_target), uint32_t(p_type), intern(p_method)}, &p_arguments)',
     "write_call_native_static": 'emit("native_static", {id(p_target), intern(p_class), intern(p_method), 0}, &p_arguments)',
     "write_call_native_static_validated": 'emit("native_static", {id(p_target), intern(p_method->get_instance_class()), intern(p_method->get_name()), 1}, &p_arguments)',

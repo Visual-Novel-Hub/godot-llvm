@@ -1191,6 +1191,11 @@ impl<'c> Native<'c> {
             Operation::Construct | Operation::NumericCast => {
                 self.call("construct", &[e.dst, e.tag], Some(&ids))
             }
+            Operation::Direct {
+                base: u32::MAX,
+                method,
+                ..
+            } => self.call("super", &[e.dst, *method], Some(&ids)),
             Operation::Direct { base, method, .. } => {
                 self.call("call", &[e.dst, *base, *method], Some(&ids))
             }
@@ -1591,11 +1596,7 @@ impl<'c> Native<'c> {
             _ => self
                 .ctx
                 .f32_type()
-                .vec_type(
-                    function::lanes(tag)
-                        .or_else(|| math::transform_width(tag))
-                        .ok_or_else(|| fatal("invalid math tag"))?,
-                )
+                .vec_type(function::width(tag).ok_or_else(|| fatal("invalid math tag"))?)
                 .into(),
         };
         let value = self.b.build_load(ty, ptr, "operand")?;
@@ -1966,7 +1967,7 @@ impl<'c> Native<'c> {
                     v.into()
                 }
                 Operation::Direct { symbol, .. } => {
-                    function::call_leaf(self.ctx, &self.module, &self.b, symbol, e.tag, &args)?
+                    function::call_direct(self.ctx, &self.module, &self.b, symbol, e.tag, &args)?
                 }
 
                 Operation::Binary(8) if math::transform_width(e.inputs[0].1).is_some() => {

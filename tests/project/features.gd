@@ -818,3 +818,23 @@ func unwrap(value: Variant) -> Variant:
 	if value is Array:
 		return super.unwrap(value)
 	return 42
+
+static func folded_chain() -> int:
+	var v := Other.move_if(Vector3(3, 0, 0), Other.flip(false))
+	return int(v.x)
+
+func resolved_self(x: int) -> int:
+	return add_pair(x, 4)
+
+func parent_offset(x: int) -> int:
+	return super.offset_leaf(x)
+
+func check_direct_calls() -> bool:
+	var box := AABB(Vector3.ONE, Vector3(2, 3, 4))
+	if Other.copy_box(box) != box or Other.move_if(Vector3.ONE, false) != Vector3.ONE:
+		return false
+	if folded_chain() != 7 or resolved_self(3) != 7 or parent_offset(3) != 10:
+		return false
+	if Other.countdown(4) != 4 or OverrideLeaf.new().virtual_offset(3) != 22:
+		return false
+	return virtual_offset(3) == 10

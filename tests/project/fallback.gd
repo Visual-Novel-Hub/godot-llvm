@@ -22,3 +22,31 @@ func unwrap(value: Variant) -> Variant:
 			return unwrap(value[0])
 		_:
 			return value
+
+func virtual_offset(x: int) -> int:
+	return offset_leaf(x)
+
+func add_pair(a: int, b: int) -> int:
+	return a + b
+
+static func move_if(v: Vector3, enabled: bool) -> Vector3:
+	if enabled:
+		return shift_twice(v)
+	return v
+
+static func shift_twice(v: Vector3) -> Vector3:
+	return shift_once(shift_once(v))
+
+static func shift_once(v: Vector3) -> Vector3:
+	return v + Vector3(2, 1, 0)
+
+static func flip(value: bool) -> bool:
+	return not value
+
+static func copy_box(box: AABB) -> AABB:
+	return box
+
+static func countdown(x: int) -> int:
+	if x <= 0:
+		return 0
+	return countdown(x - 1) + 1

@@ -338,6 +338,10 @@ static func transform_leaf(value: Variant) -> Variant:
 
 
 func _ready() -> void:
+	if OS.get_cmdline_user_args().has("test-direct"):
+		print("DIRECT_CALLS ", preload("res://features.gd").new().check_direct_calls())
+		get_tree().quit()
+		return
 	if OS.get_cmdline_user_args().has("test-metadata"):
 		var path := "res://features.gd"
 		var script: GDScript = load(path)

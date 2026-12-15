@@ -440,12 +440,7 @@ impl<'c> Function<'c> {
 
     fn allocate(&mut self, a: Address, initial: Value<'c>) -> Result<()> {
         let entry = self.function.unwrap().get_first_basic_block().unwrap();
-        if let Some(first) = entry.get_first_instruction() {
-            self.alloc.position_before(&first)
-        } else {
-            self.alloc.position_at_end(entry)
-        }
-        let ptr = self.alloc.build_alloca(ty(self.c, a.ty, false)?, "slot")?;
+        let ptr = entry_slot(&self.alloc, entry, ty(self.c, a.ty, false)?)?;
         self.slots
             .insert((a.kind, a.index), (a.ty, Slot::Variable(ptr)));
         self.b.build_store(ptr, initial)?;
@@ -727,7 +722,7 @@ impl<'c> Function<'c> {
             .collect::<Result<Vec<_>>>()?;
         self.store(
             dst,
-            call_leaf(self.c, &self.module, &self.b, name, dst.ty, &values)?,
+            call_direct(self.c, &self.module, &self.b, name, dst.ty, &values)?,
         )
     }
 
@@ -1145,7 +1140,21 @@ impl<'c> Function<'c> {
         Ok(())
     }
 }
-pub(crate) fn call_leaf<'c>(
+
+fn entry_slot<'c>(
+    alloc: &Builder<'c>,
+    entry: BasicBlock<'c>,
+    ty: BasicTypeEnum<'c>,
+) -> Result<PointerValue<'c>> {
+    if let Some(first) = entry.get_first_instruction() {
+        alloc.position_before(&first);
+    } else {
+        alloc.position_at_end(entry);
+    }
+    Ok(alloc.build_alloca(ty, "slot")?)
+}
+
+pub(crate) fn call_direct<'c>(
     c: &'c Context,
     module: &Module<'c>,
     b: &Builder<'c>,
@@ -1153,13 +1162,64 @@ pub(crate) fn call_leaf<'c>(
     result: u32,
     args: &[Value<'c>],
 ) -> Result<Value<'c>> {
-    let params = args.iter().map(|a| a.get_type().into()).collect::<Vec<_>>();
-    let ft = ty(c, result, true)?.fn_type(&params, false);
+    // Match Function::start and emit_return. Keep aggregate copies in the
+    // entry block even for calls in loops. Inlining lets SROA remove them.
+    let slot = |ty: BasicTypeEnum<'c>| -> Result<PointerValue<'c>> {
+        let caller = b.get_insert_block().unwrap().get_parent().unwrap();
+        entry_slot(
+            &c.create_builder(),
+            caller.get_first_basic_block().unwrap(),
+            ty,
+        )
+    };
+    let mut operands = Vec::with_capacity(args.len() + 1);
+    let output = if width(result).is_some() {
+        let ptr = slot(ty(c, result, false)?)?;
+        operands.push(Value::from(ptr));
+        Some(ptr)
+    } else {
+        None
+    };
+    for &arg in args {
+        operands.push(match arg {
+            Value::VectorValue(v) => {
+                let ptr = slot(v.get_type().into())?;
+                b.build_store(ptr, v)?;
+                ptr.into()
+            }
+            Value::IntValue(v) if v.get_type() == c.bool_type() => {
+                b.build_int_z_extend(v, c.i32_type(), "direct.bool")?.into()
+            }
+            _ => arg,
+        });
+    }
+    let params = operands
+        .iter()
+        .map(|a| a.get_type().into())
+        .collect::<Vec<_>>();
+    let ft = if output.is_some() {
+        c.void_type().fn_type(&params, false)
+    } else {
+        ty(c, result, true)?.fn_type(&params, false)
+    };
     let fun = crate::llvm::function(module, name, ft)?;
-    let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
-    Ok(b.build_call(fun, &args, "direct")?
-        .try_as_basic_value()
-        .unwrap_basic())
+    let args = operands.into_iter().map(Into::into).collect::<Vec<_>>();
+    let call = b.build_call(fun, &args, "direct")?;
+    if let Some(ptr) = output {
+        return Ok(b.build_load(ty(c, result, false)?, ptr, "direct.result")?);
+    }
+    let value = call.try_as_basic_value().unwrap_basic();
+    if result == BOOL {
+        return Ok(b
+            .build_int_compare(
+                IP::NE,
+                value.into_int_value(),
+                c.i32_type().const_zero(),
+                "direct.test",
+            )?
+            .into());
+    }
+    Ok(value)
 }
 
 pub(crate) fn real<'c>(

@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 
-from verify import ARCH, DEST, FLAGS, PRESET, PROJECT, SYSTEM, binary, build, execute, prepare, require
+from verify import ARCH, DEST, FLAGS, PRESET, PROJECT, SYSTEM, binary, build, check_direct, execute, prepare, require
 
 
 def check_arm64(folder, obj):
@@ -24,6 +24,8 @@ def check_arm64(folder, obj):
         symbol = re.search(rf"::{method}:\d+.*?&invoke_frame<(godot_llvm_fn_\w+)>", registry)
         require(symbol and "cmeq.16b" in asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0], method)
     require("_godot_llvm_rt_dict_payload" in asm, "missing typed dictionary read")
+    folded = body("folded_chain")
+    require(re.search(r"\bmov\s+w0, #(?:0x)?7\b", folded) and not re.search(r"\b(bl|blr|b)\s", folded), folded)
     linked = body("linked_math")
     # Both leaf calls inline. GDScript doubles keep separate rounding, and
     # LLVM can lower multiplication by 2.0 to an addition.
@@ -62,6 +64,8 @@ def main():
         log = execute(mode, [game, "--headless", "--quit-after", "10"], GODOT_LLVM_DISABLE="0",
                       GODOT_LLVM_TRACE="0", GODOT_LLVM_PROFILE_OUT=str(profile) if training else "")
         require("GODOT_LLVM_PASS 343 11 4" in log and "fingerprint mismatch" not in log, log[-1200:])
+        if not training:
+            check_direct(game)
         rows = profile.read_text().splitlines()
         require(files[0].startswith(rows[0][:24]) and len(rows[0]) == 64, "profile fingerprint mismatch")
         sites = {int(row.split()[0]) >> 31 for row in rows[1:]}

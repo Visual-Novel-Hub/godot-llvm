@@ -6,7 +6,8 @@
 struct Binding {
 	GDScriptFunction *function = nullptr;
 	int lambda_id = 0;
-	String key, symbol, signature, qualified;
+	String key, symbol, signature, qualified, abi;
+	PackedStringArray dependencies;
 	PackedStringArray parameters;
 	String result;
 	bool frame = false;
@@ -14,13 +15,58 @@ struct Binding {
 	bool checked = false;
 	bool guarded = false;
 	bool vector_result = false;
+	bool direct_types = false;
 	Vector<AotField> fields;
+
+	bool direct_candidate() const {
+		return direct_types && !qualified.is_empty() && !frame && !receiver && !guarded && !checked && fields.is_empty();
+	}
+};
+
+struct ClassIndex {
+	bool strict = false;
+	HashMap<String, String> parents;
+	HashSet<String> methods, overridden;
+
+	// Snapshot the linked classes before reload clears their method tables.
+	void add(GDScript *script) {
+		const String owner = script->get_fully_qualified_name();
+		if (script->get_base().is_valid()) {
+			parents.insert(owner, script->get_base()->get_fully_qualified_name());
+		}
+		for (const auto &method : script->get_member_functions()) {
+			const String suffix = "::" + String(method.key);
+			methods.insert(owner + suffix);
+			if (strict) {
+				for (Ref<GDScript> base = script->get_base(); base.is_valid(); base = base->get_base()) {
+					overridden.insert(base->get_fully_qualified_name() + suffix);
+				}
+			}
+		}
+		for (const auto &child : script->get_subclasses()) {
+			add(child.value.ptr());
+		}
+	}
+
+	String resolve(String owner, const StringName &method, bool super) const {
+		const String suffix = "::" + String(method);
+		while (super || !methods.has(owner + suffix)) {
+			const String *base = parents.getptr(owner);
+			if (!base) {
+				return {};
+			}
+			owner = *base;
+			super = false;
+		}
+		return owner + suffix;
+	}
 };
 
 // Shared by all objects emitted for one linked project.
 struct NamePool {
 	String vm_only;
 	bool report_types = false;
+	ClassIndex classes;
 	HashMap<String, Vector<AotField>> layouts;
 	HashMap<StringName, uint32_t> ids;
 	PackedStringArray values;
@@ -63,6 +109,7 @@ struct ScriptExport {
 	class GodotLLVMMetadata *metadata = nullptr;
 	bool full_bytecode = false;
 	bool direct_fields = false;
+	int probe_calls = 0;
 
 	Error run(GDScript *script, bool debug);
 };

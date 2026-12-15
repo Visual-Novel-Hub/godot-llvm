@@ -36,6 +36,11 @@ bool aggregate_type(uint32_t type) {
 			(type >= Variant::PLANE && type <= Variant::TRANSFORM3D);
 }
 
+bool direct_type(uint32_t type) {
+	return type == Variant::BOOL || type == Variant::INT || type == Variant::FLOAT ||
+			(sizeof(real_t) == 4 && aggregate_type(type));
+}
+
 // Compact integers encode their bit width in the low byte. These ABI
 // tags never replace Variant tags in script signatures or bytecode.
 enum AbiType : uint32_t {
@@ -624,16 +629,19 @@ class Generator final : public GDScriptCodeGenerator {
 	void begin(GDScript *script, const StringName &name, bool is_static, const GDScriptDataType &result) {
 		owner = script;
 		method = name;
-		binding.signature = String(is_static ? "S" : "I") + itos(tag(result));
+		binding.abi = String(is_static ? "S" : "I") + itos(tag(result));
+		if (!lambda_id) {
+			binding.qualified = owner->get_fully_qualified_name() + "::" + String(method);
+		}
 		if (unit.targets && !lambda_id) {
-			const String key = owner->get_fully_qualified_name() + "::" + String(method);
-			if (const auto *fields = unit.names.layouts.getptr(key)) {
+			if (const auto *fields = unit.names.layouts.getptr(binding.qualified)) {
 				binding.fields = *fields;
 				binding.guarded = true;
 			}
 		}
 		const bool no_result = explicit_void && !binding.fields.is_empty();
 		const uint32_t abi = no_result ? uint32_t(VOID_RESULT) : result_repr ? result_repr : tag(result);
+		binding.direct_types = direct_type(abi);
 		binding.vector_result = aggregate_type(abi);
 		binding.result = no_result ? String("void") : abi_type(abi);
 		const String symbol = unit.prefix + itos(unit.next++);
@@ -663,7 +671,7 @@ class Generator final : public GDScriptCodeGenerator {
 			++this->optional;
 			godot_llvm_reject(out, "default argument");
 		}
-		binding.signature += "," + itos(tag(type));
+		binding.abi += "," + itos(tag(type));
 		const int index = binding.parameters.size();
 		uint32_t abi = tag(type);
 		if (index < parameter_repr.size() && parameter_repr[index]) {
@@ -674,6 +682,7 @@ class Generator final : public GDScriptCodeGenerator {
 			}
 		}
 		check_precision(abi);
+		binding.direct_types &= direct_type(abi);
 		const bool packed_vector = abi == Variant::PACKED_VECTOR2_ARRAY || abi == Variant::PACKED_VECTOR3_ARRAY || abi == Variant::PACKED_VECTOR4_ARRAY;
 		if (packed_vector && sizeof(real_t) != 4) {
 			godot_llvm_reject(out, "double precision packed vectors");
@@ -1006,42 +1015,68 @@ class Generator final : public GDScriptCodeGenerator {
 		}
 	}
 
-	bool direct(const Address &dst, const Address &base, const StringName &name, const Vector<Address> &args) {
-		if (!unit.targets || unit.targets->is_empty() || pattern_only || name == SNAME("_ready")) {
+	bool direct(const Address &dst, const Address &base, const StringName &name, const Vector<Address> &args, bool super = false) {
+		const uint32_t result = tag(dst.type);
+		if ((unit.targets && unit.targets->is_empty()) || pattern_only || name == SNAME("_ready") || !direct_type(result)) {
 			return false;
 		}
-		GDScript *script = nullptr;
 		const bool self = base.mode == Address::SELF || base.mode == Address::CLASS;
 		const bool constant = base.mode == Address::CONSTANT && classes.has(base.address);
-		if (self) {
-			script = owner;
-		} else if (constant) {
-			script = classes[base.address];
-		} else {
-			script = Object::cast_to<GDScript>(base.type.script_type);
-		}
+		const bool is_static = constant || base.mode == Address::CLASS;
+		GDScript *script = self ? owner : constant ? classes[base.address] : Object::cast_to<GDScript>(base.type.script_type);
 		if (!script) {
 			return false;
 		}
-		const Binding *fn = unit.targets->getptr(script->get_fully_qualified_name() + "::" + String(name));
-		if (!fn || fn->parameters.size() != args.size() || fn->result != abi_type(tag(dst.type))) {
+		const String receiver = script->get_fully_qualified_name();
+		const String key = unit.names.classes.resolve(receiver, name, super);
+		if (key.is_empty()) {
 			return false;
 		}
-		const bool is_static = fn->signature.begins_with("S");
-		if (is_static != (constant || base.mode == Address::CLASS)) {
+		// In an open project a new subclass can appear after export. An
+		// explicit object can also be null or freed, even in strict mode.
+		// A frame can run callbacks that detach or replace its script.
+		// Only a proven receiver-independent caller can elide the self check.
+		const bool fixed_self = self && unit.names.classes.strict && !unit.names.classes.overridden.has(key) &&
+				(!unit.targets || unit.targets->has(binding.qualified));
+		const bool fixed = is_static || super || fixed_self;
+		if (!unit.targets && !fixed) {
 			return false;
 		}
-		LocalVector<AotAddress> inputs;
-		for (int i = 0; i < args.size(); ++i) {
-			const uint32_t type = tag(args[i].type);
-			if ((type != Variant::INT && type != Variant::FLOAT) || abi_type(type) != fn->parameters[i]) {
+		String abi = String(is_static ? "S" : "I") + itos(result);
+		for (const Address &arg : args) {
+			const uint32_t type = tag(arg.type);
+			if (!direct_type(type)) {
 				return false;
 			}
-			inputs.push_back(addr(args[i]));
+			abi += "," + itos(type);
 		}
-		const uint32_t expected = is_static ? UINT32_MAX : self ? 0 : intern(script->get_fully_qualified_name()) + 1;
-		godot_llvm_direct(out, addr(dst), fn->symbol.utf8().get_data(), id(base), intern(name), expected, inputs.ptr(), inputs.size());
+		String symbol;
+		if (unit.targets) {
+			const Binding *fn = unit.targets->getptr(key);
+			if (!fn || fn->abi != abi) {
+				return false;
+			}
+			symbol = fn->symbol;
+		} else {
+			// Probe the typed body with a distinct declaration per call. This
+			// module is discarded. Only proven dependencies reach emission.
+			binding.dependencies.push_back(key + "/" + abi);
+			symbol = "probe_" + itos(unit.probe_calls++);
+		}
+		LocalVector<AotAddress> inputs;
+		for (const Address &arg : args) {
+			inputs.push_back(addr(arg));
+		}
+		const uint32_t expected = fixed ? UINT32_MAX : self ? 0 : intern(receiver) + 1;
+		godot_llvm_direct(out, addr(dst), symbol.utf8().get_data(), super ? UINT32_MAX : id(base), intern(name), expected, inputs.ptr(), inputs.size());
 		return true;
+	}
+
+	void super_call(const Address &dst, const StringName &name, const Vector<Address> &args) {
+		if (!direct(dst, Address(Address::SELF), name, args, true)) {
+			godot_llvm_reject(out, "dynamic super call");
+			emit("super", { id(dst), intern(name) }, &args);
+		}
 	}
 
 	void script_call(const Address &dst, const Address &base, const StringName &name, const Vector<Address> &args) {
@@ -1064,7 +1099,7 @@ class Generator final : public GDScriptCodeGenerator {
 	}
 
 	void dispatch(const Address &dst, const StringName &name, const Vector<Address> &args) {
-		if (!args.is_empty() || binding.signature.begins_with("S")) {
+		if (!args.is_empty() || binding.abi.begins_with("S")) {
 			godot_llvm_reject(out, "unsupported method arguments or receiver");
 			return;
 		}
@@ -1075,7 +1110,6 @@ class Generator final : public GDScriptCodeGenerator {
 	void finish(GDScriptFunction *fn) {
 		binding.signature = fn->aot_signature();
 		emit("layout", { uint32_t(fn->aot_temp_base()), uint32_t(fn->get_max_stack_size()) });
-		binding.qualified = lambda_id ? String() : owner->get_fully_qualified_name() + "::" + String(method);
 		if (!binding.qualified.is_empty() && binding.qualified == unit.names.vm_only) {
 			godot_llvm_vm_only(out, "GODOT_LLVM_VM_ONLY");
 		}

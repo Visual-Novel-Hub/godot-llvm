@@ -1562,3 +1562,67 @@ fn string_tests_and_boolean_match_operators_feed_branches() {
         assert!(ir.contains("call i32 @godot_llvm_rt_binary") && !ir.contains("profile_binary"));
     }
 }
+
+#[test]
+fn direct_calls_match_boolean_and_aggregate_abi() {
+    // All aggregates travel by pointer, including the hidden return slot.
+    // Test the fallback path too, since its receiver must stay bound to super.
+    let ctx = Context::create();
+    for tag in [5, 7, 9, 11, 12, 14, 15, 16, 17, 18, 20] {
+        let mut f =
+            native::Native::new(&ctx, ctx.create_module("caller"), "caller".into()).unwrap();
+        let args = [
+            Address { ty: tag, ..ARG },
+            Address {
+                ty: BOOL,
+                index: 4,
+                ..ARG
+            },
+        ];
+        let dst = Address { ty: tag, ..TMP };
+        f.direct(dst, "select_value", u32::MAX, 1, u32::MAX, &args)
+            .unwrap();
+        f.finish().unwrap();
+        f.module.verify().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        assert!(
+            ir.contains("declare void @select_value(ptr, ptr, i32)"),
+            "{ir}"
+        );
+        assert!(ir.contains("call i32 @godot_llvm_rt_super("), "{ir}");
+        assert!(
+            !ir.contains("godot_llvm_rt_exact_script") && !ir.contains("godot_llvm_rt_call("),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn direct_boolean_result_folds_into_a_branch() {
+    let session = session(c"x86_64-unknown-linux-gnu", 1);
+    let e = session.0;
+    let flag = Address { ty: BOOL, ..TMP };
+    let pred = c"godot_llvm_fn_positive";
+    godot_llvm_begin_script(e, c"direct.gd".as_ptr());
+    godot_llvm_begin_function(e, pred.as_ptr(), BOOL);
+    godot_llvm_parameter(e, ARG);
+    godot_llvm_declare(e, flag);
+    godot_llvm_constant(e, 0, INT, 0);
+    godot_llvm_binary(e, flag, 4, ARG, ONE);
+    godot_llvm_return_value(e, flag);
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    godot_llvm_begin_function(e, c"godot_llvm_fn_answer".as_ptr(), INT);
+    godot_llvm_declare(e, flag);
+    godot_llvm_constant(e, 0, INT, 7);
+    godot_llvm_direct(e, flag, pred.as_ptr(), 0, 0, u32::MAX, &ONE, 1);
+    godot_llvm_if_begin(e, flag);
+    godot_llvm_return_value(e, ONE);
+    godot_llvm_if_end(e);
+    assert_eq!(godot_llvm_finish_function(e), 0);
+    assert_eq!(godot_llvm_uses_frame(e), 0);
+    let ir = optimized_ir(e);
+    assert!(
+        ir.contains("ret i64 7") && !ir.contains("call i32 @godot_llvm_fn_positive"),
+        "{ir}"
+    );
+}

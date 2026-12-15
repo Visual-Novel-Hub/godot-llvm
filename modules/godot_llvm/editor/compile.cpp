@@ -233,10 +233,15 @@ Error compile_project(const AotTarget &target, String &digest) {
 	LinkInputs inputs;
 	inputs.names.report_types = OS::get_singleton()->get_environment("GODOT_LLVM_REPORT_TYPES") == "1";
 	inputs.names.vm_only = OS::get_singleton()->get_environment("GODOT_LLVM_VM_ONLY");
-	// Discover eligible leaf signatures first, independent of file or method
-	// order. Never specialize a receiver-dependent, guarded or checked body.
 	HashMap<String, Binding> targets;
 	if (!target.debug) {
+		inputs.names.classes.strict = target.strict;
+		for (const String &path : paths) {
+			inputs.names.classes.add(sources.scripts[path].ptr());
+		}
+		Vector<Binding> candidates;
+		HashMap<String, Vector<int>> callers;
+		Vector<int> pending, ready;
 		for (const String &path : paths) {
 			ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 			ScriptExport probe{ inputs.names, out, path, "godot_llvm_fn_" + path.sha256_text().substr(0, 24) + "_", 0, {} };
@@ -247,8 +252,30 @@ Error compile_project(const AotTarget &target, String &digest) {
 				if (!fn.qualified.is_empty() && fn.frame && !fn.fields.is_empty()) {
 					inputs.names.layouts.insert(fn.qualified, fn.fields);
 				}
-				if (!fn.qualified.is_empty() && !fn.frame && !fn.receiver && !fn.guarded && !fn.checked && (fn.result == "double" || fn.result == "int64_t")) {
-					targets.insert(fn.qualified, fn);
+				if (!fn.direct_candidate()) {
+					continue;
+				}
+				const int index = candidates.size();
+				candidates.push_back(fn);
+				pending.push_back(fn.dependencies.size());
+				if (fn.dependencies.is_empty()) {
+					ready.push_back(index);
+				}
+				for (const String &key : fn.dependencies) {
+					callers[key].push_back(index);
+				}
+			}
+		}
+		// Each resolved signature releases its callers. Missing targets, ABI
+		// mismatches and cycles stay pending. No repeated script reloads.
+		for (int i = 0; i < ready.size(); ++i) {
+			const Binding &fn = candidates[ready[i]];
+			targets.insert(fn.qualified, fn);
+			if (const auto *uses = callers.getptr(fn.qualified + "/" + fn.abi)) {
+				for (int caller : *uses) {
+					if (--pending.write[caller] == 0) {
+						ready.push_back(caller);
+					}
 				}
 			}
 		}
@@ -280,7 +307,9 @@ Error compile_project(const AotTarget &target, String &digest) {
 		ERR_FAIL_COND_V_MSG(godot_llvm_finish_script(out, object.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 		for (const Binding &fn : unit.bindings) {
 			const Binding *original = targets.getptr(fn.qualified);
-			ERR_FAIL_COND_V_MSG(original && (original->symbol != fn.symbol || fn.frame || original->signature != fn.signature), ERR_INVALID_DATA, "Changed AOT target " + fn.qualified);
+			ERR_FAIL_COND_V_MSG(original && (!fn.direct_candidate() || original->symbol != fn.symbol ||
+					original->abi != fn.abi || original->signature != fn.signature),
+					ERR_INVALID_DATA, "Changed AOT target " + fn.qualified);
 		}
 		err = inputs.append(out, unit.bindings);
 		ERR_FAIL_COND_V(err != OK, err);

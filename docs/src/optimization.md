@@ -16,6 +16,30 @@ GODOT_LLVM_LTO=1 "$editor" --headless --path "$project" \
 Rust merges the script bitcode in memory before O2. Each target with native code gets one object.
 Older files can remain in the output directory. SCons reads the current manifest.
 
+With LTO, LLVM can inline [direct calls](runtime.md#calls) across script files and evaluate whole chains with constant inputs. For example, put the following functions in `res://numbers.gd`.
+
+```gdscript
+extends RefCounted
+
+static func add(a: int, b: int) -> int:
+    return a + b
+
+static func add_four(a: int) -> int:
+    return add(a, 4)
+```
+
+In a second script, LLVM can reduce the body of `answer` to `return 7`.
+
+```gdscript
+extends RefCounted
+const Numbers = preload("res://numbers.gd")
+
+static func answer() -> int:
+    return Numbers.add_four(3)
+```
+
+Calls within a single file already share an LLVM module in release builds. LLVM decides which calls to inline. These optimizations do not change the rules for GDScript `const` declarations.
+
 ## Train a release build
 
 The next example uses LTO and PGO on macOS or Linux.
