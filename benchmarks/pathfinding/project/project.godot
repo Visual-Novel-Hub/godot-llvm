@@ -1,0 +1,21 @@
+config_version=5
+
+[application]
+config/name="Relay · Recursive pathfinding"
+run/main_scene="res://yard_2d.tscn"
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=800
+window/stretch/mode="canvas_items"
+
+[physics]
+3d/physics_engine="GodotPhysics3D"
+2d/physics_engine="GodotPhysics2D"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+anti_aliasing/quality/msaa_3d=2
+
+[godot_llvm]
+export/full_bytecode=true

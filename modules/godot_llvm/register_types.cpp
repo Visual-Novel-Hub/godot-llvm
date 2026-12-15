@@ -129,12 +129,15 @@ extern "C" int32_t godot_llvm_dispatch_bool(const char *method) {
 	return bool(value);
 }
 
-void trace(GDScriptFunction *fn) {
+void trace(GDScriptFunction *fn, uint64_t count) {
 	static const bool enabled = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE") == "1";
 	if (enabled) {
 		static const bool qualified = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE_BINDINGS") == "1";
 		const String prefix = qualified ? fn->get_script()->get_fully_qualified_name() + "::" : String();
-		print_line("godot-llvm returned " + prefix + String(fn->get_name()));
+		const String event = "godot-llvm returned " + prefix + String(fn->get_name());
+		for (uint64_t i = 0; i < count; ++i) {
+			print_line(event);
+		}
 	}
 }
 

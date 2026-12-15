@@ -12,6 +12,16 @@
 #include "modules/gdscript/gdscript_cache.h"
 #include "modules/gdscript/gdscript_utility_callable.h"
 
+// Defined by gdscript_vm.cpp. Match the VM's initial values, including
+// nonzero defaults such as the identity transform.
+extern void (*type_init_function_table[])(Variant *);
+
+void GodotLLVMMetadata::init_temporaries(GDScriptFunction *fn, Variant *stack) {
+	for (const auto &item : fn->temporary_slots) {
+		type_init_function_table[item.second](&stack[item.first]);
+	}
+}
+
 namespace {
 HashMap<String, PackedByteArray> records;
 GodotLLVM::Table table;

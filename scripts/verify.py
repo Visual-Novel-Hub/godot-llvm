@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from pathlib import Path
 from unittest.mock import patch
 
@@ -65,17 +66,23 @@ def check_samples(vm, *runs):
             require(samples[0] in run.splitlines(), prefix + run[:1000])
 
 
-def check_dfs(game, vm, size):
-    # Independent preorder traversal using an explicit stack.
-    pending = [1]
+def tree_hash(size, *, breadth_first):
+    # Push right before left. FIFO visits the right subtree first, LIFO the left.
+    pending = deque([1])
+    take = pending.popleft if breadth_first else pending.pop
     tree = 0
     while pending:
-        node = pending.pop()
+        node = take()
         tree = (tree * 31 + node) & 0x7fffffff
         if node * 2 + 1 <= size:
             pending.append(node * 2 + 1)
         if node * 2 <= size:
             pending.append(node * 2)
+    return tree
+
+
+def check_dfs(game, vm, size):
+    tree = tree_hash(size, breadth_first=False)
     chain = 0
     for node in range(1, size + 1):
         chain = (chain * 31 + node) & 0x7fffffff
@@ -85,6 +92,18 @@ def check_dfs(game, vm, size):
                   GODOT_LLVM_DISABLE=str(int(vm)), GODOT_LLVM_TRACE="0")
     expected = ["DFS_GRAPH [0, 1, 3, 4, 5, 2]", f"DFS_TREE {size} {tree} {tree}", f"DFS_CHAIN {size} {chain}"]
     require([line for line in log.splitlines() if line.startswith("DFS_")] == expected, log[-1200:])
+
+
+def check_bfs(game, vm, size, trace=False):
+    tree = tree_hash(size, breadth_first=True)
+    name = f"{game.name}-bfs-{size}" + ("-vm" if vm else "")
+    log = execute(name, [game, "--headless", "--quit-after", "10", "--", "test-bfs", str(size)],
+                  GODOT_LLVM_DISABLE=str(int(vm)), GODOT_LLVM_TRACE=str(int(trace)))
+    expected = ["BFS_GRAPH [0, 2, 1, 4, 5, 3]", f"BFS_TREE {size} {tree} {tree}"]
+    require([line for line in log.splitlines() if line.startswith("BFS_")] == expected, log[-1200:])
+    if trace:
+        for method, count in (("bfs_graph", 7), ("bfs_levels", size.bit_length() + 1)):
+            require(log.splitlines().count(f"godot-llvm returned {method}") == count, log[-1200:])
 
 
 def check_direct(game, vm=False, deep=True):
@@ -97,19 +116,25 @@ def check_direct(game, vm=False, deep=True):
                   GODOT_LLVM_DISABLE=str(int(vm)), GODOT_LLVM_TRACE="0")
     require(f"TAIL_CALLS {depth} true" in log, log[-1200:])
     check_dfs(game, vm, 12)
+    check_bfs(game, vm, 12, trace=deep and not vm)
     if deep and not vm:
         check_dfs(game, vm, depth)
+        check_bfs(game, vm, depth)
 
 
 def check_dispatch(folder, strict):
     registry = (folder / "bindings.gen.cpp").read_text().splitlines()
     for method, typed in [("folded_chain", True), ("move_if", True), ("parent_offset", True),
-                          ("resolved_self", strict), ("virtual_offset", False), ("countdown", False),
+                          ("resolved_self", strict), ("virtual_offset", False), ("countdown", True),
+                          ("factorial", True), ("sum_to", True),
                           ("tail_sum", True), ("tail_even", True), ("tail_odd", True), ("tail_swap", True),
-                          ("dfs_tree", False), ("dfs_tail", True),
-                          ("mixed_a", False), ("mixed_b", False)]:
+                          ("dfs_tail", True), ("bfs_tail", True)]:
         row = next(row for row in registry if f"::{method}:" in row)
         require(("&Adapter<" if typed else "&invoke_frame<") in row, row)
+    for method in ("dfs_graph", "dfs_tree", "bfs_graph", "bfs_levels", "frame_swap", "unwind",
+                   "fibonacci", "recursive_instance", "mixed_a", "mixed_b", "retain_local", "retain_array"):
+        row = next(row for row in registry if f"fallback.gd::{method}:" in row)
+        require("&invoke_recursive<" in row, row)
     for method in ("tail_instance", "first_step", "second_step"):
         row = next(row for row in registry if f"fallback.gd::{method}:" in row)
         require("&Adapter<" in row and "_wide" in row, row)

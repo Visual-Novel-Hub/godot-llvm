@@ -105,11 +105,27 @@ struct Receiver {
 	Receiver(const Receiver &) = delete;
 };
 
-void trace(GDScriptFunction *fn);
+void trace(GDScriptFunction *fn, uint64_t count = 1);
 void save_profile();
 
 using FrameBody = int32_t (*)(void *, uint32_t, void *, void *, int *);
 extern bool inline_slots;
+
+// Only non-suspending frame groups use this entry. The high bit selects
+// a single step from the dispatcher, never a GDScript await resume point.
+inline constexpr uint32_t RECURSIVE_STEP = 1u << 31;
+int32_t run_recursive(GDScriptFunction::NativeFrame &frame);
+
+template <FrameBody Symbol>
+int32_t invoke_recursive(void *data, uint32_t pc) {
+	auto &frame = *static_cast<GDScriptFunction::NativeFrame *>(data);
+	if (!(pc & RECURSIVE_STEP)) {
+		return run_recursive(frame);
+	}
+	Variant *stack = inline_slots ? frame.stack : nullptr;
+	Variant *temps = stack ? stack + frame.function->aot_temp_base() : nullptr;
+	return Symbol(data, pc & ~RECURSIVE_STEP, stack, temps, &frame.line);
+}
 
 template <FrameBody Symbol>
 int32_t invoke_frame(void *data, uint32_t pc) {

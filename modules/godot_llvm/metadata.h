@@ -61,5 +61,12 @@ public:
 	static Error activate();
 	static void clear();
 	static Error load(GDScript *script);
+	// Recursive frame steps use the same validated metadata as VM entry.
+	static GDScriptFunction::NativeBody body(GDScriptFunction *fn) { return fn->native_body; }
+	static bool accepts(GDScriptFunction *fn, int index, const Variant &arg) {
+		const auto &type = fn->argument_types[index];
+		return !type.has_type() || type.is_type(arg, false);
+	}
+	static void init_temporaries(GDScriptFunction *fn, Variant *stack);
 #endif
 };

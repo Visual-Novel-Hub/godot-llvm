@@ -840,6 +840,12 @@ func check_direct_calls() -> bool:
 	return virtual_offset(3) == 10
 
 class TailOverride extends Other:
+	func recursive_instance(n: int) -> int:
+		return 90 + n
+
+	func enter_recursive() -> int:
+		return super.recursive_instance(3)
+
 	func tail_instance(n: int, acc: int) -> int:
 		return acc + 100
 
@@ -851,6 +857,28 @@ class TailOverride extends Other:
 
 static func check_tails(n: int) -> bool:
 	var expected := (n * (n + 1)) >> 1
+	if Other.countdown(n) != n or Other.sum_to(n) != expected or Other.factorial(12) != 479001600:
+		return false
+	if Other.fibonacci(12) != 144 or TailOverride.new().enter_recursive() != -89:
+		return false
+	var state := {}
+	var a: Array[int] = [3]
+	var b: Array[int] = [8]
+	if Other.frame_swap(n + 1, state, a, b) != 8 or state[0] != 1:
+		return false
+	if not Other.retain_local(3, state) or state[0].get_ref() != null:
+		return false
+	if not Other.retain_array(3, state) or state[0].get_ref() != null:
+		return false
+	var steps := mini(n, 100000)
+	var path: Array[int] = []
+	if Other.unwind(steps, path) != steps or path.size() != steps:
+		return false
+	for i in steps:
+		if path[i] != i * 2 + 3:
+			return false
+	if Other.new().recursive_instance(steps) != steps >> 1 or Other.mixed_a(steps) != steps >> 1:
+		return false
 	if Other.tail_sum(n, 0) != expected or Other.new().tail_instance(n, 0) != expected:
 		return false
 	if not Other.tail_even(n) or not Other.tail_odd(n + 1) or Other.tail_odd(n):

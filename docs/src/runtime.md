@@ -13,7 +13,7 @@ Release builds use Godot's string operations directly for concatenation, equalit
 ## Calls
 
 - Release builds can skip recursive calls that just return their argument. The compiler checks that the entire function consists of a single `match typeof(value)`, that the only parameter and the result accept any `Variant`, and that the final wildcard branch contains only `return value`. Each recursive call tests the argument type against the explicit integer cases. Explicit matches and traced calls retain normal dispatch. Instance calls also check that the receiver still has the exact declaring script so a subclass can override the method. Guards, duplicate labels and additional statements disable this shortcut.
-- For a release export the editor builds a graph of calls with exact argument and return types. The editor groups mutually recursive functions and checks callees before their callers. Unresolved calls, mutable state, non-tail recursion and operations that require runtime checks stop propagation. Direct calls support `bool`, `int` and `float`. Single-precision builds also support `Vector2`, `Vector3`, `Vector4`, `Color`, `Rect2`, `Plane`, `Quaternion`, `AABB`, `Basis`, `Transform2D` and `Transform3D`.
+- For a release export the editor builds a graph of calls with exact argument and return types. The editor groups mutually recursive functions and checks callees before their callers. Unresolved calls, mutable state, recursion that needs a continuation and operations that require runtime checks stop propagation. Direct calls support `bool`, `int` and `float`. Single-precision builds also support `Vector2`, `Vector3`, `Vector4`, `Color`, `Rect2`, `Plane`, `Quaternion`, `AABB`, `Basis`, `Transform2D` and `Transform3D`.
 - Static calls and explicit `super` calls can target a known implementation directly. In [strict mode](settings.md#strict-mode) a function in the graph can also call a method on `self` directly if no exported subclass overrides it. Instance calls outside the [tail loops](#tail-recursion) below retain a receiver check when the target can change. They use Godot dispatch when the check fails or tracing is enabled. Calls that bypass the dispatcher produce no separate trace events.
 - For calls that Godot has already bound to an engine method, the editor selects a specialization by class, name and argument count. The runtime checks the receiver and actual types. Direct calls cover `CanvasItem.queue_redraw`, `Node.set_process`, single-argument `Control.get_theme_font` and `Control.get_theme_font_size`, `Node3D.rotate_y`, `Node3D.look_at` with a single target, `CharacterBody3D.move_and_slide`, `Camera3D.project_ray_normal`, `ShaderMaterial.set_shader_parameter`, `Input.is_action_pressed` and `Input.get_vector` with default options. Godot handles explicit optional arguments, conversions and dynamic calls.
 - For other core methods, the runtime caches `MethodBind` per thread. For calls that pass the analyzer checks, the runtime checks argument count and types. Eligible signatures involving `bool`, `float` and `Vector2/3/4` use `ptrcall`. Other exact matches can use `validated_call`. Godot's standard call path handles conversions, variadic calls and omitted arguments.
@@ -33,7 +33,26 @@ In release exports, the compiler turns an eligible self-call into a loop. It eva
 
 A recursive instance method can use a loop even when subclasses can override it. The entry point checks the receiver once and keeps normal dispatch for other scripts, including a subclass entering the method through `super`. A strict export can omit that check when none of the methods in the loop have overrides. Traces count completed invocations of the loop, without a separate return event for each iteration.
 
-A call such as `return countdown(n - 1) + 1` still has an addition to perform after the call. It keeps normal dispatch, as do calls requiring a return conversion. Debug exports and the GDScript VM still use the stack for recursion. Use an explicit loop if deep inputs must also work in those modes.
+## Recursion with work after the call
+
+For static functions with an exact `int` result, the editor tries LLVM's accumulator transformation during discovery. For example, the multiplication below normally runs after each recursive call returns.
+
+```gdscript
+static func factorial(n: int) -> int:
+    if n <= 1:
+        return 1
+    return n * factorial(n - 1)
+```
+
+LLVM can carry the partial product around a loop. The editor accepts the typed version only if every recursive call disappears. The same check applies to integer addition and bitwise AND, OR and XOR.
+
+Release builds also support recursive calls between methods of the same script class through the [frame backend](frames.md). A loop runs each method until it returns or requests a recursive call. In a depth-first traversal the loop saves the caller's slots and the point where it should resume, visits the child, then resumes the parent with the child's result. These saved frames use heap space proportional to the active depth. The transformation preserves the order of effects and does not cache results.
+
+A final self-call can reuse its frame. The runtime copies arguments before replacing any slots, so a call can swap arguments or forward a shared `Array` or `Dictionary`. Frame tracing preserves logical return events. The generated registry identifies these functions with `invoke_recursive`.
+
+The runtime checks whether releasing the caller's slots could destroy an object early. A reference to a scene node carries no ownership. The runtime checks the reference-count flag in the object ID without dereferencing a potentially freed node. A temporary array of native nodes such as `Array[Marker2D]` or `Array[Marker3D]` can also be released. A local `RefCounted`, a callable or an array that may own script objects keeps the caller alive. The [2D and 3D traversal test](development.md#run-the-pathfinding-test) exercises both frame reuse and returning to a saved neighbor iterator.
+
+The frame loop requires a known call on the declaring class or on `self`. It checks the receiver and argument types at the call site. Overrides and conversions that need Godot dispatch keep the ordinary call path. The loop excludes coroutines, lambdas, optional parameters and variadic functions. Debug exports and the GDScript VM still use the native stack for recursion. Use an explicit loop if deep inputs must also work in those modes.
 
 ## Object IDs and weak references
 

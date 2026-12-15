@@ -19,6 +19,7 @@ use inkwell::{
     targets::{
         CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
     },
+    values::BasicValue,
 };
 use std::{
     ffi::{CStr, CString, c_char},
@@ -150,6 +151,9 @@ impl Export {
                 .pop()
                 .ok_or_else(|| fatal("unbalanced finish_function"))?;
             frame.apply(|f| f.finish())?;
+            // During discovery exact static integer self calls use the real
+            // symbol. Accept a reduction only if LLVM removes every call.
+            frame.apply(|f| eliminate_recursion(machine, f))?;
             let (module, symbol, reason) = match (frame.function, frame.native) {
                 (Ok(f), native) => {
                     // A failed field or enum check selects the original frame
@@ -218,6 +222,28 @@ impl Export {
             Ok(())
         })
     }
+}
+
+fn eliminate_recursion(machine: &TargetMachine, f: &Function<'_>) -> Result<()> {
+    let symbol = f
+        .module
+        .get_function(&f.symbol)
+        .unwrap()
+        .as_global_value()
+        .as_pointer_value();
+    if symbol.get_first_use().is_none() {
+        return Ok(());
+    }
+    f.module.run_passes(
+        "function(mem2reg,instcombine,simplifycfg,tailcallelim)",
+        machine,
+        PassBuilderOptions::create(),
+    )?;
+    f.module.verify()?;
+    if symbol.get_first_use().is_some() {
+        return unsupported("recursive call needs a continuation");
+    }
+    Ok(())
 }
 
 fn write_object(machine: &TargetMachine, m: &Module<'_>, path: &Path, release: bool) -> Result<()> {

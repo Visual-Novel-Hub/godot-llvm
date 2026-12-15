@@ -243,6 +243,7 @@ class Generator final : public GDScriptCodeGenerator {
 		if (fn->source_lambda || fn->rest_parameter || fn->is_coroutine) {
 			return;
 		}
+		binding.resumable = true;
 		if (GDScriptCompiler::aot_strip_debug) {
 			identity_match = identity_default(fn);
 		}
@@ -572,6 +573,7 @@ class Generator final : public GDScriptCodeGenerator {
 
 	void defaults() {
 		if (optional) {
+			binding.resumable = false;
 			emit("missing", { uint32_t(optional) });
 			flow("if");
 		}
@@ -660,6 +662,7 @@ class Generator final : public GDScriptCodeGenerator {
 		binding.vector_result = aggregate_type(abi);
 		binding.result = no_result ? String("void") : abi_type(abi);
 		const String symbol = unit.prefix + itos(unit.next++);
+		binding.symbol = symbol;
 		godot_llvm_begin_function(out, symbol.utf8().get_data(), abi);
 		if (unit.targets && !lambda_id) {
 			caller = unit.targets->getptr(binding.qualified);
@@ -1091,13 +1094,15 @@ class Generator final : public GDScriptCodeGenerator {
 			}
 			symbol = fn->symbol;
 		} else {
-			// Probe the typed body with a distinct declaration per call. This
-			// module is discarded. Only proven dependencies reach emission.
-			binding.dependencies.push_back({ key + "/" + abi, guarded_recursion });
+			// For exact static integer self calls the probe can try LLVM's
+			// accumulator transformation. All other calls use declarations.
+			const bool reduction = is_static && result == Variant::INT && key == binding.qualified &&
+					abi == binding.abi && binding.direct_types && !binding.guarded && !binding.checked;
+			binding.dependencies.push_back({ key + "/" + abi, guarded_recursion, false, reduction });
 			if (dst.mode == Address::TEMPORARY) {
 				pending_call = id(dst);
 			}
-			symbol = "probe_" + itos(unit.probe_calls++);
+			symbol = reduction ? binding.symbol : "probe_" + itos(unit.probe_calls++);
 		}
 		LocalVector<AotAddress> inputs;
 		for (const Address &arg : args) {
@@ -1135,6 +1140,21 @@ class Generator final : public GDScriptCodeGenerator {
 			emit(base.mode == Address::CLASS ? "recursive" : "recursive_self",
 					{ id(dst), id(args[0]), intern(name), uint32_t(recursive_types & 0xffffff), uint32_t(recursive_types >> 24) });
 			return;
+		}
+		if (binding.resumable && !pattern_only && !binding.qualified.is_empty() &&
+				(base.mode == Address::CLASS || base.mode == Address::SELF) && name != SNAME("_ready") && name != SNAME("free")) {
+			const String target = owner->get_fully_qualified_name() + "::" + String(name);
+			if (!unit.targets) {
+				binding.frame_calls.push_back({ target });
+			} else if (const int *group = unit.names.frame_groups.getptr(binding.qualified)) {
+				const int *other = unit.names.frame_groups.getptr(target);
+				if (other && *other == *group) {
+					binding.recursive_frame = true;
+					godot_llvm_reject(out, "recursive frame");
+					emit("recurse", { id(dst), id(base), intern(name), uint32_t(explicit_void) }, &args);
+					return;
+				}
+			}
 		}
 		if (direct(dst, base, name, args)) {
 			return;

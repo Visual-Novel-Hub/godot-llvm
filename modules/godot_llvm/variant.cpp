@@ -1,5 +1,6 @@
 #ifdef GODOT_LLVM_LINKED
 #include "runtime.h"
+#include "metadata.h"
 
 #include "core/debugger/engine_debugger.h"
 #include "core/object/class_db.h"
@@ -9,10 +10,12 @@
 #include "core/io/marshalls.h"
 #include "core/input/input.h"
 #include "core/os/mutex.h"
+#include "core/variant/container_type_validate.h"
 #include "core/variant/variant_internal.h"
 #include "core/variant/variant_parser.h"
 #include "core/variant/variant_utility.h"
 #include "modules/gdscript/gdscript_lambda_callable.h"
+#include "modules/gdscript/gdscript_helper.h"
 #include "modules/gdscript/gdscript_utility_functions.h"
 #include "scene/resources/material.h"
 #include "scene/resources/font.h"
@@ -518,12 +521,11 @@ static int32_t evaluate(Frame *f, Id dst, Variant::Operator op, const Variant &l
 			case Variant::OBJECT:
 			case Variant::NIL:
 				if ((op == Variant::OP_EQUAL || op == Variant::OP_NOT_EQUAL) &&
-						((lhs.get_type() == Variant::OBJECT && rhs.get_type() == Variant::NIL) ||
-								(lhs.get_type() == Variant::NIL && rhs.get_type() == Variant::OBJECT))) {
-					// Godot also compares a freed Object equal to null.
-					const Variant &object = lhs.get_type() == Variant::OBJECT ? lhs : rhs;
-					const bool is_null = object.get_validated_object() == nullptr;
-					return store_inline(f, dst, op == Variant::OP_EQUAL ? is_null : !is_null);
+						(rhs.get_type() == Variant::OBJECT || rhs.get_type() == Variant::NIL)) {
+					// Like Godot's object evaluators, compare freed instances as null.
+					const Object *a = lhs.get_type() == Variant::OBJECT ? lhs.get_validated_object() : nullptr;
+					const Object *b = rhs.get_type() == Variant::OBJECT ? rhs.get_validated_object() : nullptr;
+					return store_inline(f, dst, op == Variant::OP_EQUAL ? a == b : a != b);
 				}
 				break;
 			case Variant::VECTOR2: return vector_op<Vector2>(f, dst, op, lhs, rhs);
@@ -774,7 +776,7 @@ static _FORCE_INLINE_ int32_t store_element(Frame *f, Id dst, const Variant &ite
 		case Variant::RECT2I: return store_inline(f, dst, *VariantInternal::get_rect2i(&item));
 		case Variant::PLANE: return store_inline(f, dst, *VariantInternal::get_plane(&item));
 		case Variant::QUATERNION: return store_inline(f, dst, *VariantInternal::get_quaternion(&item));
-		default: return store(f, dst, Variant(item));
+		default: return store_owned(f, dst, item);
 	}
 }
 
@@ -1323,7 +1325,7 @@ extern "C" int32_t godot_llvm_rt_get_named(Frame *f, Id dst, Id base, Id name) {
 		if (obj) {
 			result = obj->get(names[name], &valid);
 		}
-		return valid ? store(f, dst, result) : fail(f, "Cannot read " + String(names[name]));
+		return valid ? store_owned(f, dst, std::move(result)) : fail(f, "Cannot read " + String(names[name]));
 	} else if (const BuiltinMember *a = member(v.get_type(), name); a && a->get) {
 		VariantInternal::initialize(&result, a->value);
 		a->get(&v, &result);
@@ -1946,7 +1948,8 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 			}
 		} else if (op == ArrayOp::APPEND && n == 1 && !array.is_read_only()) {
 			const Variant &item = slot(f, args[0]);
-			if (!array.is_typed() || (item.get_type() != Variant::OBJECT && array.get_typed_builtin() == item.get_type())) {
+			// push_back performs the native class and script checks for Object elements.
+			if (!array.is_typed() || array.get_typed_builtin() == item.get_type()) {
 				array.push_back(item);
 				return store(f, dst, Variant());
 			}
@@ -1962,6 +1965,184 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 	const StringName &name = names[method];
 	target.callp(name, a.values, n, a.result, a.error);
 	return a.finish(f, dst, name);
+}
+
+// A recursive edge yields to run_recursive after publishing all LLVM locals.
+// The dispatcher owns the argument copies, so growing its stack cannot
+// invalidate an argument and assignments such as f(b, a) run in parallel.
+struct RecursiveFrame : Frame {
+	GDScriptFunction *next = nullptr;
+	Id dst = 0, pc = 0;
+	LocalVector<Variant> inputs;
+
+	explicit RecursiveFrame(Frame &root) : Frame(root) {}
+
+	bool can_drop_container(const Variant &value) const {
+		for (const Variant &input : inputs) {
+			if (input.identity_compare(value)) {
+				return true;
+			}
+		}
+		// A for-loop can leave a temporary list of neighbors in a slot.
+		// A native Node array cannot own its elements. A script-typed
+		// array can also hold the last reference to the script itself.
+		if (value.get_type() != Variant::ARRAY) {
+			return false;
+		}
+		const Array &items = *VariantInternal::get_array(&value);
+		if (items.is_typed()) {
+			const ContainerType &type = items.get_element_type();
+			return type.variant_type < Variant::OBJECT || (type.variant_type == Variant::OBJECT &&
+					type.script.is_null() && ClassDB::is_parent_class(type.class_name, SNAME("Node")));
+		}
+		for (const Variant &item : items) {
+			if (item.get_type() > Variant::OBJECT || item.is_ref_counted()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool can_reuse() const {
+		if (!(pc & RECURSIVE_STEP) || next != function) {
+			return false;
+		}
+		// Dropping the last reference before the nested call could run a
+		// destructor early. Retain the continuation in that case.
+		for (int i = GDScriptFunction::FIXED_ADDRESSES_MAX; i < function->get_max_stack_size(); ++i) {
+			const Variant &v = stack[i];
+			switch (v.get_type()) {
+				case Variant::OBJECT:
+					// Uses the ObjectID flag, including for previously freed nodes.
+					if (v.is_ref_counted()) {
+						return false;
+					}
+					break;
+				case Variant::CALLABLE:
+				case Variant::SIGNAL:
+					return false;
+				case Variant::ARRAY:
+				case Variant::DICTIONARY:
+					if (!can_drop_container(v)) {
+						return false;
+					}
+					break;
+				default: break;
+			}
+		}
+		return true;
+	}
+};
+
+extern "C" int32_t godot_llvm_rt_recurse(Frame *f, Id dst, Id base, Id method, Id pc, const Id *args, Id n) {
+	auto fallback = [&]() { return godot_llvm_rt_call(f, dst, base, method, args, n); };
+	GDScript *script = f->function->get_script();
+	if (script != f->script || bool(base) != f->function->is_static() ||
+			(!base && (!owner_of(f) || f->instance->get_script() != script || !script->is_script_valid()))) {
+		return fallback();
+	}
+	const auto *target = script->get_member_functions().getptr(names[method]);
+	if (!target || (*target)->is_static() != bool(base) || (*target)->get_argument_count() != int(n) ||
+			!GodotLLVMMetadata::body(*target)) {
+		return fallback();
+	}
+	for (Id i = 0; i < n; ++i) {
+		if (!GodotLLVMMetadata::accepts(*target, i, slot(f, args[i]))) {
+			return fallback();
+		}
+	}
+	auto &frame = *static_cast<RecursiveFrame *>(f);
+	frame.next = *target;
+	frame.dst = dst;
+	frame.pc = pc;
+	frame.inputs.resize(n);
+	for (Id i = 0; i < n; ++i) {
+		frame.inputs[i] = slot(f, args[i]);
+	}
+	return 1;
+}
+
+int32_t run_recursive(Frame &root) {
+	static const bool report = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE_RECURSION") == "1";
+	uint64_t reused = 0, saved = 0;
+	Id peak = 0;
+	struct Continuation {
+		GDScriptFunction *function;
+		Id dst, pc;
+		int line;
+		uint64_t returns;
+	};
+	LocalVector<Continuation> callers;
+	LocalVector<Variant> values;
+	RecursiveFrame frame(root);
+	Id pc = 0;
+	// Frame tracing reports logical returns in order, even after reuse.
+	uint64_t returns = 1;
+	constexpr int fixed = GDScriptFunction::FIXED_ADDRESSES_MAX;
+	for (;;) {
+		const int32_t status = GodotLLVMMetadata::body(frame.function)(static_cast<Frame *>(&frame), pc | RECURSIVE_STEP);
+		if (status == -2) {
+			if (frame.can_reuse()) {
+				if (report) {
+					++reused;
+				}
+				++returns;
+				// The argument moves below overwrite the parameter slots.
+				for (int i = fixed + frame.inputs.size(); i < frame.function->get_max_stack_size(); ++i) {
+					frame.stack[i] = Variant();
+				}
+			} else {
+				const Id start = values.size();
+				const Id size = frame.next->get_max_stack_size();
+				if (size > UINT32_MAX / sizeof(Variant) - start) {
+					return fail(&root, "Recursive frame stack exhausted.");
+				}
+				callers.push_back({ frame.function, frame.dst, frame.pc & ~RECURSIVE_STEP, frame.line, returns });
+				if (report) {
+					++saved;
+					peak = MAX(peak, callers.size());
+				}
+				returns = 1;
+				values.resize(start + size);
+				frame.stack = values.ptr() + start;
+				frame.stack[GDScriptFunction::ADDR_STACK_SELF] = root.stack[GDScriptFunction::ADDR_STACK_SELF];
+				frame.stack[GDScriptFunction::ADDR_STACK_CLASS] = root.stack[GDScriptFunction::ADDR_STACK_CLASS];
+			}
+			frame.function = frame.next;
+			for (Id i = 0; i < frame.inputs.size(); ++i) {
+				frame.stack[fixed + i] = std::move(frame.inputs[i]);
+			}
+			GodotLLVMMetadata::init_temporaries(frame.function, frame.stack);
+			pc = 0;
+			continue;
+		}
+		if (status == 0) {
+			trace(frame.function, returns);
+		}
+		if (callers.is_empty()) {
+			if (report) {
+				print_line(vformat("godot-llvm recursion %s reused=%d saved=%d peak=%d", root.function->get_name(), reused, saved, peak));
+			}
+			root.error = frame.error;
+			return status;
+		}
+		if (status < 0 || !frame.error.is_empty()) {
+			_err_print_error(String(frame.function->get_name()).utf8().get_data(), String(frame.function->get_source()).utf8().get_data(),
+					frame.line, frame.error.utf8().get_data(), false, ERR_HANDLER_SCRIPT);
+			frame.result = GDScriptHelper::construct_empty_value_for_data_type(frame.function->aot_result_type());
+			frame.error = String();
+		}
+		const Continuation caller = callers[callers.size() - 1];
+		callers.resize(callers.size() - 1);
+		values.resize(values.size() - frame.function->get_max_stack_size());
+		frame.function = caller.function;
+		frame.stack = callers.is_empty() ? root.stack : values.ptr() + values.size() - frame.function->get_max_stack_size();
+		frame.line = caller.line;
+		returns = caller.returns;
+		pc = caller.pc;
+		store_owned(&frame, caller.dst, std::move(frame.result));
+		frame.result = Variant();
+	}
 }
 
 // Release-only static self calls. The class slot identifies the declaring

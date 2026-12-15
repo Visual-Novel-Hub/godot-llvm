@@ -290,6 +290,9 @@ pub struct Native<'c> {
     // assignment. Resume enters with all private tags invalid.
     private: RefCell<BTreeMap<u32, PointerValue<'c>>>,
     suspension: Vec<inkwell::values::InstructionValue<'c>>,
+    // The following event can prove this call returns directly. The
+    // continuation remains available if runtime lifetime checks fail.
+    recursive: Option<(u32, bool, InstructionValue<'c>)>,
     // Forward single-consumer temporaries and typed local assignments.
     // A callback or suspension always terminates the current expression.
     chain: Vec<Expression>,
@@ -342,6 +345,7 @@ impl<'c> Native<'c> {
             invariants: None,
             private: Default::default(),
             suspension: Vec::new(),
+            recursive: None,
             chain: Vec::new(),
             siblings: Vec::new(),
             lines: Vec::new(),
@@ -503,6 +507,13 @@ impl<'c> Native<'c> {
         args: &[Address],
     ) -> Result<()> {
         self.invariants = None;
+        self.recursive = None;
+        if name == self.symbol {
+            // A probe may ask LLVM to fold a typed self call. The frame
+            // candidate has a different ABI and must retain normal dispatch.
+            let ids = args.iter().map(|&a| id(a)).collect::<Vec<_>>();
+            return self.emit("call", &[id(dst), base, method], Some(&ids));
+        }
         self.enqueue(
             Expression {
                 dst: id(dst),
@@ -528,6 +539,7 @@ impl<'c> Native<'c> {
         index: u32,
         args: &[Address],
     ) -> Result<()> {
+        self.recursive = None;
         if self.invariants.is_some()
             && method
             && name == "size"
@@ -591,6 +603,18 @@ impl<'c> Native<'c> {
     }
 
     pub fn emit(&mut self, helper: &str, fixed: &[u32], operands: Option<&[u32]>) -> Result<()> {
+        if let Some((dst, void, call)) = self.recursive.take() {
+            match (helper, fixed) {
+                ("result", &[src, 0]) if src == dst && dst >> 28 == function::TEMPORARY => {
+                    self.mark_tail(call)?;
+                }
+                ("layout", _) if void => self.mark_tail(call)?,
+                ("reset", &[tmp, 0]) if void && tmp >> 28 == function::TEMPORARY => {
+                    self.recursive = Some((dst, void, call));
+                }
+                _ => {}
+            }
+        }
         if self.invariants.is_some() && !preserves_invariants(helper, fixed) {
             self.invariants = None;
         }
@@ -619,6 +643,28 @@ impl<'c> Native<'c> {
             self.call("container", &array, Some(&items))?;
         }
         match (helper, fixed) {
+            ("recurse", &[dst, base, method, void]) => {
+                self.flush(Sink::Slot)?;
+                let pc = self.entries.len() as u32;
+                self.call("recurse", &[dst, base, method, pc], operands)?;
+                let status = self.status.take().unwrap();
+                let call = status.as_instruction_value().unwrap();
+                self.recursive = Some((dst, void != 0, call));
+                if self.inline {
+                    self.suspension.push(call);
+                }
+                let pause = self.block("recurse");
+                let next = self.block("continue");
+                let enter =
+                    self.b
+                        .build_int_compare(IntPredicate::NE, status, self.int(0), "enter")?;
+                self.b.build_conditional_branch(enter, pause, next)?;
+                self.at(pause);
+                self.b.build_return(Some(&self.int((-2i32) as u32)))?;
+                self.entries.push((self.int(pc), next));
+                self.at(next);
+                Ok(())
+            }
             ("container", &[dst, 0, 0, 0, 0, 0, _, _])
                 if self.inline
                     && !self.profile.generate
@@ -2284,6 +2330,7 @@ impl<'c> Native<'c> {
         arms: u32,
         fallback: u32,
     ) -> Result<()> {
+        self.recursive = None;
         self.flush(Sink::Slot)?;
         self.locals.clear();
         let exit = self.block("match.end");
@@ -2440,7 +2487,17 @@ impl<'c> Native<'c> {
         Ok(())
     }
 
+    fn mark_tail(&self, call: InstructionValue<'c>) -> Result<()> {
+        // Bit 31 is a hint. Keep the low bits for the checked fallback.
+        let pc = self.entries.len() as u32 - 1;
+        if !call.set_operand(4, self.int(pc | (1 << 31))) {
+            return Err(fatal("missing recursion continuation"));
+        }
+        Ok(())
+    }
+
     pub fn control(&mut self, action: &str, dst: u32) -> Result<()> {
+        self.recursive = None;
         self.flush(Sink::Slot)?;
         if self.inline && matches!(action, "for" | "loop") {
             self.invariants = Some(LoopInvariants {

@@ -1628,6 +1628,104 @@ fn direct_boolean_result_folds_into_a_branch() {
 }
 
 #[test]
+fn reductions_must_eliminate_every_recursive_call() {
+    let session = session(c"x86_64-unknown-linux-gnu", 1);
+    let machine = unsafe { &*session.0 }.machine.as_ref().unwrap();
+    let ctx = Context::create();
+    for op in [6, 8, 16, 17, 18, 7] {
+        let mut f =
+            Function::new(&ctx, module(&ctx, machine, "reduce"), "reduce".into(), INT).unwrap();
+        f.parameter(ARG).unwrap();
+        f.start().unwrap();
+        f.constant(0, INT, 1).unwrap();
+        let cond = Address {
+            ty: BOOL,
+            index: 1,
+            ..TMP
+        };
+        let result = Address { index: 2, ..TMP };
+        for slot in [cond, TMP, result] {
+            f.declare(slot).unwrap();
+        }
+        f.binary(cond, 3, ARG, ONE).unwrap();
+        f.if_begin(cond).unwrap();
+        f.return_value(ONE).unwrap();
+        f.if_end().unwrap();
+        f.binary(TMP, 7, ARG, ONE).unwrap();
+        f.direct(result, "reduce", &[TMP]).unwrap();
+        f.binary(TMP, op, ARG, result).unwrap();
+        f.return_value(TMP).unwrap();
+        f.finish().unwrap();
+        let folded = eliminate_recursion(machine, &f);
+        let ir = f.module.print_to_string().to_string();
+        if op == 7 {
+            assert!(matches!(folded, Err(Error::Unsupported(_))), "{ir}");
+        } else {
+            folded.unwrap();
+            assert!(
+                ir.contains("phi i64") && !ir.contains("call i64 @reduce"),
+                "{ir}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frame_recursion_publishes_slots_and_only_marks_immediate_returns() {
+    let ctx = Context::create();
+    for kind in ["tail", "convert", "effect", "void", "other"] {
+        let mut f = native::Native::new(&ctx, ctx.create_module(kind), kind.into()).unwrap();
+        f.inline = true;
+        let dst = if kind == "void" {
+            0x70000000
+        } else {
+            0x60000000
+        };
+        f.emit(
+            "recurse",
+            &[dst, 0x10000000, 1, u32::from(kind == "void")],
+            Some(&[0x50000003]),
+        )
+        .unwrap();
+        if kind == "void" {
+            f.emit("layout", &[4, 5], None).unwrap();
+        } else {
+            if kind == "effect" {
+                f.emit("call", &[0x70000000, 0, 42], Some(&[])).unwrap();
+            }
+            f.emit(
+                "result",
+                &[
+                    dst + u32::from(kind == "other"),
+                    u32::from(kind == "convert"),
+                ],
+                None,
+            )
+            .unwrap();
+            f.control("return", 0).unwrap();
+        }
+        // A private local discovered later can already be live on a backedge.
+        f.emit("truth", &[0x40000003], None).unwrap();
+        f.finish().unwrap();
+        let ir = f.module.print_to_string().to_string();
+        let call = ir.find("call i32 @godot_llvm_rt_recurse").unwrap();
+        assert!(
+            ir[..call].contains("call void @godot_llvm_inline_publish"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("ret i32 -2") && ir.contains("switch i32"),
+            "{ir}"
+        );
+        assert_eq!(
+            ir.contains("i32 -2147483647"),
+            matches!(kind, "tail" | "void"),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
 fn self_tail_edges_use_parallel_phi_inputs() {
     // A parameter swap must read both original values before any assignment.
     let ctx = Context::create();

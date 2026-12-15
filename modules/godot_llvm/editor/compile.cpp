@@ -104,22 +104,25 @@ Error publish(const String &path, const String &text) {
 }
 
 // Iterative Kosaraju traversal. Long call chains must not consume the
-// editor's stack. Each edge includes the exact argument and result types.
-void resolve_calls(const Vector<Binding> &functions, HashMap<String, Binding> &targets) {
-	struct Node {
-		Vector<int> calls, callers;
-		int group = -1;
-		bool seen = false;
-	};
+// editor's stack. Typed edges carry the ABI. Frame edges check it at runtime.
+struct NodeEdges {
+	Vector<int> calls, callers;
+	int group = -1;
+	bool seen = false;
+};
+
+using Groups = LocalVector<Vector<int>>;
+
+Groups components(const Vector<Binding> &functions, LocalVector<NodeEdges> &nodes, bool frames) {
 	HashMap<String, int> ids;
 	const int count = functions.size();
-	LocalVector<Node> nodes;
 	nodes.resize(count);
 	for (int i = 0; i < count; ++i) {
-		ids.insert(functions[i].qualified + "/" + functions[i].abi, i);
+		const Binding &fn = functions[i];
+		ids.insert(frames ? fn.qualified : fn.qualified + "/" + fn.abi, i);
 	}
 	for (int i = 0; i < count; ++i) {
-		for (const auto &edge : functions[i].dependencies) {
+		for (const auto &edge : (frames ? functions[i].frame_calls : functions[i].dependencies)) {
 			const int *target = ids.getptr(edge.key);
 			nodes[i].calls.push_back(target ? *target : -1);
 			if (target) {
@@ -155,7 +158,7 @@ void resolve_calls(const Vector<Binding> &functions, HashMap<String, Binding> &t
 		}
 	}
 
-	LocalVector<Vector<int>> groups;
+	Groups groups;
 	for (int i = count - 1; i >= 0; --i) {
 		const int root = order[i];
 		if (nodes[root].group >= 0) {
@@ -175,8 +178,25 @@ void resolve_calls(const Vector<Binding> &functions, HashMap<String, Binding> &t
 		groups.push_back(members);
 	}
 
-	// Process callees first. Reject an entire cycle if even one internal
-	// edge needs a continuation or a different argument layout.
+	return groups;
+}
+
+void resolve_frames(const Vector<Binding> &functions, HashMap<String, int> &frames) {
+	LocalVector<NodeEdges> nodes;
+	const Groups groups = components(functions, nodes, true);
+	for (int i = 0; i < functions.size(); ++i) {
+		const int group = nodes[i].group;
+		if (groups[group].size() > 1 || nodes[i].calls.has(i)) {
+			frames.insert(functions[i].qualified, group);
+		}
+	}
+}
+
+void resolve_calls(const Vector<Binding> &functions, HashMap<String, Binding> &targets) {
+	LocalVector<NodeEdges> nodes;
+	const Groups groups = components(functions, nodes, false);
+	// Process callees first. Only cycles with identical argument layouts
+	// and tail edges can share the typed dispatcher.
 	for (int g = int(groups.size()) - 1; g >= 0; --g) {
 		const Vector<int> &members = groups[g];
 		bool valid = true;
@@ -193,6 +213,11 @@ void resolve_calls(const Vector<Binding> &functions, HashMap<String, Binding> &t
 				if (callee < 0) {
 					valid = false;
 				} else if (nodes[callee].group == g) {
+					// The probe compiled the actual self call and proved that
+					// tailcallelim removed all uses of the function.
+					if (members.size() == 1 && edge.reduction) {
+						continue;
+					}
 					recursive = true;
 					guard |= edge.needs_receiver;
 					valid &= edge.tail && fn.abi == functions[callee].abi;
@@ -241,7 +266,7 @@ struct LinkInputs {
 			keys.insert(fn.key);
 			if (fn.frame) {
 				declarations += vformat("extern \"C\" int32_t %s(void *, uint32_t, void *, void *, int *);\n", fn.symbol);
-				entries += vformat("nullptr, &invoke_frame<%s>},\n", fn.symbol);
+				entries += vformat("nullptr, &%s<%s>},\n", fn.recursive_frame ? "invoke_recursive" : "invoke_frame", fn.symbol);
 			} else {
 				PackedStringArray args = fn.parameters;
 				String symbol = fn.symbol;
@@ -356,7 +381,7 @@ Error compile_project(const AotTarget &target, String &digest) {
 		for (const String &path : paths) {
 			inputs.names.classes.add(sources.scripts[path].ptr());
 		}
-		Vector<Binding> candidates;
+		Vector<Binding> candidates, frames;
 		for (const String &path : paths) {
 			ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 			ScriptExport probe{ inputs.names, out, path, "godot_llvm_fn_" + path.sha256_text().substr(0, 24) + "_", 0, {} };
@@ -364,6 +389,9 @@ Error compile_project(const AotTarget &target, String &digest) {
 			ERR_FAIL_COND_V_MSG(err != OK, err, path);
 			ERR_FAIL_COND_V_MSG(godot_llvm_discard_script(out) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 			for (const Binding &fn : probe.bindings) {
+				if (fn.resumable && !fn.frame_calls.is_empty()) {
+					frames.push_back(fn);
+				}
 				if (!fn.qualified.is_empty() && fn.frame && !fn.fields.is_empty()) {
 					inputs.names.layouts.insert(fn.qualified, fn.fields);
 				}
@@ -374,6 +402,13 @@ Error compile_project(const AotTarget &target, String &digest) {
 			}
 		}
 		resolve_calls(candidates, targets);
+		Vector<Binding> remaining;
+		for (const Binding &fn : frames) {
+			if (!targets.has(fn.qualified)) {
+				remaining.push_back(fn);
+			}
+		}
+		resolve_frames(remaining, inputs.names.frame_groups);
 	}
 	String version = target.debug ? "godot-llvm/17-debug" : "godot-llvm/17-release";
 	version += target.strict ? "-strict" : target.full_bytecode ? "-full" : "-fallback";

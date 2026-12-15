@@ -51,6 +51,56 @@ static func countdown(x: int) -> int:
 		return 0
 	return countdown(x - 1) + 1
 
+static func factorial(n: int) -> int:
+	if n <= 1:
+		return 1
+	return n * factorial(n - 1)
+
+static func sum_to(n: int) -> int:
+	if n <= 0:
+		return 0
+	return n + sum_to(n - 1)
+
+static func fibonacci(n: int) -> int:
+	if n < 2:
+		return n
+	return fibonacci(n - 1) + fibonacci(n - 2)
+
+static func frame_swap(n: int, state: Dictionary, a: Array[int], b: Array[int]) -> int:
+	if n == 0:
+		return a[0]
+	state[0] = n
+	return frame_swap(n - 1, state, b, a)
+
+# A weak reference lets the next call observe the lifetime of the caller's local.
+static func retain_local(n: int, state: Dictionary) -> bool:
+	if n == 0:
+		return state[0].get_ref() != null
+	var owner := RefCounted.new()
+	state[0] = weakref(owner)
+	return retain_local(n - 1, state)
+
+static func retain_array(n: int, state: Dictionary) -> bool:
+	if n == 0:
+		return state[0].get_ref() != null
+	var items: Array[RefCounted] = [RefCounted.new()]
+	state[0] = weakref(items[0])
+	return retain_array(n - 1, state)
+
+# Both the local and the order of writes must survive each recursive call.
+static func unwind(n: int, path: Array[int]) -> int:
+	if n == 0:
+		return 0
+	var saved := n * 2 + 1
+	var previous := unwind(n - 1, path)
+	path.append(saved)
+	return saved - previous
+
+func recursive_instance(n: int) -> int:
+	if n == 0:
+		return 0
+	return n - recursive_instance(n - 1)
+
 static func tail_sum(n: int, acc: int) -> int:
 	if n <= 0:
 		return acc
@@ -130,3 +180,39 @@ static func dfs_tail(size: int, previous: int, node: int, acc: int, chain: bool)
 	elif not chain and previous == left and left + 1 <= size:
 		return dfs_tail(size, node, left + 1, acc, chain)
 	return dfs_tail(size, node, parent, acc, chain)
+
+static func bfs_graph(graph: Array, queue: Array[int], head: int) -> void:
+	if head == queue.size():
+		return
+	for child: int in graph[queue[head]]:
+		if child not in queue:
+			queue.append(child)
+	bfs_graph(graph, queue, head + 1)
+
+# Recurse once per level. Visit right siblings first so the order differs from node IDs.
+static func bfs_levels(size: int, queue: Array[int], head: int, acc: int) -> int:
+	var end := queue.size()
+	if head == end:
+		return acc
+	while head < end:
+		var node := queue[head]
+		acc = (acc * 31 + node) & 0x7fffffff
+		if node * 2 + 1 <= size:
+			queue.append(node * 2 + 1)
+		if node * 2 <= size:
+			queue.append(node * 2)
+		head += 1
+	return bfs_levels(size, queue, head, acc)
+
+# On this tree each level is a contiguous range. Consume one node per tail call.
+static func bfs_tail(size: int, first: int, node: int, acc: int) -> int:
+	acc = (acc * 31 + node) & 0x7fffffff
+	if node > first:
+		return bfs_tail(size, first, node - 1, acc)
+	first *= 2
+	if first > size:
+		return acc
+	var last := first * 2 - 1
+	if last > size:
+		last = size
+	return bfs_tail(size, first, last, acc)

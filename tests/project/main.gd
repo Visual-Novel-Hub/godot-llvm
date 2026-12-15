@@ -338,6 +338,16 @@ static func transform_leaf(value: Variant) -> Variant:
 
 
 func _ready() -> void:
+	if OS.get_cmdline_user_args().has("test-bfs"):
+		const Traversal = preload("res://fallback.gd")
+		var size := int(OS.get_cmdline_user_args()[-1])
+		var order: Array[int] = [0]
+		Traversal.bfs_graph([[2, 1], [3, 4], [4, 5], [0], [1, 5], [5], []], order, 0)
+		print("BFS_GRAPH ", order)
+		var queue: Array[int] = [1]
+		print("BFS_TREE ", size, " ", Traversal.bfs_levels(size, queue, 0, 0), " ", Traversal.bfs_tail(size, 1, 1, 0))
+		get_tree().quit()
+		return
 	if OS.get_cmdline_user_args().has("test-dfs"):
 		const Traversal = preload("res://fallback.gd")
 		var size := int(OS.get_cmdline_user_args()[-1])

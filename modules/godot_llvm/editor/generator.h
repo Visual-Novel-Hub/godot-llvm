@@ -11,8 +11,12 @@ struct Binding {
 		String key;
 		bool needs_receiver = false;
 		bool tail = false;
+		bool reduction = false;
 	};
 	Vector<Dependency> dependencies;
+	Vector<Dependency> frame_calls;
+	bool resumable = false;
+	bool recursive_frame = false;
 	PackedStringArray tail_group;
 	int tail_index = -1;
 	bool tail_guard = false;
@@ -75,6 +79,7 @@ struct NamePool {
 	String vm_only;
 	bool report_types = false;
 	ClassIndex classes;
+	HashMap<String, int> frame_groups;
 	HashMap<String, Vector<AotField>> layouts;
 	HashMap<StringName, uint32_t> ids;
 	PackedStringArray values;
