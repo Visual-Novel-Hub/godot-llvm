@@ -4,8 +4,8 @@ Choose an editor for the computer that runs Godot. You can export for other plat
 For Linux, custom modules or a different engine configuration, [build from source](build-from-source.md).
 
 Open [GitHub Releases](https://github.com/Visual-Novel-Hub/godot-llvm/releases) and choose a tag.
-These examples use [v0.1.0-480](https://github.com/Visual-Novel-Hub/godot-llvm/releases/tag/v0.1.0-480),
-which pairs godot-llvm 0.1.0 with Godot 4.8.0. Under **Assets**, download the editor ZIP for your host.
+These examples use [v0.3.0-480](https://github.com/Visual-Novel-Hub/godot-llvm/releases/tag/v0.3.0-480),
+which pairs godot-llvm 0.3.0 with Godot 4.8.0. Under **Assets**, download the editor ZIP for your host.
 The **Source code** archives contain the sources for building Godot.
 
 This book describes ABI 17. Older editor releases can use a different [manifest format](settings.md#export-files). Follow the book in the matching tag for those releases, or [build from source](build-from-source.md) to use the current execution modes.
@@ -14,7 +14,7 @@ The editor includes LLVM. You can open projects and export packs without install
 
 ## Apple Silicon on macOS 26 or later
 
-1. Download [`godot-llvm-macos-arm64.zip`](https://github.com/Visual-Novel-Hub/godot-llvm/releases/download/v0.1.0-480/godot-llvm-macos-arm64.zip) and extract it in Finder.
+1. Download [`godot-llvm-macos-arm64.zip`](https://github.com/Visual-Novel-Hub/godot-llvm/releases/download/v0.3.0-480/godot-llvm-macos-arm64.zip) and extract it in Finder.
 2. Rename `Godot.app` to `Godot LLVM.app` and move it to `/Applications` so you can keep your existing editor.
 3. Open the app. It has an ad hoc signature and no Apple notarization. If macOS blocks it, review
    [Apple's instructions](https://support.apple.com/en-us/102445) and verify the source before opening it.
@@ -28,12 +28,12 @@ editor="/Applications/Godot LLVM.app/Contents/MacOS/Godot"
 
 ## Windows x86-64
 
-When `godot-llvm-windows-x86_64.zip` is listed under **Assets**, download it and extract the entire archive.
+Download [`godot-llvm-windows-x86_64.zip`](https://github.com/Visual-Novel-Hub/godot-llvm/releases/download/v0.3.0-480/godot-llvm-windows-x86_64.zip) and extract the entire archive.
 Keep the editor, console wrapper and `LLVM-C.dll` together. This build supports Vulkan and OpenGL.
 For example, run these commands in PowerShell with the ZIP in Downloads.
 
 ```powershell
-$dir = "$HOME\Apps\godot-llvm-v0.1.0-480"
+$dir = "$HOME\Apps\godot-llvm-v0.3.0-480"
 Expand-Archive "$HOME\Downloads\godot-llvm-windows-x86_64.zip" -DestinationPath $dir
 $editor = "$dir\godot.windows.editor.x86_64.console.exe"
 & $editor --headless --version
@@ -50,8 +50,8 @@ The editor writes a game pack and native objects. To make a playable build, link
 custom export template from **the same tag**. Clone the matching sources outside the game.
 
 ```sh
-git clone --branch v0.1.0-480 --depth 1 https://github.com/Visual-Novel-Hub/godot-llvm.git godot-llvm-v0.1.0-480
-cd godot-llvm-v0.1.0-480
+git clone --branch v0.3.0-480 --depth 1 https://github.com/Visual-Novel-Hub/godot-llvm.git godot-llvm-v0.3.0-480
+cd godot-llvm-v0.3.0-480
 ```
 
 Install Python 3.14 with `venv` and `pip`, `patch` and the target's build tools.

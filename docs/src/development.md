@@ -23,7 +23,7 @@ The **Rust** workflow runs formatting, tests and Clippy independently on every p
 
 Use `v{godot-llvm-version}-{godot-version}` for release tags. Use the package version from `Cargo.toml` and
 concatenate Godot's major, minor and patch numbers without dots. Include a zero for an omitted patch.
-For example, godot-llvm 0.1.0 with Godot 4.8 stable (4.8.0) gives `v0.1.0-480`.
+For example, godot-llvm 0.3.0 with Godot 4.8 stable (4.8.0) gives `v0.3.0-480`.
 CI checks tags on push. The manual build checks the tag against the same commit before compiling.
 
 1. Run `python3 scripts/release_tag.py` and create a GitHub release with the printed tag.
