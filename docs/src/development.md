@@ -15,6 +15,7 @@ Run the commands from the repository root with the [host tools](build-from-sourc
 
 The [smoke test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/scripts/verify.py) checks conversion boundaries, debug stops, error lines, short-circuit side effects and coroutine resumption.
 It also checks that AOT packs contain no script files, verifies a single VM fallback across `await`, and confirms that strict mode rejects that fallback. It tests stale packs, incompatible mode switches and a standard Godot export with AOT disabled.
+The release checks cover [typed field access](frames.md#typed-field-access) and verify that the [operator report](optimization.md#find-remaining-variant-operators) records the source line, operand types and execution count only when instrumentation is enabled.
 The [feedback test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/scripts/verify_feedback.py) also checks ARM64 disassembly on macOS.
 
 The **Rust** workflow runs formatting, tests and Clippy independently on every push and pull request.
@@ -23,7 +24,7 @@ The **Rust** workflow runs formatting, tests and Clippy independently on every p
 
 Use `v{godot-llvm-version}-{godot-version}` for release tags. Use the package version from `Cargo.toml` and
 concatenate Godot's major, minor and patch numbers without dots. Include a zero for an omitted patch.
-For example, godot-llvm 0.3.0 with Godot 4.8 stable (4.8.0) gives `v0.3.0-480`.
+For example, godot-llvm 0.4.0 with Godot 4.8 stable (4.8.0) gives `v0.4.0-480`.
 CI checks tags on push. The manual build checks the tag against the same commit before compiling.
 
 1. Run `python3 scripts/release_tag.py` and create a GitHub release with the printed tag.
