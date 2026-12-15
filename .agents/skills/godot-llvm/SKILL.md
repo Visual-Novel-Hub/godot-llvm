@@ -1,6 +1,6 @@
 ---
 name: godot-llvm
-description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT exports, custom templates, verification and build errors on macOS, Linux, Windows, Android or Web.
+description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT exports, strict mode, custom templates, verification and build errors on macOS, Linux, Windows, Android or Web.
 ---
 
 # Build a Godot game with godot-llvm
@@ -62,6 +62,25 @@ Check the game for a custom `godot_llvm/export/generated_directory`. Adjust `gen
 Check that `godot_llvm/export/enabled` permits AOT. The default is true.
 Use a full editor with the game's modules. The smoke test disables many modules.
 A stock editor cannot emit the link inputs.
+
+## Strict mode (ABI 17)
+
+The default mode keeps VM bytecode for functions without a native body. Use [strict mode](../../../docs/src/settings.md#strict-mode) when the game must run without the GDScript interpreter.
+The editor still uses the VM. The strict template cannot compile GDScript at runtime.
+
+For a strict export, merge these settings into `project.godot` before exporting. Reuse the existing section and replace any conflicting values. The sample project enables full bytecode by default.
+
+```ini
+[godot_llvm]
+export/enabled=true
+export/full_bytecode=false
+export/strict=true
+```
+
+If export reports `no native body for`, check the named function and the `godot-llvm VM` diagnostic. Check for a forced fallback via `GODOT_LLVM_VM_ONLY`. Resolve the fallback before retrying a strict export.
+
+Check line 7 of each generated `godot_llvm.objects` for `godot-llvm/17-strict`. SCons reads the mode from this line. Even a default build can report `retained 0 VM bodies`.
+After a mode change, export the pack again, relink every template and retrain any PGO profile. The mode changes the pack fingerprint.
 
 ## Select the target
 
