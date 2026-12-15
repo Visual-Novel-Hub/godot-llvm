@@ -24,6 +24,9 @@ def check_arm64(folder, obj):
         symbol = re.search(rf"::{method}:\d+.*?&invoke_frame<(godot_llvm_fn_\w+)>", registry)
         require(symbol and "cmeq.16b" in asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0], method)
     require("_godot_llvm_rt_dict_payload" in asm, "missing typed dictionary read")
+    for method in ("tail_sum", "tail_instance", "dfs_tail"):
+        loop = body(method)
+        require("godot_llvm_rt_" not in loop and not re.search(r"\b(bl|blr)\s", loop), loop)
     folded = body("folded_chain")
     require(re.search(r"\bmov\s+w0, #(?:0x)?7\b", folded) and not re.search(r"\b(bl|blr|b)\s", folded), folded)
     linked = body("linked_math")

@@ -110,6 +110,21 @@ class Generator final : public GDScriptCodeGenerator {
 	HashMap<uint32_t, uint32_t> literal_indices;
 	const GDScriptParser::MatchNode *identity_match = nullptr;
 	uint64_t recursive_types = 0;
+	uint32_t pending_call = UINT32_MAX;
+	const Binding *caller = nullptr;
+
+	void finish_call(uint32_t returned = UINT32_MAX) {
+		if (pending_call == UINT32_MAX) {
+			return;
+		}
+		if (!unit.targets) {
+			binding.dependencies.write[binding.dependencies.size() - 1].tail = returned == pending_call;
+		} else if (returned != pending_call) {
+			godot_llvm_reject(out, "tail call changed after discovery");
+		}
+		pending_call = UINT32_MAX;
+	}
+
 	struct PendingAutoload {
 		uint32_t receiver = UINT32_MAX;
 		uint32_t name = 0;
@@ -646,6 +661,13 @@ class Generator final : public GDScriptCodeGenerator {
 		binding.result = no_result ? String("void") : abi_type(abi);
 		const String symbol = unit.prefix + itos(unit.next++);
 		godot_llvm_begin_function(out, symbol.utf8().get_data(), abi);
+		if (unit.targets && !lambda_id) {
+			caller = unit.targets->getptr(binding.qualified);
+			if (caller && caller->tail_index >= 0) {
+				binding.tail_guard = caller->tail_guard;
+				godot_llvm_tail_group(out, String("\n").join(caller->tail_group).utf8().get_data(), caller->tail_index, binding.tail_guard);
+			}
+		}
 		declaration(UINT32_MAX, result);
 		if (!binding.fields.is_empty()) {
 			godot_llvm_fields(out, binding.fields.ptr(), binding.fields.size());
@@ -1039,7 +1061,10 @@ class Generator final : public GDScriptCodeGenerator {
 		const bool fixed_self = self && unit.names.classes.strict && !unit.names.classes.overridden.has(key) &&
 				(!unit.targets || unit.targets->has(binding.qualified));
 		const bool fixed = is_static || super || fixed_self;
-		if (!unit.targets && !fixed) {
+		// A cycle of methods declared on the same script can guard self
+		// once at every public entry. Never assume that for another object.
+		const bool guarded_recursion = !fixed && self && key == receiver + "::" + String(name);
+		if (!unit.targets && !fixed && !guarded_recursion) {
 			return false;
 		}
 		String abi = String(is_static ? "S" : "I") + itos(result);
@@ -1051,23 +1076,47 @@ class Generator final : public GDScriptCodeGenerator {
 			abi += "," + itos(type);
 		}
 		String symbol;
+		int step = -1;
 		if (unit.targets) {
 			const Binding *fn = unit.targets->getptr(key);
 			if (!fn || fn->abi != abi) {
+				return false;
+			}
+			if (caller && caller->tail_index >= 0 && fn->tail_index >= 0 &&
+					caller->tail_group[0] == fn->tail_group[0] && (fixed || guarded_recursion)) {
+				step = fn->tail_index;
+			} else if (fn->tail_guard) {
+				// Only the checked adapter may enter this loop.
 				return false;
 			}
 			symbol = fn->symbol;
 		} else {
 			// Probe the typed body with a distinct declaration per call. This
 			// module is discarded. Only proven dependencies reach emission.
-			binding.dependencies.push_back(key + "/" + abi);
+			binding.dependencies.push_back({ key + "/" + abi, guarded_recursion });
+			if (dst.mode == Address::TEMPORARY) {
+				pending_call = id(dst);
+			}
 			symbol = "probe_" + itos(unit.probe_calls++);
 		}
 		LocalVector<AotAddress> inputs;
 		for (const Address &arg : args) {
 			inputs.push_back(addr(arg));
 		}
-		const uint32_t expected = fixed ? UINT32_MAX : self ? 0 : intern(receiver) + 1;
+		if (step >= 0) {
+			pending_call = id(dst);
+			godot_llvm_tail_call(out, step, inputs.ptr(), inputs.size());
+			// A subclass can still override the call from a base method.
+			if (binding.tail_guard) {
+				if (super) {
+					emit("super", { id(dst), intern(name) }, &args);
+				} else {
+					emit("call", { id(dst), id(base), intern(name) }, &args);
+				}
+			}
+			return true;
+		}
+		const uint32_t expected = (!unit.targets || fixed) ? UINT32_MAX : self ? 0 : intern(receiver) + 1;
 		godot_llvm_direct(out, addr(dst), symbol.utf8().get_data(), super ? UINT32_MAX : id(base), intern(name), expected, inputs.ptr(), inputs.size());
 		return true;
 	}

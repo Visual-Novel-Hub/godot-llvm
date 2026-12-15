@@ -1626,3 +1626,82 @@ fn direct_boolean_result_folds_into_a_branch() {
         "{ir}"
     );
 }
+
+#[test]
+fn self_tail_edges_use_parallel_phi_inputs() {
+    // A parameter swap must read both original values before any assignment.
+    let ctx = Context::create();
+    let mut f = Function::new(&ctx, ctx.create_module("swap"), "swap".into(), INT).unwrap();
+    f.tail_group(vec!["swap".into()], 0, false).unwrap();
+    let second = Address { index: 4, ..ARG };
+    let flag = Address {
+        ty: BOOL,
+        index: 5,
+        ..ARG
+    };
+    for arg in [ARG, second, flag] {
+        f.parameter(arg).unwrap();
+    }
+    f.start().unwrap();
+    f.constant(0, BOOL, 0).unwrap();
+    f.if_begin(flag).unwrap();
+    f.tail_call(0, &[second, ARG, Address { ty: BOOL, ..ONE }])
+        .unwrap();
+    f.if_end().unwrap();
+    f.return_value(ARG).unwrap();
+    f.finish().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert_eq!(ir.matches("phi i64").count(), 2, "{ir}");
+    assert!(ir.contains("phi i1") && !ir.contains("call "), "{ir}");
+    let session = session(c"x86_64-unknown-linux-gnu", 1);
+    let machine = unsafe { &*session.0 }.machine.as_ref().unwrap();
+    f.module
+        .run_passes("default<O2>", machine, PassBuilderOptions::create())
+        .unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert!(
+        !ir.contains("alloca ") && !ir.contains("call i64 @swap"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn mutual_tail_steps_share_one_dispatch_loop() {
+    let ctx = Context::create();
+    let names = vec![String::from("first"), String::from("second")];
+    let linked = ctx.create_module("tails");
+    for index in 0..2 {
+        let mut f =
+            Function::new(&ctx, ctx.create_module("part"), names[index].clone(), BOOL).unwrap();
+        f.tail_group(names.clone(), index, false).unwrap();
+        f.parameter(ARG).unwrap();
+        f.start().unwrap();
+        let cond = Address { ty: BOOL, ..TMP };
+        let next = Address { index: 1, ..TMP };
+        f.declare(cond).unwrap();
+        f.declare(next).unwrap();
+        f.constant(0, INT, 1).unwrap();
+        f.binary(cond, 2, ARG, ONE).unwrap();
+        f.if_begin(cond).unwrap();
+        f.boolean(cond, index == 0).unwrap();
+        f.return_value(cond).unwrap();
+        f.if_end().unwrap();
+        f.binary(next, 7, ARG, ONE).unwrap();
+        f.tail_call(1 - index, &[next]).unwrap();
+        f.finish().unwrap();
+        linked.link_in_module(f.module).unwrap();
+    }
+    linked.verify().unwrap();
+    let ir = linked.print_to_string().to_string();
+    assert_eq!(ir.matches("switch i32").count(), 1, "{ir}");
+    assert_eq!(ir.matches("call void @first_loop").count(), 2, "{ir}");
+    assert!(
+        ir.contains("call i32 @first_step") && ir.contains("call i32 @second_step"),
+        "{ir}"
+    );
+    assert!(
+        !ir.contains("call i32 @first(") && !ir.contains("call i32 @second("),
+        "{ir}"
+    );
+}

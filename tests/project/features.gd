@@ -838,3 +838,27 @@ func check_direct_calls() -> bool:
 	if Other.countdown(4) != 4 or OverrideLeaf.new().virtual_offset(3) != 22:
 		return false
 	return virtual_offset(3) == 10
+
+class TailOverride extends Other:
+	func tail_instance(n: int, acc: int) -> int:
+		return acc + 100
+
+	func second_step(n: int, acc: int) -> int:
+		return acc + 200
+
+	func enter_base() -> int:
+		return super.tail_instance(2, 3)
+
+static func check_tails(n: int) -> bool:
+	var expected := (n * (n + 1)) >> 1
+	if Other.tail_sum(n, 0) != expected or Other.new().tail_instance(n, 0) != expected:
+		return false
+	if not Other.tail_even(n) or not Other.tail_odd(n + 1) or Other.tail_odd(n):
+		return false
+	if Other.tail_swap(n + 1, Vector3.RIGHT, Vector3.UP) != Vector3.UP:
+		return false
+	if Other.new().first_step(n, 0) != n + (n >> 1):
+		return false
+	if TailOverride.new().first_step(2, 0) != 201:
+		return false
+	return TailOverride.new().enter_base() == 105 and Other.mixed_a(6) == 3

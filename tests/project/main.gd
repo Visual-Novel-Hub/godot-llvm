@@ -338,6 +338,21 @@ static func transform_leaf(value: Variant) -> Variant:
 
 
 func _ready() -> void:
+	if OS.get_cmdline_user_args().has("test-dfs"):
+		const Traversal = preload("res://fallback.gd")
+		var size := int(OS.get_cmdline_user_args()[-1])
+		var order: Array[int] = []
+		Traversal.dfs_graph([[1, 2], [3, 4], [4, 5], [0], [1, 5], [5], []], 0, order)
+		print("DFS_GRAPH ", order)
+		print("DFS_TREE ", size, " ", Traversal.dfs_tree(size, 1, 0), " ", Traversal.dfs_tail(size, 0, 1, 0, false))
+		print("DFS_CHAIN ", size, " ", Traversal.dfs_tail(size, 0, 1, 0, true))
+		get_tree().quit()
+		return
+	if OS.get_cmdline_user_args().has("test-tail"):
+		var depth := int(OS.get_cmdline_user_args()[-1])
+		print("TAIL_CALLS ", depth, " ", preload("res://features.gd").check_tails(depth))
+		get_tree().quit()
+		return
 	if OS.get_cmdline_user_args().has("test-direct"):
 		print("DIRECT_CALLS ", preload("res://features.gd").new().check_direct_calls())
 		get_tree().quit()

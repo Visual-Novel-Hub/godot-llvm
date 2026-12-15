@@ -232,11 +232,11 @@ struct FieldAdapter<Symbol, Fields, Wide> {
 
 // A rejected fast call reaches normal Godot argument preparation followed
 // by the full-width native frame, without having executed the script twice.
-template <auto Symbol, bool UsesSelf, FrameBody Wide = nullptr>
+template <auto Symbol, bool UsesSelf, FrameBody Wide = nullptr, bool ExactSelf = false>
 struct Adapter;
 
-template <class R, class... Args, R (*Symbol)(Args...), bool UsesSelf, FrameBody Wide>
-struct Adapter<Symbol, UsesSelf, Wide> {
+template <class R, class... Args, R (*Symbol)(Args...), bool UsesSelf, FrameBody Wide, bool ExactSelf>
+struct Adapter<Symbol, UsesSelf, Wide, ExactSelf> {
 	template <size_t... I>
 	static bool accepts(const Variant **args, std::index_sequence<I...>) {
 		return (fits<Args>(*args[I]) && ...);
@@ -275,6 +275,13 @@ struct Adapter<Symbol, UsesSelf, Wide> {
 	}
 
 	static bool call(GDScriptFunction *fn, GDScriptInstance *self, const Variant **args, int, Callable::CallError &err, GDScriptFunction::CallState *, Variant &out) {
+		// A pure tail loop cannot replace its own script. Check once before
+		// entering it, including calls to a base implementation via super.
+		if constexpr (ExactSelf) {
+			if (!self || self->get_script() != fn->get_script()) {
+				return false;
+			}
+		}
 		if constexpr (Wide != nullptr) {
 			if (!accepts(args, std::index_sequence_for<Args...>{})) {
 				return false;

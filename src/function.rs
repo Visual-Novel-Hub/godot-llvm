@@ -1,3 +1,4 @@
+mod tail;
 use crate::{Error, Result, unsupported};
 use inkwell::{
     FloatPredicate as FP, IntPredicate as IP,
@@ -192,6 +193,7 @@ pub struct Function<'c> {
     alloc: Builder<'c>,
     result: u32,
     params: Vec<Address>,
+    tail: Option<tail::Tail<'c>>,
     pub guarded: bool,
     fields: Vec<Field>,
     pub(crate) declarations: HashMap<u32, crate::TypeInfo>,
@@ -220,6 +222,7 @@ impl<'c> Function<'c> {
             b: c.create_builder(),
             alloc: c.create_builder(),
             params: vec![],
+            tail: None,
             guarded: false,
             fields: vec![],
             declarations: HashMap::new(),
@@ -343,8 +346,10 @@ impl<'c> Function<'c> {
                 self.slots.insert(key, (field.ty, Slot::Borrowed(data)));
             }
         }
-        for (i, (mut addr, mut value)) in std::mem::take(&mut self.params)
-            .into_iter()
+        let params = std::mem::take(&mut self.params);
+        for (i, (mut addr, mut value)) in params
+            .iter()
+            .copied()
             .zip(f.get_param_iter().skip(offset))
             .enumerate()
         {
@@ -435,7 +440,7 @@ impl<'c> Function<'c> {
             }
             self.allocate(addr, value)?;
         }
-        Ok(())
+        self.start_tail(&params)
     }
 
     fn allocate(&mut self, a: Address, initial: Value<'c>) -> Result<()> {
@@ -715,11 +720,12 @@ impl<'c> Function<'c> {
         self.store(dst, out)
     }
 
+    fn arguments(&self, args: &[Address]) -> Result<Vec<Value<'c>>> {
+        args.iter().map(|&a| self.load(a)).collect()
+    }
+
     pub fn direct(&self, dst: Address, name: &str, args: &[Address]) -> Result<()> {
-        let values = args
-            .iter()
-            .map(|&a| self.load(a))
-            .collect::<Result<Vec<_>>>()?;
+        let values = self.arguments(args)?;
         self.store(
             dst,
             call_direct(self.c, &self.module, &self.b, name, dst.ty, &values)?,
@@ -851,7 +857,11 @@ impl<'c> Function<'c> {
     }
 
     fn emit_return(&self, v: Value<'c>) -> Result<()> {
-        if width(self.result).is_some() {
+        if let Some(tail::Tail::Step { state, .. }) = &self.tail {
+            self.b.build_store(*state, v)?;
+            self.b
+                .build_return(Some(&self.c.i32_type().const_all_ones()))?;
+        } else if width(self.result).is_some() {
             let out = self
                 .function
                 .unwrap()

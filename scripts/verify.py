@@ -65,19 +65,54 @@ def check_samples(vm, *runs):
             require(samples[0] in run.splitlines(), prefix + run[:1000])
 
 
-def check_direct(game, vm=False):
+def check_dfs(game, vm, size):
+    # Independent preorder traversal using an explicit stack.
+    pending = [1]
+    tree = 0
+    while pending:
+        node = pending.pop()
+        tree = (tree * 31 + node) & 0x7fffffff
+        if node * 2 + 1 <= size:
+            pending.append(node * 2 + 1)
+        if node * 2 <= size:
+            pending.append(node * 2)
+    chain = 0
+    for node in range(1, size + 1):
+        chain = (chain * 31 + node) & 0x7fffffff
+
+    name = f"{game.name}-dfs-{size}" + ("-vm" if vm else "")
+    log = execute(name, [game, "--headless", "--quit-after", "10", "--", "test-dfs", str(size)],
+                  GODOT_LLVM_DISABLE=str(int(vm)), GODOT_LLVM_TRACE="0")
+    expected = ["DFS_GRAPH [0, 1, 3, 4, 5, 2]", f"DFS_TREE {size} {tree} {tree}", f"DFS_CHAIN {size} {chain}"]
+    require([line for line in log.splitlines() if line.startswith("DFS_")] == expected, log[-1200:])
+
+
+def check_direct(game, vm=False, deep=True):
     mode = "-vm" if vm else ""
     log = execute(game.name + "-direct" + mode, [game, "--headless", "--quit-after", "10", "--", "test-direct"],
                   GODOT_LLVM_DISABLE=str(int(vm)), GODOT_LLVM_TRACE="0")
     require("DIRECT_CALLS true" in log, log[-1200:])
+    depth = 1_000_000 if deep and not vm else 12
+    log = execute(game.name + "-tail" + mode, [game, "--headless", "--quit-after", "10", "--", "test-tail", str(depth)],
+                  GODOT_LLVM_DISABLE=str(int(vm)), GODOT_LLVM_TRACE="0")
+    require(f"TAIL_CALLS {depth} true" in log, log[-1200:])
+    check_dfs(game, vm, 12)
+    if deep and not vm:
+        check_dfs(game, vm, depth)
 
 
 def check_dispatch(folder, strict):
     registry = (folder / "bindings.gen.cpp").read_text().splitlines()
     for method, typed in [("folded_chain", True), ("move_if", True), ("parent_offset", True),
-                          ("resolved_self", strict), ("virtual_offset", False), ("countdown", False)]:
+                          ("resolved_self", strict), ("virtual_offset", False), ("countdown", False),
+                          ("tail_sum", True), ("tail_even", True), ("tail_odd", True), ("tail_swap", True),
+                          ("dfs_tree", False), ("dfs_tail", True),
+                          ("mixed_a", False), ("mixed_b", False)]:
         row = next(row for row in registry if f"::{method}:" in row)
         require(("&Adapter<" if typed else "&invoke_frame<") in row, row)
+    for method in ("tail_instance", "first_step", "second_step"):
+        row = next(row for row in registry if f"fallback.gd::{method}:" in row)
+        require("&Adapter<" in row and "_wide" in row, row)
 
 
 def check(profile):
@@ -153,7 +188,7 @@ def check(profile):
     command = [game, "--headless", "--quit-after", "10"]
     vm = execute(profile + "-vm", command, GODOT_LLVM_DISABLE="1", GODOT_LLVM_TRACE="1")
     native = execute(profile, command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
-    check_direct(game)
+    check_direct(game, deep=profile == "release")
     check_direct(game, vm=True)
     marker = "GODOT_LLVM_PASS 343 11 4"
     untraced = execute(profile + "-fast", command, GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="0")
@@ -397,7 +432,7 @@ def check_strict():
             saved = (DEST / ("regular" if profile == "release" else profile)).stat().st_size - game.stat().st_size
             require(saved > 0, f"{profile}: strict template did not shrink ({saved} bytes saved)")
             command = [game, *flags]
-            check_direct(game)
+            check_direct(game, deep=profile == "release")
             output = execute(game.name, command, GODOT_LLVM_TRACE="1")
             require("GODOT_LLVM_PASS 343 11 4" in output and "godot-llvm unbound" not in output, output[-1500:])
             require(returns(output) == returns((DEST / f"{profile}.log").read_text()), "strict native trace differs")

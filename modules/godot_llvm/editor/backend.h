@@ -84,6 +84,9 @@ int32_t godot_llvm_finish_function(AotExport *);
 int32_t godot_llvm_profile(AotExport *, const char *digest, bool lto);
 int32_t godot_llvm_discard_script(AotExport *);
 int32_t godot_llvm_link_project(AotExport *, const char *path);
+// Group symbols are newline-separated. A step is an index into this group.
+int32_t godot_llvm_tail_group(AotExport *, const char *symbols, uint32_t entry, bool guarded);
+int32_t godot_llvm_tail_call(AotExport *, uint32_t step, const AotAddress *args, uint32_t count);
 // script = UINT32_MAX for fixed dispatch, 0 for guarded self, otherwise
 // a one-based script name. base = UINT32_MAX preserves super on fallback.
 int32_t godot_llvm_direct(AotExport *, AotAddress dst, const char *symbol, uint32_t base, uint32_t method, uint32_t script, const AotAddress *args, uint32_t count);

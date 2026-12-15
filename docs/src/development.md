@@ -16,6 +16,8 @@ Run the commands from the repository root with the [host tools](build-from-sourc
 The [smoke test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/scripts/verify.py) checks conversion boundaries, debug stops, error lines, short-circuit side effects and coroutine resumption.
 It also checks that AOT packs contain no script files, verifies a single VM fallback across `await`, and confirms that strict mode rejects that fallback. It tests stale packs, incompatible mode switches and a standard Godot export with AOT disabled.
 The release checks cover [typed field access](frames.md#typed-field-access) and verify that the [operator report](optimization.md#find-remaining-variant-operators) records the source line, operand types and execution count only when instrumentation is enabled.
+The release game runs one million steps of self and mutual tail recursion. The same examples use a small input for debug and VM comparison. A subclass checks that a recursive call made inside a base implementation still reaches an override.
+The depth-first search tests check the visit order on a cyclic graph. In release builds, ordinary and tail-recursive traversals of a million-node binary tree must match an iterative reference. The tail-recursive version also walks a chain a million nodes deep.
 The [feedback test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/scripts/verify_feedback.py) also checks ARM64 disassembly on macOS.
 
 The **Rust** workflow runs formatting, tests and Clippy independently on every push and pull request.

@@ -278,6 +278,51 @@ extern "C" fn godot_llvm_link_project(ptr: *mut Export, path: *const c_char) -> 
     })
 }
 
+// The address slice is borrowed from the editor for one synchronous call.
+unsafe fn call_args<'a>(args: *const Address, n: u32) -> Result<&'a [Address]> {
+    if n == 0 {
+        return Ok(&[]);
+    }
+    if args.is_null() {
+        return Err(fatal("null direct arguments"));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(args, n as usize) })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_tail_group(
+    ptr: *mut Export,
+    symbols: *const c_char,
+    entry: u32,
+    guarded: bool,
+) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            fr.apply(|f| {
+                let names = input(symbols)?.lines().map(String::from).collect();
+                f.tail_group(names, entry as usize, guarded)
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_tail_call(
+    ptr: *mut Export,
+    step: u32,
+    args: *const Address,
+    n: u32,
+) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            fr.apply(|f| {
+                f.start()?;
+                f.tail_call(step as usize, unsafe { call_args(args, n)? })
+            })
+        })
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn godot_llvm_direct(
     ptr: *mut Export,
@@ -292,15 +337,7 @@ extern "C" fn godot_llvm_direct(
     invoke(ptr, |e| {
         e.frame(|fr| {
             let name = input(symbol)?;
-            let args = if n == 0 {
-                &[][..]
-            } else {
-                if args.is_null() {
-                    return Err(fatal("null direct arguments"));
-                }
-                // The input slice is valid only during this call.
-                unsafe { std::slice::from_raw_parts(args, n as usize) }
-            };
+            let args = unsafe { call_args(args, n)? };
             if let Some(native) = &mut fr.native {
                 native.direct(dst, &name, base, method, script, args)?;
             }

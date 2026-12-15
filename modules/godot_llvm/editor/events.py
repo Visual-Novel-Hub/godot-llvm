@@ -143,6 +143,11 @@ def generate(header):
         if name == "set_signature":
             yield "#ifdef DEBUG_ENABLED"
         yield f"{result}{name}({params}){const or ''} override {{"
+        # Argument temporaries are popped between a call and its return.
+        if name == "write_return":
+            yield "    finish_call(p_use_conversion ? UINT32_MAX : id(p_return_value));"
+        elif not const and name != "pop_temporary":
+            yield "    finish_call();"
         # Only the immediate get + pop sequence consumes an autoload
         # without retaining the receiver for a later write or method call.
         if not const and name != "write_get_named":

@@ -13,10 +13,27 @@ Release builds use Godot's string operations directly for concatenation, equalit
 ## Calls
 
 - Release builds can skip recursive calls that just return their argument. The compiler checks that the entire function consists of a single `match typeof(value)`, that the only parameter and the result accept any `Variant`, and that the final wildcard branch contains only `return value`. Each recursive call tests the argument type against the explicit integer cases. Explicit matches and traced calls retain normal dispatch. Instance calls also check that the receiver still has the exact declaring script so a subclass can override the method. Guards, duplicate labels and additional statements disable this shortcut.
-- For a release export the editor builds a graph of calls with exact argument and return types. Starting with independent functions, it accepts each caller once all of its callees qualify. Recursion, unresolved calls, access to mutable state and operations that require runtime checks stop propagation. Direct calls support `bool`, `int` and `float`. Single-precision builds also support `Vector2`, `Vector3`, `Vector4`, `Color`, `Rect2`, `Plane`, `Quaternion`, `AABB`, `Basis`, `Transform2D` and `Transform3D`.
-- Static calls and explicit `super` calls can target a known implementation directly. In [strict mode](settings.md#strict-mode) a function in the graph can also call a method on `self` directly if no exported subclass overrides it. Other instance calls retain a receiver check and use Godot dispatch when the check fails or tracing is enabled. Calls that bypass the dispatcher produce no separate trace events.
+- For a release export the editor builds a graph of calls with exact argument and return types. The editor groups mutually recursive functions and checks callees before their callers. Unresolved calls, mutable state, non-tail recursion and operations that require runtime checks stop propagation. Direct calls support `bool`, `int` and `float`. Single-precision builds also support `Vector2`, `Vector3`, `Vector4`, `Color`, `Rect2`, `Plane`, `Quaternion`, `AABB`, `Basis`, `Transform2D` and `Transform3D`.
+- Static calls and explicit `super` calls can target a known implementation directly. In [strict mode](settings.md#strict-mode) a function in the graph can also call a method on `self` directly if no exported subclass overrides it. Instance calls outside the [tail loops](#tail-recursion) below retain a receiver check when the target can change. They use Godot dispatch when the check fails or tracing is enabled. Calls that bypass the dispatcher produce no separate trace events.
 - For calls that Godot has already bound to an engine method, the editor selects a specialization by class, name and argument count. The runtime checks the receiver and actual types. Direct calls cover `CanvasItem.queue_redraw`, `Node.set_process`, single-argument `Control.get_theme_font` and `Control.get_theme_font_size`, `Node3D.rotate_y`, `Node3D.look_at` with a single target, `CharacterBody3D.move_and_slide`, `Camera3D.project_ray_normal`, `ShaderMaterial.set_shader_parameter`, `Input.is_action_pressed` and `Input.get_vector` with default options. Godot handles explicit optional arguments, conversions and dynamic calls.
 - For other core methods, the runtime caches `MethodBind` per thread. For calls that pass the analyzer checks, the runtime checks argument count and types. Eligible signatures involving `bool`, `float` and `Vector2/3/4` use `ptrcall`. Other exact matches can use `validated_call`. Godot's standard call path handles conversions, variadic calls and omitted arguments.
+
+## Tail recursion
+
+A tail call returns the callee’s result immediately. For example, the following function keeps the partial sum in an argument.
+
+```gdscript
+static func sum_tail(n: int, acc: int) -> int:
+    if n <= 0:
+        return acc
+    return sum_tail(n - 1, acc + n)
+```
+
+In release exports, the compiler turns an eligible self-call into a loop. It evaluates all new arguments before replacing any parameter, so a call can swap two values. Functions that call each other can share a loop when their signatures match and every call within the group is in tail position. Static functions can span multiple scripts, with or without LTO. Instance methods can share a loop when they call each other on the same script. Each iteration selects the next function and reuses the same storage. Neither case requires native tail-call support on the target CPU.
+
+A recursive instance method can use a loop even when subclasses can override it. The entry point checks the receiver once and keeps normal dispatch for other scripts, including a subclass entering the method through `super`. A strict export can omit that check when none of the methods in the loop have overrides. Traces count completed invocations of the loop, without a separate return event for each iteration.
+
+A call such as `return countdown(n - 1) + 1` still has an addition to perform after the call. It keeps normal dispatch, as do calls requiring a return conversion. Debug exports and the GDScript VM still use the stack for recursion. Use an explicit loop if deep inputs must also work in those modes.
 
 ## Object IDs and weak references
 

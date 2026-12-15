@@ -7,7 +7,15 @@ struct Binding {
 	GDScriptFunction *function = nullptr;
 	int lambda_id = 0;
 	String key, symbol, signature, qualified, abi;
-	PackedStringArray dependencies;
+	struct Dependency {
+		String key;
+		bool needs_receiver = false;
+		bool tail = false;
+	};
+	Vector<Dependency> dependencies;
+	PackedStringArray tail_group;
+	int tail_index = -1;
+	bool tail_guard = false;
 	PackedStringArray parameters;
 	String result;
 	bool frame = false;

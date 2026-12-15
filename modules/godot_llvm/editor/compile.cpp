@@ -103,6 +103,120 @@ Error publish(const String &path, const String &text) {
 	return DirAccess::rename_absolute(tmp, path);
 }
 
+// Iterative Kosaraju traversal. Long call chains must not consume the
+// editor's stack. Each edge includes the exact argument and result types.
+void resolve_calls(const Vector<Binding> &functions, HashMap<String, Binding> &targets) {
+	struct Node {
+		Vector<int> calls, callers;
+		int group = -1;
+		bool seen = false;
+	};
+	HashMap<String, int> ids;
+	const int count = functions.size();
+	LocalVector<Node> nodes;
+	nodes.resize(count);
+	for (int i = 0; i < count; ++i) {
+		ids.insert(functions[i].qualified + "/" + functions[i].abi, i);
+	}
+	for (int i = 0; i < count; ++i) {
+		for (const auto &edge : functions[i].dependencies) {
+			const int *target = ids.getptr(edge.key);
+			nodes[i].calls.push_back(target ? *target : -1);
+			if (target) {
+				nodes[*target].callers.push_back(i);
+			}
+		}
+	}
+
+	struct Visit {
+		int id, next;
+	};
+	Vector<int> order;
+	LocalVector<Visit> stack;
+	for (int root = 0; root < count; ++root) {
+		if (nodes[root].seen) {
+			continue;
+		}
+		nodes[root].seen = true;
+		stack.push_back({ root, 0 });
+		while (!stack.is_empty()) {
+			Visit &visit = stack[stack.size() - 1];
+			const auto &calls = nodes[visit.id].calls;
+			if (visit.next == calls.size()) {
+				order.push_back(visit.id);
+				stack.resize(stack.size() - 1);
+				continue;
+			}
+			const int next = calls[visit.next++];
+			if (next >= 0 && !nodes[next].seen) {
+				nodes[next].seen = true;
+				stack.push_back({ next, 0 });
+			}
+		}
+	}
+
+	LocalVector<Vector<int>> groups;
+	for (int i = count - 1; i >= 0; --i) {
+		const int root = order[i];
+		if (nodes[root].group >= 0) {
+			continue;
+		}
+		Vector<int> members;
+		nodes[root].group = groups.size();
+		members.push_back(root);
+		for (int j = 0; j < members.size(); ++j) {
+			for (int caller : nodes[members[j]].callers) {
+				if (nodes[caller].group < 0) {
+					nodes[caller].group = nodes[root].group;
+					members.push_back(caller);
+				}
+			}
+		}
+		groups.push_back(members);
+	}
+
+	// Process callees first. Reject an entire cycle if even one internal
+	// edge needs a continuation or a different argument layout.
+	for (int g = int(groups.size()) - 1; g >= 0; --g) {
+		const Vector<int> &members = groups[g];
+		bool valid = true;
+		bool recursive = false;
+		bool guard = false;
+		PackedStringArray symbols;
+		for (int id : members) {
+			const Binding &fn = functions[id];
+			symbols.push_back(fn.symbol);
+			const auto &calls = nodes[id].calls;
+			for (int j = 0; j < calls.size(); ++j) {
+				const int callee = calls[j];
+				const auto &edge = fn.dependencies[j];
+				if (callee < 0) {
+					valid = false;
+				} else if (nodes[callee].group == g) {
+					recursive = true;
+					guard |= edge.needs_receiver;
+					valid &= edge.tail && fn.abi == functions[callee].abi;
+				} else {
+					const Binding *resolved = targets.getptr(functions[callee].qualified);
+					valid &= !edge.needs_receiver && resolved && !resolved->tail_guard;
+				}
+			}
+		}
+		if (!valid) {
+			continue;
+		}
+		for (int i = 0; i < members.size(); ++i) {
+			Binding fn = functions[members[i]];
+			if (recursive) {
+				fn.tail_guard = guard;
+				fn.tail_group = symbols;
+				fn.tail_index = i;
+			}
+			targets.insert(fn.qualified, fn);
+		}
+	}
+}
+
 struct LinkInputs {
 	GodotLLVMMetadata metadata;
 	NamePool names;
@@ -140,7 +254,7 @@ struct LinkInputs {
 				}
 				declarations += vformat("extern \"C\" %s %s(%s);\n", fn.vector_result ? String("void") : fn.result, fn.symbol, String(", ").join(args));
 				String wide;
-				if (fn.guarded) {
+				if (fn.guarded || fn.tail_guard) {
 					wide = ", " + fn.symbol + "_wide";
 					declarations += vformat("extern \"C\" int32_t %s_wide(void *, uint32_t, void *, void *, int *);\n", fn.symbol);
 				}
@@ -152,6 +266,9 @@ struct LinkInputs {
 					declarations += "};\n";
 					entries += vformat("nullptr, &FieldAdapter<%s, %s_fields%s>::body},\n", symbol, fn.symbol, wide);
 					continue;
+				}
+				if (fn.tail_guard) {
+					wide += ", true";
 				}
 				const String adapter = vformat("&Adapter<%s, %s%s>", symbol, fn.receiver ? "true" : "false", wide);
 				const String fast = fn.checked ? String("nullptr") : adapter + "::call";
@@ -240,8 +357,6 @@ Error compile_project(const AotTarget &target, String &digest) {
 			inputs.names.classes.add(sources.scripts[path].ptr());
 		}
 		Vector<Binding> candidates;
-		HashMap<String, Vector<int>> callers;
-		Vector<int> pending, ready;
 		for (const String &path : paths) {
 			ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 			ScriptExport probe{ inputs.names, out, path, "godot_llvm_fn_" + path.sha256_text().substr(0, 24) + "_", 0, {} };
@@ -255,30 +370,10 @@ Error compile_project(const AotTarget &target, String &digest) {
 				if (!fn.direct_candidate()) {
 					continue;
 				}
-				const int index = candidates.size();
 				candidates.push_back(fn);
-				pending.push_back(fn.dependencies.size());
-				if (fn.dependencies.is_empty()) {
-					ready.push_back(index);
-				}
-				for (const String &key : fn.dependencies) {
-					callers[key].push_back(index);
-				}
 			}
 		}
-		// Each resolved signature releases its callers. Missing targets, ABI
-		// mismatches and cycles stay pending. No repeated script reloads.
-		for (int i = 0; i < ready.size(); ++i) {
-			const Binding &fn = candidates[ready[i]];
-			targets.insert(fn.qualified, fn);
-			if (const auto *uses = callers.getptr(fn.qualified + "/" + fn.abi)) {
-				for (int caller : *uses) {
-					if (--pending.write[caller] == 0) {
-						ready.push_back(caller);
-					}
-				}
-			}
-		}
+		resolve_calls(candidates, targets);
 	}
 	String version = target.debug ? "godot-llvm/17-debug" : "godot-llvm/17-release";
 	version += target.strict ? "-strict" : target.full_bytecode ? "-full" : "-fallback";
@@ -308,7 +403,7 @@ Error compile_project(const AotTarget &target, String &digest) {
 		for (const Binding &fn : unit.bindings) {
 			const Binding *original = targets.getptr(fn.qualified);
 			ERR_FAIL_COND_V_MSG(original && (!fn.direct_candidate() || original->symbol != fn.symbol ||
-					original->abi != fn.abi || original->signature != fn.signature),
+					original->abi != fn.abi || original->tail_guard != fn.tail_guard || original->signature != fn.signature),
 					ERR_INVALID_DATA, "Changed AOT target " + fn.qualified);
 		}
 		err = inputs.append(out, unit.bindings);
