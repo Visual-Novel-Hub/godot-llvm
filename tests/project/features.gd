@@ -1,5 +1,8 @@
 extends "res://fallback.gd"
 
+signal advanced(value: int)
+
+const META_CODES: Dictionary[String, int] = {"seed": 42}
 const Other = preload("res://fallback.gd")
 
 var total: int = 0

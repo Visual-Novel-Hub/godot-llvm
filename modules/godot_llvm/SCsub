@@ -41,14 +41,15 @@ if env.editor_build:
         env.MergeFlags(flags, unique=False)
     subprocess.run([sys.executable, root / "modules/godot_llvm/editor/events.py",
                     env.File("#modules/gdscript/gdscript_codegen.h").abspath], check=True)
+    if env["builtin_zstd"]:
+        module.Prepend(CPPPATH=["#thirdparty/zstd"])
     module.add_source_files(env.modules_sources, "editor/*.cpp")
 elif generated:
     directory = Path(generated).resolve()
-    manifest = directory / "godot_llvm.objects"
     registry = directory / "bindings.gen.cpp"
-    if not manifest.is_file() or not registry.is_file():
+    lines = env.get("godot_llvm_manifest")
+    if lines is None or not registry.is_file():
         fail(f"incomplete export at {directory}")
-    lines = manifest.read_text(encoding="utf-8").splitlines()
     if len(lines) < 6 or lines[:3] != [env["platform"], env["arch"], env["target"]]:
         fail("export platform, architecture or profile does not match template")
     features = env["godot_llvm_features"]
@@ -67,7 +68,9 @@ elif generated:
             fail("Android API differs from ndk_platform")
     module.Append(CPPDEFINES=["GODOT_LLVM_LINKED"])
     module.add_source_files(env.modules_sources, [env.File(str(registry))])
-    if len(lines) < 7 or lines[6] != "godot-llvm/16":
+    if env["godot_llvm_strict"]:
+        module.Append(CPPDEFINES=["GODOT_LLVM_STRICT"])
+    elif len(lines) < 7 or lines[6] not in ("godot-llvm/17", "godot-llvm/17-full"):
         fail("incompatible runtime ABI, export the project again")
     for name in lines[7:]:
         if not name:

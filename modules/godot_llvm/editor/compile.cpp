@@ -1,5 +1,6 @@
 #include "compile.h"
 #include "generator.h"
+#include "../metadata.h"
 
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
@@ -59,13 +60,16 @@ struct Sources {
 		}
 	}
 
-	Error scan(EditorFileSystemDirectory *dir) {
+	Error scan(EditorFileSystemDirectory *dir, const HashSet<String> &selection) {
 		for (int i = 0; i < dir->get_subdir_count(); ++i) {
-			Error err = scan(dir->get_subdir(i));
+			Error err = scan(dir->get_subdir(i), selection);
 			ERR_FAIL_COND_V(err != OK, err);
 		}
 		for (int i = 0; i < dir->get_file_count(); ++i) {
 			const String path = dir->get_file_path(i);
+			if (!selection.has(path)) {
+				continue;
+			}
 			const String ext = path.get_extension();
 			if (ext == "gd") {
 				Error err = OK;
@@ -100,6 +104,7 @@ Error publish(const String &path, const String &text) {
 }
 
 struct LinkInputs {
+	GodotLLVMMetadata metadata;
 	NamePool names;
 	PackedStringArray objects;
 	HashSet<String> keys;
@@ -116,10 +121,13 @@ struct LinkInputs {
 		int index = 0;
 		for (const Binding &fn : bindings) {
 			ERR_FAIL_COND_V(symbols[index++] != fn.symbol || keys.has(fn.key), ERR_INVALID_DATA);
+			metadata.bind(fn.function, keys.size(), fn.lambda_id);
+			// Keep names searchable in the generated source without linking strings.
+			entries += "\t/* " + fn.key.c_escape().replace("*/", "* /") + " */ {";
 			keys.insert(fn.key);
 			if (fn.frame) {
 				declarations += vformat("extern \"C\" int32_t %s(void *, uint32_t, void *, void *, int *);\n", fn.symbol);
-				entries += vformat("\t{\"%s\", \"%s\", nullptr, &invoke_frame<%s>},\n", fn.key.c_escape(), fn.signature, fn.symbol);
+				entries += vformat("nullptr, &invoke_frame<%s>},\n", fn.symbol);
 			} else {
 				PackedStringArray args = fn.parameters;
 				String symbol = fn.symbol;
@@ -135,7 +143,7 @@ struct LinkInputs {
 				}
 				const String adapter = vformat("&Adapter<%s, %s%s>", symbol, fn.receiver ? "true" : "false", wide);
 				const String fast = fn.checked ? String("nullptr") : adapter + "::call";
-				entries += vformat("\t{\"%s\", \"%s\", %s, %s::body},\n", fn.key.c_escape(), fn.signature, fast, adapter);
+				entries += vformat("%s, %s::body},\n", fast, adapter);
 			}
 		}
 		return OK;
@@ -144,7 +152,8 @@ struct LinkInputs {
 	Error write(const AotTarget &target, const String &digest) {
 		String source = declarations + vformat("static_assert(sizeof(real_t) == %d, \"Editor and export template precision must match.\");\n", int(sizeof(real_t)));
 		source += "namespace GodotLLVM {\nstatic const Entry methods[] = {\n" + entries;
-		source += "\t{nullptr, nullptr, nullptr, nullptr}\n};\nstatic const char *const linked_names[] = {\n";
+		source += "\t{nullptr, nullptr}\n";
+		source += "};\nstatic const char *const linked_names[] = {\n";
 		for (const String &name : names.values) {
 			source += "\t\"" + name.c_escape() + "\",\n";
 		}
@@ -152,11 +161,17 @@ struct LinkInputs {
 		for (const String &site : names.sites) {
 			source += "\t" + site + ",\n";
 		}
-		source += "\t{}\n};\nTable linked_scripts() { return {\"" + digest + "\", methods, linked_names, sites}; }\n}\n";
-		Error err = publish(target.directory.path_join("bindings.gen.cpp"), source);
+		source += "\t{}\n};\n";
+		Error err = metadata.emit(source, keys.size());
+		ERR_FAIL_COND_V(err != OK, err);
+		source += "Table linked_scripts() { return {\"" + digest + "\", methods, linked_names, sites, metadata, sizeof(metadata), raw_size, entry_count, ";
+		source += target.full_bytecode ? "true" : "false";
+		source += "}; }\n}\n";
+		err = publish(target.directory.path_join("bindings.gen.cpp"), source);
 		ERR_FAIL_COND_V(err != OK, err);
 		String header = target.platform + "\n" + target.arch + "\n" + (target.debug ? "template_debug" : "template_release") + "\n";
-		header += target.triple + "\n" + target.cpu + "\n" + target.features + "\ngodot-llvm/16\n";
+		header += target.triple + "\n" + target.cpu + "\n" + target.features + "\ngodot-llvm/17";
+		header += target.strict ? "-strict\n" : target.full_bytecode ? "-full\n" : "\n";
 		return publish(target.directory.path_join("godot_llvm.objects"), header + String("\n").join(objects) + "\n");
 	}
 };
@@ -176,19 +191,27 @@ Error compile_project(const AotTarget &target, String &digest) {
 	AotExport *out = handle.get();
 	ERR_FAIL_COND_V_MSG(*godot_llvm_message(out), FAILED, String::utf8(godot_llvm_message(out)));
 	Sources sources;
-	err = sources.scan(EditorFileSystem::get_singleton()->get_filesystem());
+	err = sources.scan(EditorFileSystem::get_singleton()->get_filesystem(), target.selection);
 	ERR_FAIL_COND_V(err != OK, err);
+	for (const String &path : target.selection) {
+		ERR_FAIL_COND_V_MSG(path.has_extension("gdc") || (path.has_extension("gd") && !sources.scripts.has(path)),
+				ERR_INVALID_DATA, "godot-llvm: missing script metadata for " + path);
+	}
 	PackedStringArray paths;
 	for (const auto &item : sources.scripts) {
+		ERR_FAIL_COND_V_MSG(!item.key.has_extension("gd"), ERR_UNAVAILABLE,
+				"godot-llvm: save the built-in script as an external .gd file before exporting " + item.key);
 		paths.push_back(item.key);
 	}
 	paths.sort();
 	LinkInputs inputs;
+	inputs.names.vm_only = OS::get_singleton()->get_environment("GODOT_LLVM_VM_ONLY");
 	// Discover eligible leaf signatures first, independent of file or method
 	// order. Never specialize a receiver-dependent, guarded or checked body.
 	HashMap<String, Binding> targets;
 	if (!target.debug) {
 		NamePool scratch;
+		scratch.vm_only = inputs.names.vm_only;
 		for (const String &path : paths) {
 			ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 			ScriptExport probe{ scratch, out, path, "godot_llvm_fn_" + path.sha256_text().substr(0, 24) + "_", 0, {} };
@@ -202,7 +225,9 @@ Error compile_project(const AotTarget &target, String &digest) {
 			}
 		}
 	}
-	String version = target.debug ? "godot-llvm/16-debug" : "godot-llvm/16-release";
+	String version = target.debug ? "godot-llvm/17-debug" : "godot-llvm/17-release";
+	version += target.strict ? "-strict" : target.full_bytecode ? "-full" : "-fallback";
+	version += inputs.names.vm_only.sha256_text();
 	for (const String &path : paths) {
 		version += path.sha256_text() + sources.scripts[path]->get_source_code().sha256_text();
 	}
@@ -218,8 +243,11 @@ Error compile_project(const AotTarget &target, String &digest) {
 		const String object = target.directory.path_join(id + (target.platform == "windows" ? ".obj" : ".o"));
 		ERR_FAIL_COND_V_MSG(godot_llvm_begin_script(out, path.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 		ScriptExport unit{ inputs.names, out, path, "godot_llvm_fn_" + id + "_", 0, {}, &targets };
+		unit.metadata = &inputs.metadata;
+		unit.full_bytecode = target.full_bytecode;
 		err = unit.run(script.ptr(), target.debug);
 		ERR_FAIL_COND_V_MSG(err != OK, err, path);
+		ERR_FAIL_COND_V_MSG(target.strict && !unit.fallback.is_empty(), ERR_COMPILATION_FAILED, "godot-llvm strict: no native body for " + unit.fallback);
 		ERR_FAIL_COND_V_MSG(godot_llvm_finish_script(out, object.utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 		for (const Binding &fn : unit.bindings) {
 			const Binding *original = targets.getptr(fn.qualified);
@@ -227,6 +255,8 @@ Error compile_project(const AotTarget &target, String &digest) {
 		}
 		err = inputs.append(out, unit.bindings);
 		ERR_FAIL_COND_V(err != OK, err);
+		err = inputs.metadata.add(script.ptr(), target.debug);
+		ERR_FAIL_COND_V_MSG(err != OK, err, path);
 	}
 	if (lto && !inputs.objects.is_empty()) {
 		const String file = digest.substr(0, 24) + (target.platform == "windows" ? ".obj" : ".o");

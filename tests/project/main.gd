@@ -313,6 +313,30 @@ static func transform_leaf(value: Variant) -> Variant:
 
 
 func _ready() -> void:
+	if OS.get_cmdline_user_args().has("test-metadata"):
+		var path := "res://features.gd"
+		var script: GDScript = load(path)
+		var constants := script.get_script_constant_map()
+		var has_defaults := false
+		for method in script.get_script_method_list():
+			if method.name == &"change":
+				has_defaults = method.default_args == [2, 3]
+		if ResourceLoader.exists(path) and script.source_code.is_empty() and has_defaults \
+				and constants.Other == preload("res://fallback.gd") and constants.META_CODES.is_read_only() \
+				and constants.META_CODES.get_typed_value_builtin() == TYPE_INT and constants.META_CODES.seed == 42 \
+				and script.has_script_signal(&"advanced") and [1, 2].map(str) == ["1", "2"]:
+			print("NATIVE_METADATA_PASS")
+		get_tree().quit()
+		return
+	if OS.get_cmdline_user_args().has("test-unbound"):
+		var script := GDScript.new()
+		script.source_code = "extends RefCounted\nfunc probe():\n\treturn 17\n"
+		if script.reload() == OK:
+			print("UNBOUND_RESULT ", script.new().probe())
+		else:
+			print("UNBOUND_REJECTED")
+		get_tree().quit()
+		return
 	var original_priority := process_priority
 	process_priority = original_priority + 1
 	if process_priority != original_priority + 1:

@@ -1,0 +1,125 @@
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -149,6 +149,10 @@
+ 
+ #if defined(MODULE_MONO_ENABLED) && defined(TOOLS_ENABLED)
+ #include "modules/mono/editor/bindings_generator.h"
++#endif
++
++#if defined(MODULE_GODOT_LLVM_ENABLED) && !defined(TOOLS_ENABLED)
++#include "godot_llvm/register_types.h"
+ #endif
+ 
+ #ifdef MODULE_GDSCRIPT_ENABLED
+@@ -4059,6 +4063,12 @@
+ 	OS::get_singleton()->benchmark_begin_measure("Startup", "Main::Start");
+ 
+ 	ERR_FAIL_COND_V(!_start_success, EXIT_FAILURE);
++#if defined(MODULE_GODOT_LLVM_ENABLED) && !defined(TOOLS_ENABLED)
++	if (!godot_llvm_startup_ok()) {
++		OS::get_singleton()->set_exit_code(EXIT_FAILURE);
++		return EXIT_FAILURE;
++	}
++#endif
+ 
+ 	bool has_icon = false;
+ 	String positional_arg;
+--- a/modules/gdscript/SCsub
++++ b/modules/gdscript/SCsub
+@@ -5,6 +5,8 @@
+ Import("env_modules")
+ 
+ env_gdscript = env_modules.Clone()
++if env.get("godot_llvm_strict"):
++    env_gdscript.Append(CPPDEFINES=["GODOT_LLVM_STRICT"])
+ 
+ env_gdscript.add_source_files(env.modules_sources, "*.cpp")
+ 
+--- a/modules/gdscript/gdscript_vm.cpp
++++ b/modules/gdscript/gdscript_vm.cpp
+@@ -37,7 +37,7 @@
+ #include "core/os/os.h"
+ #include "core/profiling/profiling.h"
+ 
+-#ifdef DEBUG_ENABLED
++#if defined(DEBUG_ENABLED) && !defined(GODOT_LLVM_STRICT)
+ 
+ static bool _profile_count_as_native(const Object *p_base_obj, const StringName &p_methodname) {
+ 	if (!p_base_obj) {
+@@ -116,9 +116,6 @@
+ 	inner_prof->value.total_time += p_t_taken;
+ }
+ 
+-#endif // DEBUG_ENABLED
+-
+-#ifdef DEBUG_ENABLED
+ String GDScriptFunction::_get_call_error(const String &p_where, const Variant **p_argptrs, int p_argcount, const Variant &p_ret, const Callable::CallError &p_err) const {
+ 	switch (p_err.error) {
+ 		case Callable::CallError::CALL_OK:
+@@ -173,7 +170,7 @@
+ 		return _get_call_error(p_where, (const Variant **)argptrs.ptr(), argptrs.size(), p_ret, p_err);
+ 	}
+ }
+-#endif // DEBUG_ENABLED
++#endif // DEBUG_ENABLED && !GODOT_LLVM_STRICT
+ 
+ void (*type_init_function_table[])(Variant *) = {
+ 	nullptr, // NIL (shouldn't be called).
+@@ -465,11 +462,18 @@
+ Variant GDScriptFunction::call(GDScriptInstance *p_instance, const Variant **p_args, int p_argcount, Callable::CallError &r_err, CallState *p_state) {
+ 	GodotProfileZoneScript(this, source, name, name, _initial_line);
+ 
++#ifdef GODOT_LLVM_STRICT
++	if (unlikely(!native_body)) {
++		r_err.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
++		ERR_FAIL_V_MSG(GDScriptHelper::construct_empty_value_for_data_type(return_type), "godot-llvm strict: missing native body for " + String(name));
++	}
++#else
+ 	OPCODES_TABLE;
+ 
+ 	if (!_code_ptr) {
+ 		return GDScriptHelper::construct_empty_value_for_data_type(return_type);
+ 	}
++#endif
+ 
+ 	r_err.error = Callable::CallError::CALL_OK;
+ 
+@@ -495,7 +499,7 @@
+ 
+ 	Variant retvalue;
+ 	Variant *stack = nullptr;
+-	Variant **instruction_args = nullptr;
++	[[maybe_unused]] Variant **instruction_args = nullptr;
+ 	int defarg = 0;
+ 
+ 	uint32_t alloca_size = 0;
+@@ -721,8 +725,10 @@
+ 		profile.call_count.increment();
+ 		profile.frame_call_count.increment();
+ 	}
++#ifndef GODOT_LLVM_STRICT
+ 	bool exit_ok = false;
+ 	int variant_address_limits[ADDR_TYPE_MAX] = { _stack_size, _constant_count, p_instance ? (int)p_instance->members.size() : 0 };
++#endif
+ #endif
+ 
+ 	bool awaited = false;
+@@ -798,7 +804,9 @@
+ #endif
+ 			retvalue = GDScriptHelper::construct_empty_value_for_data_type(return_type);
+ 		}
+-	} else
++	}
++#ifndef GODOT_LLVM_STRICT
++	else
+ #ifdef DEBUG_ENABLED
+ 	OPCODE_WHILE(ip < _code_size) {
+ 		int last_opcode = _code_ptr[ip];
+@@ -4029,6 +4037,7 @@
+ 	}
+ 
+ 	OPCODES_OUT
++#endif // GODOT_LLVM_STRICT
+ #ifdef DEBUG_ENABLED
+ 	if (GDScriptLanguage::get_singleton()->profiling) {
+ 		uint64_t time_taken = OS::get_singleton()->get_ticks_usec() - function_start_time;

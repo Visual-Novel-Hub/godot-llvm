@@ -1,10 +1,20 @@
+from pathlib import Path
+
+
 def can_build(env, platform):
     env.module_add_dependencies("godot_llvm", ["gdscript"])
     return True
 
 
 def configure(env):
-    pass
+    # GDScript's SCsub runs before ours. Both modules need the same mode.
+    generated = env["godot_llvm_generated"]
+    if generated and not env.editor_build:
+        manifest = Path(generated) / "godot_llvm.objects"
+        if manifest.is_file():
+            lines = manifest.read_text(encoding="utf-8").splitlines()
+            env["godot_llvm_manifest"] = lines
+            env["godot_llvm_strict"] = lines[6:7] == ["godot-llvm/17-strict"]
 
 
 def get_opts(platform):

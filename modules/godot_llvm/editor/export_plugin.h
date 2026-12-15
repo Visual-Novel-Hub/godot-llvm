@@ -6,10 +6,11 @@ class AotExportPlugin : public EditorExportPlugin {
 	GDCLASS(AotExportPlugin, EditorExportPlugin);
 
 	Error status = OK;
-	Error compile_targets(const HashSet<String> &p_features, bool p_debug);
+	Error compile_targets(const HashSet<String> &p_features, bool p_debug, const HashSet<String> &p_paths);
 
 protected:
 	virtual void _export_begin(const HashSet<String> &p_features, bool p_debug, const String &p_path, int p_flags) override;
+	virtual Error _export_paths(const HashSet<String> &p_features, bool p_debug, HashSet<String> &r_paths) override;
 	virtual Error _get_export_begin_error() const override { return status; }
 	virtual void _export_end() override { status = OK; }
 	virtual void _get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options) const override;

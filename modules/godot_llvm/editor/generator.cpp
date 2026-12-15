@@ -1,4 +1,5 @@
 #include "generator.h"
+#include "../metadata.h"
 #include "core/object/method_bind.h"
 #include <initializer_list>
 #include "../runtime.h"
@@ -77,6 +78,7 @@ String abi_type(uint32_t type) {
 
 class Generator final : public GDScriptCodeGenerator {
 	GDScriptByteCodeGenerator vm;
+	Dictionary links;
 	ScriptExport &unit;
 	AotExport *out;
 	Binding binding;
@@ -876,22 +878,39 @@ class Generator final : public GDScriptCodeGenerator {
 	void finish(GDScriptFunction *fn) {
 		binding.signature = fn->aot_signature();
 		emit("layout", { uint32_t(fn->aot_temp_base()), uint32_t(fn->get_max_stack_size()) });
-		const int status = godot_llvm_finish_function(out);
 		binding.qualified = lambda_id ? String() : owner->get_fully_qualified_name() + "::" + String(method);
+		if (!binding.qualified.is_empty() && binding.qualified == unit.names.vm_only) {
+			godot_llvm_vm_only(out, "GODOT_LLVM_VM_ONLY");
+		}
+		const int status = godot_llvm_finish_function(out);
+		if (unit.metadata && (status > 0 || unit.full_bytecode)) {
+			unit.metadata->capture(fn, links, vm.aot_global_offsets);
+			if (status > 0) {
+				unit.metadata->bind(fn, -1, lambda_id);
+			}
+		}
 		binding.key = GodotLLVM::key(owner, method, line, lambda_id);
 		const String message = String::utf8(godot_llvm_message(out));
 		if (status == 0) {
+			binding.function = fn;
+			binding.lambda_id = lambda_id;
 			binding.frame = godot_llvm_uses_frame(out);
 			binding.symbol = message;
 			unit.bindings.push_back(binding);
 		} else if (status > 0 && unit.targets) {
 			const int at = godot_llvm_error_line(out);
-			print_line(vformat("godot-llvm VM %s at line %d (%s)", binding.key, at ? at : line, message));
+			unit.fallback = vformat("%s at line %d (%s)", binding.key, at ? at : line, message);
+			print_line("godot-llvm VM " + unit.fallback);
 		}
 	}
 
 public:
-	Generator(ScriptExport &script, int nested) : unit(script), out(script.out), lambda_id(nested) {}
+	Generator(ScriptExport &script, int nested) : unit(script), out(script.out), lambda_id(nested) {
+		if (unit.metadata) {
+			vm.aot_debug = !GDScriptCompiler::aot_strip_debug;
+			vm.aot_links = &links;
+		}
+	}
 #include "events.gen.inc"
 };
 

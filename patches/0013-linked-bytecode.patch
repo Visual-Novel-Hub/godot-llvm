@@ -1,0 +1,259 @@
+--- a/modules/gdscript/gdscript_byte_codegen.h
++++ b/modules/gdscript/gdscript_byte_codegen.h
+@@ -38,6 +38,21 @@
+ #include "core/templates/rb_map.h"
+ 
+ class GDScriptByteCodeGenerator : public GDScriptCodeGenerator {
++	// The preceding operand indexes a pointer table. Record the symbolic
++	// arguments in that same order for the target to resolve after linking.
++	template <typename... Args>
++	void aot_link(const char *p_table, const Args &...p_args) {
++		if (!aot_links) {
++			return;
++		}
++		Array table = aot_links->get_or_add(p_table, Array());
++		if (opcodes[opcodes.size() - 1] == table.size()) {
++			Array row;
++			(row.push_back(p_args), ...);
++			table.push_back(row);
++		}
++	}
++
+ 	struct StackSlot {
+ 		Variant::Type type = Variant::NIL;
+ 		bool can_contain_object = true;
+@@ -160,7 +175,7 @@
+ 			max_locals = locals.size();
+ 		}
+ 		stack_identifiers[p_id] = p_stackpos;
+-		if (GDScriptLanguage::get_singleton()->should_track_locals()) {
++		if (aot_debug || GDScriptLanguage::get_singleton()->should_track_locals()) {
+ 			block_identifiers[p_id] = p_stackpos;
+ 			GDScriptFunction::StackDebug sd;
+ 			sd.added = true;
+@@ -174,7 +189,7 @@
+ 	void push_stack_identifiers() {
+ 		stack_identifiers_counts.push_back(locals.size());
+ 		stack_id_stack.push_back(stack_identifiers);
+-		if (GDScriptLanguage::get_singleton()->should_track_locals()) {
++		if (aot_debug || GDScriptLanguage::get_singleton()->should_track_locals()) {
+ 			RBMap<StringName, int> block_ids(block_identifiers);
+ 			block_identifier_stack.push_back(block_ids);
+ 			block_identifiers.clear();
+@@ -195,7 +210,7 @@
+ 			dirty_locals.insert(i + GDScriptFunction::FIXED_ADDRESSES_MAX);
+ 		}
+ 		locals.resize(current_locals);
+-		if (GDScriptLanguage::get_singleton()->should_track_locals()) {
++		if (aot_debug || GDScriptLanguage::get_singleton()->should_track_locals()) {
+ 			for (const KeyValue<StringName, int> &E : block_identifiers) {
+ 				GDScriptFunction::StackDebug sd;
+ 				sd.added = false;
+@@ -449,6 +464,9 @@
+ 	}
+ 
+ public:
++	bool aot_debug = false;
++	Dictionary *aot_links = nullptr;
++	Vector<int> aot_global_offsets;
+ 	int aot_counter() const { return for_counter_variables.back()->get().address; }
+ 	int aot_lambda(GDScriptFunction *fn) { return lambdas_map[fn]; }
+ 	const HashSet<int> &aot_pending() const { return temporaries_pending_clear; }
+--- a/modules/gdscript/gdscript_byte_codegen.cpp
++++ b/modules/gdscript/gdscript_byte_codegen.cpp
+@@ -396,7 +396,7 @@
+ 		function->_lambdas_count = 0;
+ 	}
+ 
+-	if (GDScriptLanguage::get_singleton()->should_track_locals()) {
++	if (aot_debug || GDScriptLanguage::get_singleton()->should_track_locals()) {
+ 		function->stack_debug = stack_debug;
+ 	}
+ 	function->_stack_size = GDScriptFunction::FIXED_ADDRESSES_MAX + max_locals + temporaries.size();
+@@ -565,6 +565,7 @@
+ 		append(Address());
+ 		append(p_target);
+ 		append(op_func);
++		aot_link("operator_funcs", p_operator, p_left_operand.type.builtin_type, Variant::NIL);
+ #ifdef DEBUG_ENABLED
+ 		add_debug_name(operator_names, get_operation_pos(op_func), Variant::get_operator_name(p_operator));
+ #endif
+@@ -579,7 +580,7 @@
+ 	append(p_operator);
+ 	append(0); // Signature storage.
+ 	append(0); // Return type storage.
+-	constexpr int _pointer_size = sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(*(opcodes.ptr()));
++	constexpr int _pointer_size = GDScriptFunction::OPERATOR_CACHE_WORDS;
+ 	for (int i = 0; i < _pointer_size; i++) {
+ 		append(0); // Space for function pointer.
+ 	}
+@@ -622,6 +623,7 @@
+ 		append(p_right_operand);
+ 		append(p_target);
+ 		append(op_func);
++		aot_link("operator_funcs", p_operator, p_left_operand.type.builtin_type, p_right_operand.type.builtin_type);
+ #ifdef DEBUG_ENABLED
+ 		add_debug_name(operator_names, get_operation_pos(op_func), Variant::get_operator_name(p_operator));
+ #endif
+@@ -636,7 +638,7 @@
+ 	append(p_operator);
+ 	append(0); // Signature storage.
+ 	append(0); // Return type storage.
+-	constexpr int _pointer_size = sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(*(opcodes.ptr()));
++	constexpr int _pointer_size = GDScriptFunction::OPERATOR_CACHE_WORDS;
+ 	for (int i = 0; i < _pointer_size; i++) {
+ 		append(0); // Space for function pointer.
+ 	}
+@@ -801,6 +803,7 @@
+ 			append(p_index);
+ 			append(p_source);
+ 			append(setter);
++			aot_link("indexed_setters", p_target.type.builtin_type);
+ 			return;
+ 		} else if (Variant::get_member_validated_keyed_setter(p_target.type.builtin_type)) {
+ 			Variant::ValidatedKeyedSetter setter = Variant::get_member_validated_keyed_setter(p_target.type.builtin_type);
+@@ -809,6 +812,7 @@
+ 			append(p_index);
+ 			append(p_source);
+ 			append(setter);
++			aot_link("keyed_setters", p_target.type.builtin_type);
+ 			return;
+ 		}
+ 	}
+@@ -829,6 +833,7 @@
+ 			append(p_index);
+ 			append(p_target);
+ 			append(getter);
++			aot_link("indexed_getters", p_source.type.builtin_type);
+ 			return;
+ 		} else if (Variant::get_member_validated_keyed_getter(p_source.type.builtin_type)) {
+ 			Variant::ValidatedKeyedGetter getter = Variant::get_member_validated_keyed_getter(p_source.type.builtin_type);
+@@ -837,6 +842,7 @@
+ 			append(p_index);
+ 			append(p_target);
+ 			append(getter);
++			aot_link("keyed_getters", p_source.type.builtin_type);
+ 			return;
+ 		}
+ 	}
+@@ -854,6 +860,7 @@
+ 		append(p_target);
+ 		append(p_source);
+ 		append(setter);
++		aot_link("setters", p_target.type.builtin_type, p_name);
+ #ifdef DEBUG_ENABLED
+ 		add_debug_name(setter_names, get_setter_pos(setter), p_name);
+ #endif
+@@ -872,6 +879,7 @@
+ 		append(p_source);
+ 		append(p_target);
+ 		append(getter);
++		aot_link("getters", p_source.type.builtin_type, p_name);
+ #ifdef DEBUG_ENABLED
+ 		add_debug_name(getter_names, get_getter_pos(getter), p_name);
+ #endif
+@@ -1030,6 +1038,9 @@
+ void GDScriptByteCodeGenerator::write_store_global(const Address &p_dst, int p_global_index) {
+ 	append_opcode(GDScriptFunction::OPCODE_STORE_GLOBAL);
+ 	append(p_dst);
++	if (aot_links) {
++		aot_global_offsets.push_back(opcodes.size());
++	}
+ 	append(p_global_index);
+ }
+ 
+@@ -1143,6 +1154,7 @@
+ 	append(ct.target);
+ 	append(p_arguments.size());
+ 	append(gds_function);
++	aot_link("gds_utilities", p_function);
+ 	ct.cleanup();
+ #ifdef DEBUG_ENABLED
+ 	add_debug_name(gds_utilities_names, get_gds_utility_pos(gds_function), p_function);
+@@ -1179,6 +1191,7 @@
+ 		append(ct.target);
+ 		append(p_arguments.size());
+ 		append(Variant::get_validated_utility_function(p_function));
++		aot_link("utilities", p_function);
+ 		ct.cleanup();
+ #ifdef DEBUG_ENABLED
+ 		add_debug_name(utilities_names, get_utility_pos(Variant::get_validated_utility_function(p_function)), p_function);
+@@ -1249,6 +1262,7 @@
+ 	append(ct.target);
+ 	append(p_arguments.size());
+ 	append(Variant::get_validated_builtin_method(p_type, p_method));
++	aot_link("builtin_methods", p_type, p_method);
+ 	ct.cleanup();
+ 
+ #ifdef DEBUG_ENABLED
+@@ -1442,6 +1456,7 @@
+ 			append(ct.target);
+ 			append(p_arguments.size());
+ 			append(Variant::get_validated_constructor(p_type, valid_constructor));
++			aot_link("constructors", p_type, valid_constructor);
+ 			ct.cleanup();
+ #ifdef DEBUG_ENABLED
+ 			add_debug_name(constructors_names, get_constructor_pos(Variant::get_validated_constructor(p_type, valid_constructor)), Variant::get_type_name(p_type));
+@@ -1836,7 +1851,7 @@
+ }
+ 
+ void GDScriptByteCodeGenerator::write_newline(int p_line) {
+-	if (GDScriptLanguage::get_singleton()->should_track_call_stack()) {
++	if (aot_debug || GDScriptLanguage::get_singleton()->should_track_call_stack()) {
+ 		// Add newline for debugger and stack tracking if enabled in the project settings.
+ 		append_opcode(GDScriptFunction::OPCODE_LINE);
+ 		append(p_line);
+--- a/modules/gdscript/gdscript_function.h
++++ b/modules/gdscript/gdscript_function.h
+@@ -186,6 +186,11 @@
+ 	}
+ 	const GDScriptDataType &aot_result_type() const { return return_type; }
+ 	void set_native_call(NativeCall p_call) { native_call = p_call; }
++
++	// A linked instruction stream must have the same jump offsets on
++	// 32-bit targets as on the editor that produced it.
++	static constexpr int OPERATOR_CACHE_WORDS = 2;
++	static_assert(sizeof(Variant::ValidatedOperatorEvaluator) <= OPERATOR_CACHE_WORDS * sizeof(int));
+ 
+ 	enum Opcode {
+ 		OPCODE_OPERATOR,
+--- a/modules/gdscript/gdscript_vm.cpp
++++ b/modules/gdscript/gdscript_vm.cpp
+@@ -470,7 +470,7 @@
+ #else
+ 	OPCODES_TABLE;
+ 
+-	if (!_code_ptr) {
++	if (!_code_ptr && !native_body) {
+ 		return GDScriptHelper::construct_empty_value_for_data_type(return_type);
+ 	}
+ #endif
+@@ -816,7 +816,7 @@
+ 
+ 		OPCODE_SWITCH(_code_ptr[ip]) {
+ 			OPCODE(OPCODE_OPERATOR) {
+-				constexpr int _pointer_size = sizeof(Variant::ValidatedOperatorEvaluator) / sizeof(*_code_ptr);
++				constexpr int _pointer_size = OPERATOR_CACHE_WORDS;
+ 				CHECK_SPACE(7 + _pointer_size);
+ 
+ 				bool valid;
+@@ -3858,7 +3858,7 @@
+ 				int globalname_idx = _code_ptr[ip + 2];
+ 				GD_ERR_BREAK(globalname_idx < 0 || globalname_idx >= _global_names_count);
+ 				const StringName *globalname = &_global_names_ptr[globalname_idx];
+-				if (unlikely(!GDScriptLanguage::get_singleton()->get_named_globals_map().has(*globalname))) {
++				if (unlikely(!GDScriptLanguage::get_singleton()->has_any_global_constant(*globalname))) {
+ #ifdef DEBUG_ENABLED
+ 					err_text = vformat(R"(Trying to access non-existent autoload singleton "%s".)", *globalname);
+ #endif
+@@ -3866,7 +3866,9 @@
+ 				}
+ 
+ 				GET_VARIANT_PTR(dst, 0);
+-				*dst = GDScriptLanguage::get_singleton()->get_named_globals_map()[*globalname];
++				// Exported bytecode uses the editor's named globals for autoloads.
++				// Templates register those same singletons in the global array.
++				*dst = GDScriptLanguage::get_singleton()->get_any_global_constant(*globalname);
+ 
+ 				ip += 3;
+ 			}

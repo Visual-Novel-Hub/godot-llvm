@@ -4,6 +4,8 @@
 #include "modules/gdscript/gdscript.h"
 
 struct Binding {
+	GDScriptFunction *function = nullptr;
+	int lambda_id = 0;
 	String key, symbol, signature, qualified;
 	PackedStringArray parameters;
 	String result;
@@ -16,6 +18,7 @@ struct Binding {
 
 // Shared by all objects emitted for one linked project.
 struct NamePool {
+	String vm_only;
 	HashMap<StringName, uint32_t> ids;
 	PackedStringArray values;
 	// Stable indices only. The target resolves the pointers at startup.
@@ -53,6 +56,9 @@ struct ScriptExport {
 	int next = 0;
 	Vector<Binding> bindings;
 	const HashMap<String, Binding> *targets = nullptr;
+	String fallback;
+	class GodotLLVMMetadata *metadata = nullptr;
+	bool full_bytecode = false;
 
 	Error run(GDScript *script, bool debug);
 };

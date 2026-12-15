@@ -10,6 +10,10 @@
 
 namespace GodotLLVM {
 
+inline constexpr const char *SETTING_STRICT = "godot_llvm/export/strict";
+
+inline constexpr const char *SETTING_FULL_BYTECODE = "godot_llvm/export/full_bytecode";
+
 inline String fingerprint_path() {
 	return ProjectSettings::get_singleton()->get_project_data_path().path_join("godot-llvm.sha256");
 }
@@ -19,8 +23,6 @@ inline String key(const GDScript *script, const StringName &method, int line, in
 }
 
 struct Entry {
-	const char *key;
-	const char *signature;
 	GDScriptFunction::NativeCall call;
 	GDScriptFunction::NativeBody body;
 };
@@ -29,7 +31,7 @@ struct Site {
 	uint32_t kind, type, name;
 };
 
-// ABI 16. Specializations still carry the original class and method for
+// ABI 17. Specializations still carry the original class and method for
 // runtime type mismatches and builds without the corresponding engine class.
 enum class BoundCall : uint32_t {
 	GENERIC, VALIDATED, INPUT_PRESSED, INPUT_VECTOR, SHADER_PARAMETER,
@@ -41,11 +43,14 @@ struct Table {
 	const Entry *entries;
 	const char *const *names;
 	const Site *sites;
+	const uint8_t *metadata;
+	uint32_t compressed_size, raw_size, entry_count;
+	bool full_bytecode;
 };
 Table linked_scripts();
 
 #ifdef GODOT_LLVM_LINKED
-// Immutable from activation until the resolver is removed.
+// Immutable from activation until shutdown.
 extern LocalVector<StringName> names;
 // Allocated once. Worker threads may resolve the same autoload concurrently.
 extern LocalVector<SafeNumeric<uint32_t>> autoload_indices;

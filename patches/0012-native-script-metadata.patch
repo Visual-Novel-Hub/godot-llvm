@@ -1,0 +1,140 @@
+--- a/editor/export/editor_export_plugin.h
++++ b/editor/export/editor_export_plugin.h
+@@ -101,6 +101,7 @@
+ 
+ protected:
+ 	virtual Error _get_export_begin_error() const { return OK; }
++	virtual Error _export_paths(const HashSet<String> &p_features, bool p_debug, HashSet<String> &r_paths) { return OK; }
+ 	void set_export_base_path(const String &p_export_base_path);
+ 	const String &get_export_base_path() const;
+ 	void set_export_preset(const Ref<EditorExportPreset> &p_preset);
+--- a/editor/export/editor_export_platform.cpp
++++ b/editor/export/editor_export_platform.cpp
+@@ -1406,6 +1406,12 @@
+ 	export_plugins.sort_custom<SortByName>();
+ 
+ 	HashSet<String> features = get_features(p_preset, p_debug);
++	// Linked resources still participate in the UID and global class caches.
++	const FilteredCache filtered_cache = _get_filtered_cache(paths);
++	for (const Ref<EditorExportPlugin> &plugin : export_plugins) {
++		err = plugin->_export_paths(features, p_debug, paths);
++		ERR_FAIL_COND_V(err != OK, err);
++	}
+ 	PackedStringArray features_psa;
+ 	for (const String &feature : features) {
+ 		features_psa.push_back(feature);
+@@ -1766,8 +1772,6 @@
+ 			}
+ 		}
+ 	}
+-
+-	const FilteredCache filtered_cache = _get_filtered_cache(paths);
+ 
+ 	Vector<String> forced_export = get_forced_export_files(p_preset);
+ 	for (const String &file : forced_export) {
+--- a/modules/gdscript/gdscript.h
++++ b/modules/gdscript/gdscript.h
+@@ -73,6 +73,7 @@
+ 	friend class GDScriptFunction;
+ 	friend class GDScriptAnalyzer;
+ 	friend class GDScriptCompiler;
++	friend class GodotLLVMMetadata;
+ 	friend class GDScriptDocGen;
+ 	friend class GDScriptLambdaCallable;
+ 	friend class GDScriptLambdaSelfCallable;
+--- a/modules/gdscript/gdscript_function.h
++++ b/modules/gdscript/gdscript_function.h
+@@ -377,6 +377,7 @@
+ 
+ private:
+ 	friend class GDScript;
++	friend class GodotLLVMMetadata;
+ 	friend class GDScriptCompiler;
+ 	friend class GDScriptByteCodeGenerator;
+ 	friend class GDScriptLanguage;
+--- a/modules/gdscript/gdscript_cache.h
++++ b/modules/gdscript/gdscript_cache.h
+@@ -102,6 +102,8 @@
+ 	bool cleared = false;
+ 
+ public:
++	static inline bool (*aot_has)(const String &) = nullptr;
++	static inline Error (*aot_load)(GDScript *) = nullptr;
+ 	static const int BINARY_MUTEX_TAG = 2;
+ 
+ private:
+--- a/modules/gdscript/gdscript_cache.cpp
++++ b/modules/gdscript/gdscript_cache.cpp
+@@ -348,6 +348,28 @@
+ 
+ 	Ref<GDScript> script;
+ 	r_error = OK;
++	if (aot_has && aot_has(p_path)) {
++		// Publish the shell before resolving cyclic type and preload references.
++		script = get_cached_script(p_path);
++		if (script.is_valid()) {
++			return script;
++		}
++		script.instantiate();
++		script->set_path_cache(p_path);
++		singleton->shallow_gdscript_cache[p_path] = script;
++		const uint32_t allowance_id = WorkerThreadPool::thread_enter_unlock_allowance_zone(singleton->mutex);
++		r_error = aot_load(script.ptr());
++		WorkerThreadPool::thread_exit_unlock_allowance_zone(allowance_id);
++		if (r_error != OK) {
++			singleton->shallow_gdscript_cache.erase(p_path);
++			ERR_FAIL_V_MSG(Ref<GDScript>(), "godot-llvm: cannot load linked class " + p_path);
++		}
++		goto finish;
++	}
++#ifdef GODOT_LLVM_STRICT
++	r_error = ERR_FILE_NOT_FOUND;
++	ERR_FAIL_V_MSG(Ref<GDScript>(), "godot-llvm strict: missing linked class " + p_path);
++#else
+ 	if (singleton->full_gdscript_cache.has(p_path)) {
+ 		script = singleton->full_gdscript_cache[p_path];
+ 		if (!p_update_from_disk) {
+@@ -363,9 +385,8 @@
+ 		}
+ 	}
+ 
+-	const String remapped_path = ResourceLoader::path_remap(p_path);
+-
+ 	if (p_update_from_disk) {
++		const String remapped_path = ResourceLoader::path_remap(p_path);
+ 		if (remapped_path.has_extension("gdc")) {
+ 			Vector<uint8_t> buffer = get_binary_tokens(remapped_path);
+ 			if (buffer.is_empty()) {
+@@ -389,6 +410,7 @@
+ 		WorkerThreadPool::thread_exit_unlock_allowance_zone(allowance_id);
+ 	}
+ 
++#endif
+ finish:
+ 	singleton->full_gdscript_cache[p_path] = script;
+ 	singleton->shallow_gdscript_cache.erase(p_path);
+--- a/modules/gdscript/gdscript.cpp
++++ b/modules/gdscript/gdscript.cpp
+@@ -735,6 +735,14 @@
+ #endif
+ 
+ Error GDScript::reload(bool p_keep_state) {
++#ifdef GODOT_LLVM_STRICT
++	ERR_FAIL_COND_V_MSG(!valid || !source.is_empty() || !binary_tokens.is_empty(), ERR_UNAVAILABLE, "godot-llvm strict: runtime GDScript compilation is disabled.");
++	return OK;
++#else
++	if (GDScriptCache::aot_has && GDScriptCache::aot_has(get_script_path())) {
++		ERR_FAIL_COND_V_MSG(!valid || !source.is_empty() || !binary_tokens.is_empty(), ERR_UNAVAILABLE, "godot-llvm: linked classes cannot be recompiled.");
++		return OK;
++	}
+ 	if (reloading) {
+ 		return OK;
+ 	}
+@@ -906,6 +914,7 @@
+ 
+ 	reloading = false;
+ 	return OK;
++#endif
+ }
+ 
+ ScriptLanguage *GDScript::get_language() const {

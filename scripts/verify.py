@@ -3,6 +3,7 @@
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,11 +29,15 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def execute(name, command, *, expected_error=None, stdin=None, **env):
+def execute(name, command, *, expected_error=None, expected_failure=None, stdin=None, **env):
     log = DEST / f"{name}.log"
     with log.open("w") as stream:
         result = subprocess.run(command, env={**os.environ, "HOME": str(DEST / "home"), **env}, stdout=stream, stderr=subprocess.STDOUT, input=stdin, timeout=15 if stdin else 120)
     output = log.read_text()
+    if expected_failure:
+        require(result.returncode > 0 and expected_failure in output and "GODOT_LLVM_PASS" not in output
+                and "handle_crash:" not in output, f"{log}\n{output[-1500:]}")
+        return output
     errors = [line for line in output.splitlines() if "SCRIPT ERROR:" in line]
     expected = [f"SCRIPT ERROR: {expected_error}"] if expected_error else []
     require(result.returncode == 0 and errors == expected and "handle_crash:" not in output, f"{log}\n{output[-1500:]}")
@@ -54,6 +59,8 @@ def check(profile):
     log = export(profile, PRESET, profile == "debug")
     require("godot-llvm VM " not in log, log)
     folder = PROJECT / ".godot/godot-llvm" / SYSTEM / ARCH / profile
+    require(not pack_scripts(DEST / f"{profile}.pck"), "full bytecode pack contains scripts")
+    require("godot-llvm/17-full" in (folder / "godot_llvm.objects").read_text(), log)
     require(not list(folder.glob("*.ll")), "unexpected textual IR")
     files = (folder / "godot_llvm.objects").read_text().splitlines()[7:]
     require(len(files) == 7, "missing or extra script object")
@@ -227,11 +234,130 @@ def check_mismatch():
         shutil.copy2(DEST / "release", game)
         execute("export-changed", [binary("editor"), "--headless", "--path", project,
                                    "--export-pack", PRESET, game.with_suffix(".pck")])
-        output = execute("mismatch", [game, "--headless", "--quit-after", "10"],
-                         GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")
-        require("fingerprint mismatch" in output and "GODOT_LLVM_PASS" in output
-                and "godot-llvm returned" not in output, output)
-        print("Stale template correctly used the VM")
+        execute("mismatch", [game, "--headless", "--quit-after", "10"], expected_failure="fingerprint mismatch")
+        print("Stale linked template rejected the pack")
+
+
+def pack_scripts(pack):
+    # Standalone, unencrypted Godot 4.8 PCK. UID and class caches legitimately
+    # contain .gd paths, so inspect directory entries instead of searching bytes.
+    scripts = []
+    with pack.open("rb") as stream:
+        magic, version, flags, offset = struct.unpack("<4sI12xI8xQ", stream.read(40))
+        require(magic == b"GDPC" and version in (3, 4) and not flags & 1, pack)
+        stream.seek(offset)
+        count, = struct.unpack("<I", stream.read(4))
+        for _ in range(count):
+            length, = struct.unpack("<I", stream.read(4))
+            path = stream.read(length).rstrip(b"\0").decode()
+            stream.seek(36, os.SEEK_CUR)  # Offset, length, MD5, flags.
+            if path.lower().endswith((".gd", ".gdc", ".gd.remap", ".gdc.remap")):
+                scripts.append(path)
+    return scripts
+
+
+def check_strict():
+    def returns(log):
+        return [line for line in log.splitlines() if line.startswith("godot-llvm returned ")]
+
+    with tempfile.TemporaryDirectory(dir=DEST) as temp:
+        project = Path(temp) / "project"
+        shutil.copytree(PROJECT, project, ignore=shutil.ignore_patterns(".godot"))
+        settings = project / "project.godot"
+        regular = settings.read_text().replace("export/full_bytecode=true", "export/full_bytecode=false")
+        settings.write_text(regular)
+        editor = [binary("editor"), "--headless", "--path", project]
+        flags = ["--headless", "--quit-after", "10"]
+        # Exercise the normal, partial and strict paths on identical sources.
+        folder = project / ".godot/godot-llvm" / SYSTEM / ARCH / "release"
+        for name, method in [("regular", ""), ("mixed", "res://features.gd::suspended")]:
+            game = DEST / name
+            log = execute("export-" + name, [*editor, "--export-pack", PRESET, game.with_suffix(".pck")],
+                          GODOT_LLVM_VM_ONLY=method)
+            retained = "retained 1 VM body" if method else "retained 0 VM bodies"
+            require(retained in log, log[-1200:])
+            require(not pack_scripts(game.with_suffix(".pck")), name)
+            require((folder / "godot_llvm.objects").read_text().splitlines()[6] == "godot-llvm/17", log)
+            build(*FLAGS, "target=template_release", f"godot_llvm_generated={folder}")
+            shutil.copy2(binary("template_release"), game)
+            output = execute(name, [game, *flags], GODOT_LLVM_TRACE="1")
+            expected = returns((DEST / "release.log").read_text())
+            if method:
+                expected.remove("godot-llvm returned suspended")
+            require("GODOT_LLVM_PASS 343 11 4" in output and returns(output) == expected, output[-1500:])
+            execute(name + "-disabled", [game, *flags], GODOT_LLVM_DISABLE="1", expected_failure="requires godot_llvm/export/full_bytecode")
+            print(f"{name} passed", flush=True)
+
+        settings.write_text(regular + "export/strict=true\n")
+        execute("strict-fallback", [*editor, "--export-pack", PRESET, Path(temp) / "fallback.pck"],
+                GODOT_LLVM_VM_ONLY="res://features.gd::suspended", expected_failure="no native body for")
+        for profile in ("debug", "release"):
+            game = DEST / f"strict-{profile}"
+            mode = "--export-pack-debug" if profile == "debug" else "--export-pack"
+            log = execute("export-" + game.name, [*editor, mode, PRESET, game.with_suffix(".pck")])
+            require("godot-llvm VM " not in log, log)
+            require("retained 0 VM bodies" in log, log[-1200:])
+            scripts = pack_scripts(game.with_suffix(".pck"))
+            require(not scripts, scripts)
+            folder = project / ".godot/godot-llvm" / SYSTEM / ARCH / profile
+            manifest = (folder / "godot_llvm.objects").read_text().splitlines()
+            require(manifest[6] == "godot-llvm/17-strict", manifest)
+            build(*FLAGS, f"target=template_{profile}", f"godot_llvm_generated={folder}")
+            shutil.copy2(binary("template_" + profile), game)
+            saved = (DEST / ("regular" if profile == "release" else profile)).stat().st_size - game.stat().st_size
+            require(saved > 0, f"{profile}: strict template did not shrink ({saved} bytes saved)")
+            command = [game, *flags]
+            output = execute(game.name, command, GODOT_LLVM_TRACE="1")
+            require("GODOT_LLVM_PASS 343 11 4" in output and "godot-llvm unbound" not in output, output[-1500:])
+            require(returns(output) == returns((DEST / f"{profile}.log").read_text()), "strict native trace differs")
+            require("invalid UID" not in output, output[:1200])
+            metadata = execute(game.name + "-metadata", [*command, "--", "test-metadata"])
+            require("NATIVE_METADATA_PASS" in metadata, metadata)
+            execute(game.name + "-disabled", command, GODOT_LLVM_DISABLE="1",
+                    expected_failure="requires godot_llvm/export/full_bytecode")
+            dynamic = [*flags, "--", "test-unbound"]
+            output = execute(profile + "-dynamic", [DEST / profile, *dynamic])
+            require("UNBOUND_RESULT 17" in output, output)
+            output = execute(game.name + "-dynamic", [game, *dynamic])
+            require("godot-llvm strict: runtime GDScript compilation is disabled" in output, output)
+            require("UNBOUND_REJECTED" in output and "UNBOUND_RESULT" not in output, output)
+            print(f"{game.name} passed, {saved} bytes saved", flush=True)
+
+        # Same sources and profile, opposite strict settings.
+        wrong = Path(temp) / "wrong"
+        for exe, pack in [("strict-release", "regular"), ("regular", "strict-release"), ("release", "regular")]:
+            shutil.copy2(DEST / exe, wrong)
+            shutil.copy2(DEST / f"{pack}.pck", wrong.with_suffix(".pck"))
+            execute(exe + "-wrong-pack", [wrong, *flags], expected_failure="fingerprint mismatch")
+
+        presets = project / "export_presets.cfg"
+        original = presets.read_text()
+        presets.write_text(original.replace('exclude_filter=""', 'exclude_filter="fallback.gd"'))
+        execute("strict-missing", [*editor, "--export-pack", PRESET, Path(temp) / "missing.pck"],
+                expected_failure="referenced script missing from export: res://fallback.gd")
+        presets.write_text(original)
+
+        embedded = project / "embedded.tscn"
+        embedded.write_text(
+            '[gd_scene load_steps=2 format=3]\n\n'
+            '[sub_resource type="GDScript" id="GDScript_test"]\n'
+            'script/source = "extends Node"\n\n'
+            '[node name="Test" type="Node"]\nscript = SubResource("GDScript_test")\n'
+        )
+        execute("strict-embedded", [*editor, "--export-pack", PRESET, Path(temp) / "embedded.pck"],
+                expected_failure="save the built-in script as an external .gd file")
+        embedded.unlink()
+
+        settings.write_text(regular.replace("export/full_bytecode=false", "export/full_bytecode=true") + "export/strict=true\n")
+        execute("conflicting-modes", [*editor, "--export-pack", PRESET, Path(temp) / "conflict.pck"],
+                expected_failure="Strict mode excludes full_bytecode")
+        settings.write_text(regular + "export/strict=true\nexport/enabled=false\n")
+        disabled = Path(temp) / "disabled.pck"
+        execute("strict-no-export", [*editor, "--export-pack", PRESET, disabled],
+                expected_failure="require godot_llvm/export/enabled")
+        settings.write_text(regular + "export/enabled=false\n")
+        execute("stock-export", [*editor, "--export-pack", PRESET, disabled])
+        require(pack_scripts(disabled), "standard Godot export lost its scripts")
 
 
 def check_web(threads, profile):
@@ -264,6 +390,7 @@ def main():
     for profile in ("debug", "release"):
         check(profile)
     check_mismatch()
+    check_strict()
     export("cross", "Android")
     for abi, machine in [("arm64", 183), ("x86_64", 62)]:
         folder = PROJECT / ".godot/godot-llvm/android" / abi / "release"

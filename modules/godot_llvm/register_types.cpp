@@ -1,7 +1,8 @@
 #include "register_types.h"
 #include "runtime.h"
 
-#include "modules/gdscript/gdscript_compiler.h"
+#include "metadata.h"
+#include "core/io/file_access.h"
 
 #ifdef TOOLS_ENABLED
 #include "editor/export_plugin.h"
@@ -13,14 +14,18 @@ static void install_exporter() {
 	plugin.instantiate();
 	EditorExport::get_singleton()->add_export_plugin(plugin);
 }
+#else
+static bool startup_ok = false;
+
+bool godot_llvm_startup_ok() {
+	return startup_ok;
+}
 #endif
 
 #ifdef GODOT_LLVM_LINKED
-#include "core/io/file_access.h"
 #include "core/os/os.h"
 
 namespace GodotLLVM {
-static HashMap<String, const Entry *> index;
 LocalVector<StringName> names;
 LocalVector<SafeNumeric<uint32_t>> autoload_indices;
 LocalVector<ArrayOp> array_ops;
@@ -124,44 +129,20 @@ extern "C" int32_t godot_llvm_dispatch_bool(const char *method) {
 	return bool(value);
 }
 
-static bool trace_bindings() {
-	static const bool enabled = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE_BINDINGS") == "1";
-	return enabled;
-}
-
 void trace(GDScriptFunction *fn) {
 	static const bool enabled = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE") == "1";
 	if (enabled) {
-		const String prefix = trace_bindings() ? fn->get_script()->get_fully_qualified_name() + "::" : String();
+		static const bool qualified = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE_BINDINGS") == "1";
+		const String prefix = qualified ? fn->get_script()->get_fully_qualified_name() + "::" : String();
 		print_line("godot-llvm returned " + prefix + String(fn->get_name()));
 	}
 }
 
-static void resolve(GDScriptFunction *fn, int line, int lambda_id) {
-	const Entry *const *entry = index.getptr(key(fn->get_script(), fn->get_name(), line, lambda_id));
-	if (!entry || fn->aot_signature() != (*entry)->signature) {
-		if (trace_bindings() || OS::get_singleton()->get_environment("GODOT_LLVM_TRACE") == "1") {
-			print_line("godot-llvm unbound " + key(fn->get_script(), fn->get_name(), line, lambda_id) + " " + fn->aot_signature());
-		}
-		return;
-	}
-	fn->set_native_call((*entry)->call);
-	fn->set_native_body((*entry)->body);
-	if (trace_bindings()) {
-		print_line("godot-llvm bound " + String::utf8((*entry)->key));
-	}
-}
-
-static void activate() {
+static bool activate() {
 	const Table table = linked_scripts();
 	inline_slots = supports_inline_slots();
-	if (OS::get_singleton()->get_environment("GODOT_LLVM_DISABLE") == "1") {
-		return;
-	}
-	if (!FileAccess::exists(fingerprint_path()) || FileAccess::get_file_as_string(fingerprint_path()) != table.digest) {
-		WARN_PRINT("godot-llvm fingerprint mismatch, running bytecode.");
-		return;
-	}
+	ERR_FAIL_COND_V_MSG(!FileAccess::exists(fingerprint_path()) || FileAccess::get_file_as_string(fingerprint_path()) != table.digest,
+			false, "godot-llvm: fingerprint mismatch. Export the pack and relink the template.");
 	for (const char *const *name = table.names; *name; ++name) {
 		names.push_back(StringName(String::utf8(*name)));
 		const StringName &n = names[names.size() - 1];
@@ -181,10 +162,7 @@ static void activate() {
 	for (const Site *s = table.sites; s->kind; ++s) {
 		bind_site(*s);
 	}
-	for (const Entry *e = table.entries; e->key; ++e) {
-		index.insert(String::utf8(e->key), e);
-	}
-	GDScriptCompiler::aot_resolver = resolve;
+	return GodotLLVMMetadata::activate() == OK;
 }
 } // namespace GodotLLVM
 #endif
@@ -193,21 +171,27 @@ void initialize_godot_llvm_module(ModuleInitializationLevel level) {
 	if (level != MODULE_INITIALIZATION_LEVEL_SERVERS) {
 		return;
 	}
+	GLOBAL_DEF(GodotLLVM::SETTING_STRICT, false);
+	GLOBAL_DEF(GodotLLVM::SETTING_FULL_BYTECODE, false);
 #ifdef TOOLS_ENABLED
 	GLOBAL_DEF(AotExportPlugin::SETTING_ENABLED, true);
 	GLOBAL_DEF(AotExportPlugin::SETTING_GENERATED_DIRECTORY, "res://.godot/godot-llvm");
 	EditorNode::add_init_callback(install_exporter);
-#elif defined(GODOT_LLVM_LINKED)
-	GodotLLVM::activate();
+#else
+#ifdef GODOT_LLVM_LINKED
+	startup_ok = GodotLLVM::activate();
+#else
+	ERR_FAIL_COND_MSG(FileAccess::exists(GodotLLVM::fingerprint_path()), "godot-llvm: this pack requires a linked template.");
+	startup_ok = true;
+#endif
 #endif
 }
 
 void uninitialize_godot_llvm_module(ModuleInitializationLevel level) {
 #ifdef GODOT_LLVM_LINKED
 	if (level == MODULE_INITIALIZATION_LEVEL_SERVERS) {
-		GDScriptCompiler::aot_resolver = nullptr;
+		GodotLLVMMetadata::clear();
 		GodotLLVM::save_profile();
-		GodotLLVM::index.clear();
 		GodotLLVM::resolved.clear();
 		GodotLLVM::builtin_methods.clear();
 		GodotLLVM::autoload_indices.clear();

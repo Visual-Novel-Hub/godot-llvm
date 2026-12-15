@@ -19,13 +19,40 @@ void AotExportPlugin::_get_export_options(const Ref<EditorExportPlatform> &p_pla
 }
 
 void AotExportPlugin::_export_begin(const HashSet<String> &p_features, bool p_debug, const String &p_path, int p_flags) {
-	status = bool(GLOBAL_GET(SETTING_ENABLED)) ? compile_targets(p_features, p_debug) : OK;
-	if (status != OK) {
-		get_export_platform()->add_message(EditorExportPlatform::EXPORT_MESSAGE_ERROR, "godot-llvm", "LLVM export failed.");
+	status = OK;
+	const bool strict = GLOBAL_GET(GodotLLVM::SETTING_STRICT);
+	const bool full = GLOBAL_GET(GodotLLVM::SETTING_FULL_BYTECODE);
+	if (strict && full) {
+		status = ERR_UNCONFIGURED;
+		get_export_platform()->add_message(EditorExportPlatform::EXPORT_MESSAGE_ERROR, "godot-llvm", "Strict mode excludes full_bytecode.");
+	} else if (!bool(GLOBAL_GET(SETTING_ENABLED)) && (strict || full)) {
+		status = ERR_UNCONFIGURED;
+		get_export_platform()->add_message(EditorExportPlatform::EXPORT_MESSAGE_ERROR, "godot-llvm", "Strict mode and full_bytecode require godot_llvm/export/enabled.");
 	}
 }
 
-Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p_debug) {
+Error AotExportPlugin::_export_paths(const HashSet<String> &p_features, bool p_debug, HashSet<String> &r_paths) {
+	if (status != OK || !bool(GLOBAL_GET(SETTING_ENABLED))) {
+		return status;
+	}
+	status = compile_targets(p_features, p_debug, r_paths);
+	if (status != OK) {
+		get_export_platform()->add_message(EditorExportPlatform::EXPORT_MESSAGE_ERROR, "godot-llvm", "LLVM export failed.");
+		return status;
+	}
+	PackedStringArray scripts;
+	for (const String &path : r_paths) {
+		if (path.has_extension("gd")) {
+			scripts.push_back(path);
+		}
+	}
+	for (const String &path : scripts) {
+		r_paths.erase(path);
+	}
+	return OK;
+}
+
+Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p_debug, const HashSet<String> &p_paths) {
 	const String root = ProjectSettings::get_singleton()->globalize_path(GLOBAL_GET(SETTING_GENERATED_DIRECTORY));
 	String os = get_export_platform()->get_os_name().to_lower();
 	if (os == "linux") {
@@ -36,8 +63,10 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		if (!p_features.has(arch)) {
 			continue;
 		}
-		AotTarget target;
+		AotTarget target{ p_paths };
 		target.debug = p_debug;
+		target.strict = GLOBAL_GET(GodotLLVM::SETTING_STRICT);
+		target.full_bytecode = GLOBAL_GET(GodotLLVM::SETTING_FULL_BYTECODE);
 		target.arch = arch;
 		target.platform = os;
 		target.directory = root.path_join(os).path_join(arch);

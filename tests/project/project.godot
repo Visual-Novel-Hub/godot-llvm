@@ -10,3 +10,6 @@ renderer/rendering_method="gl_compatibility"
 [autoload]
 Globals="*res://globals.gd"
 Slots="*res://slots.tscn"
+
+[godot_llvm]
+export/full_bytecode=true

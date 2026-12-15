@@ -25,7 +25,9 @@ def check_arm64(folder, obj):
         require(symbol and "cmeq.16b" in asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0], method)
     require("_godot_llvm_rt_dict_payload" in asm, "missing typed dictionary read")
     linked = body("linked_math")
-    require("fmadd" in linked and not re.search(r"\b(bl|blr|b)\s", linked), linked)
+    # Both leaf calls inline. GDScript doubles keep separate rounding, and
+    # LLVM can lower multiplication by 2.0 to an addition.
+    require("fadd" in linked and not re.search(r"\b(bl|blr|b|fmadd)\s", linked), linked)
     for method in ("typed_sum", "typed_energy"):
         typed = body(method)
         require("_godot_llvm_array_data" in typed and "_godot_llvm_rt_iterate" not in typed, typed)
