@@ -42,7 +42,7 @@ def check_trace(text, dump, log, strict, driver):
     triple, version = {
         "metal": ("spirv1.6-unknown-vulkan1.3", 0x10600),
         "d3d12": ("spirv1.5-unknown-vulkan1.2", 0x10500),
-    }.get(driver, ("spirv-unknown-vulkan1.2", 0x10400))
+    }.get(driver, ("spirv1.5-unknown-vulkan1.2", 0x10300))
     target = f'target triple = "{triple}"'
     stages = re.findall(r"^godot-llvm shader (\d+) (\w+) (direct|fallback|rejected) *(.*)$", text, re.M)
     direct = 0
@@ -139,7 +139,9 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
     for name, generator, ops, switches in re.findall(pattern, text, re.M):
         stages[name] = (int(generator), int(ops), int(switches))
     features = ("integer_dots", "invocations", "subpass", "subpass_ms", "storage_only", "narrow_storage") if driver == "metal" else ()
-    for label in ("vertex", "fragment", "compute", "native_ops", "structures", "textures", "sampling", "combined", "queries", "branches", "int16", "atomics", "image_atomics", "fallback", *features, *FILTERS):
+    if driver == "vulkan":
+        features = ("subpass", "subpass_ms", "signed_images")
+    for label in ("vertex", "fragment", "compute", "native_ops", "structures", "textures", "sampling", "combined", "queries", "branches", "int16", "atomics", "volatile_atomics", "image_atomics", "fallback", *features, *FILTERS):
         if strict and label == "fallback":
             continue
         expected = LLVM if enabled and label != "fallback" else GLSLANG

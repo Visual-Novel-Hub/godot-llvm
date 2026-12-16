@@ -147,15 +147,52 @@ void fold_field_loads(LLVMBuilderRef builder, LLVMValueRef fn) {
 	}
 }
 
+// Multiple early exits in an out-of-line helper can leave llc with
+// conditional branches that lack an OpSelectionMerge. Give StructurizeCFG
+// a single post-dominating exit, preserving the value on each edge.
+void merge_returns(LLVMValueRef fn, LLVMBuilderRef builder) {
+	std::vector<LLVMValueRef> returns;
+	for (auto block = LLVMGetFirstBasicBlock(fn); block; block = LLVMGetNextBasicBlock(block)) {
+		auto end = LLVMGetBasicBlockTerminator(block);
+		if (LLVMIsAReturnInst(end)) {
+			returns.push_back(end);
+		}
+	}
+	if (returns.size() < 3) {
+		return;
+	}
+	auto exit = LLVMAppendBasicBlockInContext(LLVMGetTypeContext(LLVMTypeOf(fn)), fn, "return");
+	LLVMPositionBuilderAtEnd(builder, exit);
+	LLVMValueRef phi = nullptr;
+	if (LLVMGetNumOperands(returns.front())) {
+		phi = LLVMBuildPhi(builder, LLVMTypeOf(LLVMGetOperand(returns.front(), 0)), "");
+		LLVMBuildRet(builder, phi);
+	} else {
+		LLVMBuildRetVoid(builder);
+	}
+	for (auto ret : returns) {
+		if (phi) {
+			auto block = LLVMGetInstructionParent(ret);
+			auto value = LLVMGetOperand(ret, 0);
+			LLVMAddIncoming(phi, &value, &block, 1);
+		}
+		LLVMPositionBuilderBefore(builder, ret);
+		LLVMBuildBr(builder, exit);
+		LLVMInstructionEraseFromParent(ret);
+	}
+	LLVMClearInsertionPosition(builder);
+}
+
 // LLVM's StructurizeCFG expects binary branches. A switch surviving
 // SimplifyCFG must either stay structured or be lowered before that pass.
 // Passing it through directly can leave literal undef branch conditions.
-LLVMErrorRef structure_function(LLVMValueRef fn, LLVMPassBuilderOptionsRef options, bool simplify) {
+LLVMErrorRef structure_function(LLVMValueRef fn, LLVMBuilderRef builder, LLVMPassBuilderOptionsRef options, bool simplify) {
 	if (simplify) {
 		if (auto error = LLVMRunPassesOnFunction(fn, "simplifycfg", nullptr, options)) {
 			return error;
 		}
 	}
+	merge_returns(fn, builder);
 	unsigned branches = 0, switches = 0;
 	for (auto block = LLVMGetFirstBasicBlock(fn); block; block = LLVMGetNextBasicBlock(block)) {
 		auto end = LLVMGetBasicBlockTerminator(block);
@@ -295,7 +332,7 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 					continue;
 				}
 			}
-			error = structure_function(f, options, !stage.uses_gather);
+			error = structure_function(f, stage.b, options, !stage.uses_gather);
 		}
 		plan.passes += plan.separate ? " [multi-return" : " [all functions";
 		if (!stage.uses_gather) {
@@ -479,17 +516,27 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 		stage.error = "SPIR-V capabilities";
 		return false;
 	}
-	modified |= !stage.storage_caps.empty();
+	modified |= !stage.storage_caps.empty() || !stage.volatile_buffers.empty();
 #ifdef METAL_ENABLED
 	modified |= words.size() != before;
 	before = words.size();
 	shader_ir::Stage::keep_subgroup_results(words);
 #endif
+	const char *environment = stage.spv_target.environment;
+	if (stage.source.getSpv().spv == glslang::EShTargetSpv_1_3) {
+		if (!shader_ir::Stage::lower_spirv13(words)) {
+			stage.error = "SPIR-V 1.3 legalization";
+			invalid = true;
+			return false;
+		}
+		environment = "vulkan1.1";
+		modified = true;
+	}
 	if ((modified || words.size() != before) && !write_words(dst, words)) {
 		stage.error = "SPIR-V temporary file";
 		return false;
 	}
-	if (!run_tool(GODOT_LLVM_SPIRV_VAL, { "--target-env", stage.spv_target.environment, dst }, stage.error)) {
+	if (!run_tool(GODOT_LLVM_SPIRV_VAL, { "--target-env", environment, dst }, stage.error)) {
 		invalid = true;
 		return false;
 	}
@@ -513,7 +560,7 @@ bool godot_llvm_shader_cache_key(String &key) {
 	if (config.training || !config.error.is_empty()) {
 		return false;
 	}
-	key = vformat("[godot-llvm/8/%d/O%d/%d/%s]", int(mode), config.level, int(config.lto), config.digest);
+	key = vformat("[godot-llvm/9/%d/O%d/%d/%s]", int(mode), config.level, int(config.lto), config.digest);
 	return true;
 }
 

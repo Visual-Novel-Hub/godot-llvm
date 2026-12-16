@@ -5,12 +5,12 @@
 
 namespace shader_ir {
 Stage::Target Stage::target_for(unsigned version) {
-	// LLVM 23 defaults the unversioned logical architecture to SPIR-V 1.4
-	// even with a Vulkan 1.3 OS. Honor the renderer's SPIR-V ceiling.
+	// Vulkan 1.1 uses 1.5 as an intermediate because LLVM 23 cannot emit
+	// 1.3 and its 1.4 target rejects subpass inputs. Lower before validation.
 	if (version >= EShTargetSpv_1_6) {
 		return { "spirv1.6-unknown-vulkan1.3", "vulkan1.3", EShTargetSpv_1_6 };
 	}
-	if (version >= EShTargetSpv_1_5) {
+	if (version == EShTargetSpv_1_3 || version >= EShTargetSpv_1_5) {
 		return { "spirv1.5-unknown-vulkan1.2", "vulkan1.2", EShTargetSpv_1_5 };
 	}
 	return { "spirv-unknown-vulkan1.2", "vulkan1.2", EShTargetSpv_1_4 };
@@ -278,7 +278,7 @@ Value Stage::temporary(Type t, const char *name) {
 	return var;
 }
 
-Value Stage::address(TIntermTyped *node) {
+Value Stage::address(TIntermTyped *node, bool *atomic_volatile) {
 	if (auto *symbol = node->getAsSymbolNode()) {
 		auto it = locals.find(symbol->getId());
 		if (it != locals.end()) {
@@ -300,7 +300,7 @@ Value Stage::address(TIntermTyped *node) {
 	}
 	if (auto *binary = node->getAsBinaryNode()) {
 		if (binary->getOp() == EOpIndexDirectStruct || binary->getLeft()->isMatrix() || binary->getLeft()->isArray()) {
-			if (auto ptr = indexed_access(binary, nullptr, true); ptr || !error.empty()) {
+			if (auto ptr = indexed_access(binary, nullptr, true, atomic_volatile); ptr || !error.empty()) {
 				return ptr;
 			}
 		}
@@ -528,7 +528,7 @@ bool Stage::lower() {
 		return false;
 	}
 	LLVMSetDataLayout(module, "e-p:32:32-i64:64-n8:16:32:64-G10");
-	if (spv_target.version > source.getSpv().spv) {
+	if (source.getSpv().spv < EShTargetSpv_1_3) {
 		reject("SPIR-V target exceeds the renderer version");
 		return false;
 	}

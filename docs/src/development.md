@@ -57,19 +57,25 @@ For SPIR-V 1.6, as requested by Godot's Metal renderer, the target triple is
 binary header after `llc` and again after `spirv-opt` when optimization runs.
 Vulkan 1.3 is the SPIR-V tool environment. The rendering driver still runs on Metal.
 
-The renderer selects the maximum SPIR-V version. The same choice controls the target triple,
-optimization environment and validation environment.
+The renderer selects the maximum SPIR-V version. When baking Vulkan shaders, the
+editor uses the export destination's request even if it runs on Metal.
 
-| Renderer request | LLVM 23.1.7 target | SPIRV-Tools environment |
+| Renderer request | LLVM 23.1.7 target | Final validation environment |
 |---|---|---|
 | 1.6 (Metal) | `spirv1.6-unknown-vulkan1.3` | `vulkan1.3` |
 | 1.5 (D3D12) | `spirv1.5-unknown-vulkan1.2` | `vulkan1.2` |
 | 1.4 | `spirv-unknown-vulkan1.2` | `vulkan1.2` |
+| 1.3 (Vulkan) | `spirv1.5-unknown-vulkan1.2` | `vulkan1.1` |
 
-Godot 4.8's native Vulkan driver requests SPIR-V 1.3 for ordinary raster and compute
-stages. This LLVM target cannot produce that version. A lower request uses the standard
-glslang path or returns a diagnostic in strict mode. Changing the tool environment
-does not enable Vulkan device features, change command submission or affect [WebGL](web.md).
+Godot 4.8's Vulkan shader container requests SPIR-V 1.3 for ordinary raster and compute
+stages. LLVM 23 uses SPIR-V 1.5 as an intermediate to support subpass inputs.
+After optimization the compiler restricts entry point interfaces to inputs and outputs,
+expands scalar conditions for vector selects, copies fixed arrays element by element
+and preserves signed storage image types. It validates the result with
+`spirv-val --target-env vulkan1.1`. The device can run a newer Vulkan version.
+Requests below 1.3 use glslang or return a diagnostic in strict mode.
+Godot skips re-spirv for LLVM modules because its second optimization can drop
+definitions still referenced by the shader. Vulkan handles specialization constants.
 
 The frontend runs scalar replacement of aggregates (SROA) without enabling fast math.
 For simple layouts it can use InstCombine, SimplifyCFG and EarlyCSE. For nested buffer layouts
@@ -144,7 +150,7 @@ The generated binary can need additional processing before Vulkan validation.
 At O2 and O3 the editor also runs selected SPIRV-Tools passes to simplify branches, remove
 redundant instructions, hoist loop invariants and eliminate dead vector components. The optimizer preserves bindings
 and specialization constants. The editor compares descriptor sets, bindings, combined sampler types and array lengths with the linked stage.
-The optimizer and validator use the same target environment. For SPIR-V 1.6 the editor
+The optimizer uses the intermediate target environment. For SPIR-V 1.6 the editor
 runs `spirv-val --target-env vulkan1.3` on the final binary before handing it to Godot.
 If validation or the binding check fails, the frontend retries once from the original tree. It drops optional
 interprocedural passes or retries with the more conservative control-flow pipeline for loops.

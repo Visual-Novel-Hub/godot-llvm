@@ -156,16 +156,22 @@ const Stage::Layout *Stage::storage_layout(TIntermSymbol *symbol) {
 	}
 	auto &q = symbol->getQualifier();
 	if (q.storage != EvqBuffer || (q.layoutPacking != ElpStd430 && q.layoutPacking != ElpStd140) || symbol->getBasicType() != EbtBlock ||
-			symbol->getType().getStruct()->size() != 1 || q.volatil || q.coherent) {
+			symbol->getType().getStruct()->size() != 1 || (!q.volatil && q.coherent)) {
 		return nullptr;
 	}
 	auto &array = *symbol->getType().getStruct()->front().type;
 	auto &member = array.getQualifier();
 	if (!array.isUnsizedArray() ||
-			member.volatil || member.coherent || (member.hasOffset() && member.layoutOffset != 0)) {
+			(!q.volatil && (member.volatil || member.coherent)) || (member.hasOffset() && member.layoutOffset != 0)) {
 		return nullptr;
 	}
 	TType item(array, 0);
+	if (q.volatil) {
+		if (type(item) != i32) {
+			return nullptr;
+		}
+		volatile_buffers.emplace(q.hasSet() ? unsigned(q.layoutSet) : 0, unsigned(q.layoutBinding));
+	}
 	int size, stride;
 	TIntermediate::getMemberAlignment(array, size, stride, q.layoutPacking, false);
 	auto item_layout = build_layout(item, q.layoutPacking, q.layoutMatrix == ElmRowMajor, stride);
@@ -177,7 +183,7 @@ const Stage::Layout *Stage::storage_layout(TIntermSymbol *symbol) {
 
 // The access path is stored leaf first. Evaluate each dynamic index once,
 // walking from the root, and transfer only the requested value.
-Value Stage::indexed_access(TIntermBinary *node, TIntermTyped *rhs, bool pointer) {
+Value Stage::indexed_access(TIntermBinary *node, TIntermTyped *rhs, bool pointer, bool *atomic_volatile) {
 	Access access;
 	TIntermTyped *root = node;
 	while (auto *step = root->getAsBinaryNode()) {
@@ -198,8 +204,14 @@ Value Stage::indexed_access(TIntermBinary *node, TIntermTyped *rhs, bool pointer
 	if ((rhs || pointer) && (q.storage != EvqBuffer || q.readonly)) {
 		return nullptr;
 	}
+	// Volumetric fog uses atomic operations on volatile runtime arrays
+	// when the Vulkan device lacks storage image atomics.
 	if (q.volatil || q.coherent) {
-		return reject("buffer memory qualifier");
+		if (!atomic_volatile || !q.volatil || access.path.size() != 2 || symbol->getType().getStruct()->size() != 1 ||
+				!access.path.back()->getType().isUnsizedArray() || type(node->getType()) != i32) {
+			return reject("buffer memory qualifier");
+		}
+		*atomic_volatile = true;
 	}
 	// A fixed header followed by a runtime array needs the whole block as
 	// the base pointer. Only a sole runtime array can use element indexing.

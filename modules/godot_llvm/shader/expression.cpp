@@ -362,15 +362,20 @@ Value Stage::aggregate(TIntermAggregate *node) {
 			return reject("atomic memory qualifiers");
 		}
 		auto *target = seq[0]->getAsTyped();
-		auto ptr = address(target);
+		bool volatile_buffer = false;
+		auto ptr = address(target, &volatile_buffer);
 		auto value = expression(seq[1]->getAsTyped());
 		auto replacement = compare ? expression(seq[2]->getAsTyped()) : nullptr;
-		if (!ptr || !value || LLVMTypeOf(value) != i32 || type(target->getType()) != i32 || target->getQualifier().volatil ||
+		if (!ptr || !value || LLVMTypeOf(value) != i32 || type(target->getType()) != i32 || (target->getQualifier().volatil && !volatile_buffer) ||
 				(compare && (!replacement || LLVMTypeOf(replacement) != i32)) ||
 				(LLVMGetPointerAddressSpace(LLVMTypeOf(ptr)) != 3 && LLVMGetPointerAddressSpace(LLVMTypeOf(ptr)) != 11)) {
 			return reject("integer atomic");
 		}
-		return atomic(node->getOp(), ptr, value, replacement, target->getBasicType() == EbtInt);
+		auto result = atomic(node->getOp(), ptr, value, replacement, target->getBasicType() == EbtInt);
+		if (result && volatile_buffer && !compare) {
+			LLVMSetVolatile(result, true);
+		}
+		return result;
 	}
 	if (node->getOp() == EOpBarrier && source.getStage() == EShLangCompute) {
 		return intrinsic("llvm.spv.group.memory.barrier.with.group.sync", {});

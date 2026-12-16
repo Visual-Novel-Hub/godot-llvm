@@ -62,6 +62,8 @@ func inspect_stage(label: String, data: PackedByteArray):
 	var words := data.to_int32_array()
 	if RenderingServer.get_current_rendering_driver_name() == "metal" and words[1] != 0x10600:
 		push_error("Expected SPIR-V 1.6 on Metal for " + label)
+	if RenderingServer.get_current_rendering_driver_name() == "vulkan" and words[1] != 0x10300:
+		push_error("Expected SPIR-V 1.3 on Vulkan for " + label)
 	var pos := 5
 	var arithmetic := 0
 	var switches := 0
@@ -72,6 +74,7 @@ func inspect_stage(label: String, data: PackedByteArray):
 	var extended := {}
 	var capabilities := {}
 	var volatile_loads := 0
+	var volatile_binding := false
 	var attachment := -1
 	var read_sample := false
 	while pos < words.size():
@@ -93,6 +96,8 @@ func inspect_stage(label: String, data: PackedByteArray):
 			capabilities[words[pos + 1]] = true
 		if op == 61 and size >= 5 and (words[pos + 4] & 1): # OpLoad Volatile
 			volatile_loads += 1
+		if op == 71 and size == 3 and words[pos + 2] == 21: # OpDecorate Volatile
+			volatile_binding = true
 		if op == 71 and size == 4 and words[pos + 2] == 43: # InputAttachmentIndex
 			attachment = words[pos + 3]
 		if op == 98 and size >= 7 and (words[pos + 5] & 64): # OpImageRead Sample
@@ -124,6 +129,8 @@ func inspect_stage(label: String, data: PackedByteArray):
 				push_error("Missing native image query %d" % op)
 	if label == "branches":
 		print("Logical pair ", opcodes.has(166) and opcodes.has(167))
+	if label == "volatile_atomics" and words[2] >> 16 == 43 and not volatile_binding:
+		push_error("Lost volatile storage buffer decoration")
 	if label == "invocations":
 		if not opcodes.has(5380) or not opcodes.has(4416) or opcodes.has(252):
 			push_error("Missing demotion or termination")
@@ -695,6 +702,25 @@ void main() { color = subpassLoad(scene%s); }
 			return
 		inspect_stage("subpass_ms" if ms else "subpass", code.bytecode_fragment)
 
+func check_signed_images(rd: RenderingDevice):
+	var source := RDShaderSource.new()
+	source.source_compute = """
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, rg16i) uniform readonly iimage2D src;
+layout(set = 0, binding = 1, rg16i) uniform writeonly iimage2D dst;
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    ivec4 value = imageLoad(src, pos);
+    imageStore(dst, pos, value.x < 0 ? value : -value);
+}
+"""
+	var code := rd.shader_compile_spirv_from_source(source, false)
+	if code.compile_error_compute:
+		push_error(code.compile_error_compute)
+		return
+	inspect_stage("signed_images", code.bytecode_compute)
+
 func check_storage_only(rd: RenderingDevice):
 	var source := RDShaderSource.new()
 	source.source_compute = """
@@ -1053,9 +1079,19 @@ uint delta(uint i) {
     else if (i < 19u) return 7u;
     else return 11u;
 }
+uvec2 guarded(uint i) {
+    if (i < 3u) return uvec2(0u);
+    uint x = i * 7u;
+    if ((x & 1u) != 0u) return uvec2(0u);
+    x += 5u;
+    if (x > 180u) return uvec2(0u);
+    if (x % 3u == 0u) return uvec2(0u);
+    return uvec2(x, i);
+}
 void main() {
     uint i = gl_LocalInvocationIndex;
-    uint result = delta(i);
+    uvec2 pair = guarded(i);
+    uint result = delta(i) + pair.x + pair.y;
     for (uint j = 0u; j < 5u; ++j) {
         if (j == (i & 3u)) continue;
         if (j == 3u) continue;
@@ -1079,6 +1115,9 @@ void main() {
 		return
 	for i in range(32):
 		var expected := 3 if i < 9 else (5 if i < 16 else (7 if i < 19 else 11))
+		var guarded_x: int = i * 7 + 5
+		if i >= 3 and i % 2 == 0 and guarded_x <= 180 and guarded_x % 3 != 0:
+			expected += guarded_x + i
 		for j in range(5):
 			if j == (i & 3) or j == 3:
 				continue
@@ -1152,6 +1191,19 @@ void main() {
 	if values != PackedInt32Array([-4, 3, -256, 42, 12, 9, 42, 32]):
 		push_error("Unexpected atomic buffer values %s" % [values])
 	print("Atomic buffer values ", values)
+	source.source_compute = """
+#version 450
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0, std430) volatile buffer Counters { uint items[]; } counts;
+void main() {
+    atomicAdd(counts.items[0], 1u);
+    atomicOr(counts.items[1], 1u << gl_LocalInvocationIndex);
+}
+"""
+	var initial := PackedInt32Array([0, 0]).to_byte_array()
+	var counters := single_buffer(rd, source, "volatile_atomics", 2, initial).to_int32_array()
+	if counters != PackedInt32Array([8, 255]):
+		push_error("Unexpected volatile atomic values %s" % [counters])
 
 func check_image_atomics(rd: RenderingDevice):
 	var source := RDShaderSource.new()
@@ -1284,6 +1336,9 @@ func _initialize():
 		check_subpass(rd)
 		check_storage_only(rd)
 		check_narrow_storage(rd)
+	elif RenderingServer.get_current_rendering_driver_name() == "vulkan":
+		check_subpass(rd)
+		check_signed_images(rd)
 	if OS.get_environment("GODOT_LLVM_TEST_SUBGROUPS") == "1":
 		check_subgroups(rd)
 	check_uniform_layout(rd)

@@ -1,0 +1,587 @@
+--- a/editor/export/shader_baker/shader_baker_export_plugin.cpp
++++ b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+@@ -38,9 +38,12 @@
+ #include "core/string/string_builder.h"
+ #include "core/version.h"
+ #include "editor/editor_node.h"
++#include "modules/modules_enabled.gen.h"
++#ifdef MODULE_GLSLANG_ENABLED
++#include "modules/glslang/shader_compile.h"
++#endif
+ #ifdef WEBGPU_SHADER_BAKER_ENABLED
+ #include "drivers/webgpu/wgsl_bake_subprocess.h"
+-#include "modules/glslang/shader_compile.h"
+ #include "servers/rendering/shader_include_db.h"
+ #endif
+ #include "scene/3d/label_3d.h"
+@@ -50,6 +53,7 @@
+ #include "scene/resources/canvas_item_material.h"
+ #include "scene/resources/material.h"
+ #include "scene/resources/particle_process_material.h"
++#include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/rendering_shader_container.h"
+@@ -102,6 +106,14 @@
+ 	}
+ 
+ 	return true;
++}
++
++static String mobile_scene_defines(const Ref<EditorExportPreset> &p_preset) {
++	return RendererSceneRenderImplementation::RenderForwardMobile::scene_shader_defines(
++			p_preset->get_project_setting("rendering/reflections/sky_reflections/roughness_layers"),
++			p_preset->get_project_setting("rendering/reflections/sky_reflections/texture_array_reflections"),
++			p_preset->get_project_setting("rendering/shading/overrides/force_vertex_shading"),
++			p_preset->get_project_setting("rendering/reflections/specular_occlusion/enabled"));
+ }
+ 
+ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) {
+@@ -141,13 +153,19 @@
+ 	to_hash.append(GODOT_VERSION_HASH);
+ 	to_hash.append("[Renderer]");
+ 	to_hash.append(shader_cache_renderer_name);
++	to_hash.append(shader_container_driver);
++	if (shader_container_driver == "vulkan") {
++		to_hash.append(mobile_scene_defines(get_export_preset()));
++	}
++#ifdef MODULE_GLSLANG_ENABLED
++	String compiler_key;
++	glslang_shader_cache_key(compiler_key);
++	to_hash.append(compiler_key);
++#endif
+ #ifdef WEBGPU_SHADER_BAKER_ENABLED
+ 	if (shader_container_driver == "webgpu") {
+-		String compiler_key;
+-		glslang_shader_cache_key(compiler_key);
+ 		to_hash.append("[WebGPU]");
+ 		to_hash.append(webgpu::converter_cache_key());
+-		to_hash.append(compiler_key);
+ 	}
+ #endif
+ 	customization_configuration_hash = to_hash.as_string().hash64();
+@@ -370,13 +388,13 @@
+ 	};
+ 
+ 	String shader_cache_user_dir = ShaderRD::get_shader_cache_user_dir();
+-#ifdef WEBGPU_SHADER_BAKER_ENABLED
+-	// The Wasm template has no LLVM. Carry the exact compiler/profile key
+-	// alongside the shader groups whose hashes include it.
+-	if (!tasks_cancelled && shader_container_driver == "webgpu") {
++#ifdef MODULE_GLSLANG_ENABLED
++	// Export templates do not link the editor's LLVM shader compiler.
++	// Ship its exact key, including optimization and profile settings.
++	if (!tasks_cancelled) {
+ 		String compiler_key;
+ 		if (glslang_shader_cache_key(compiler_key) && !compiler_key.is_empty()) {
+-			add_file(shader_cache_user_dir.path_join("webgpu.compiler"), compiler_key.to_utf8_buffer(), false);
++			add_file(shader_cache_user_dir.path_join(shader_container_driver + ".compiler"), compiler_key.to_utf8_buffer(), false);
+ 		}
+ 	}
+ #endif
+@@ -827,6 +845,15 @@
+ }
+ 
+ void ShaderBakerExportPlugin::_customize_shader_version(ShaderRD *p_shader, RID p_version, const String &p_origin) {
++	// Use the same target defines for the cache key and the GLSL. Leave the
++	// editor's live shaders and on-disk cache directories untouched.
++	ShaderRD::BakeTarget target;
++	if (shader_container_driver == "vulkan") {
++		target.driver = shader_container_driver;
++		if (p_shader->get_name() == "SceneForwardMobileShaderRD") {
++			target.defines = mobile_scene_defines(get_export_preset()).utf8();
++		}
++	}
+ 	// Names every version the baker actually enumerates. A missing shader at
+ 	// runtime prints "Shader cache miss for <name>/<group>/<sha1>" (ShaderRD::
+ 	// _load_from_cache), so the two logs together say whether a version was never
+@@ -834,7 +861,7 @@
+ 	// distinction that matters and is invisible from either side alone.
+ 	if (OS::get_singleton()->is_stdout_verbose()) {
+ 		print_verbose(vformat("Shader baker: baking '%s' from %s",
+-				p_shader->version_get_cache_file_relative_path(p_version, 0, shader_container_driver),
++				p_shader->version_get_cache_file_relative_path(p_version, 0, shader_container_driver, &target),
+ 				p_origin.is_empty() ? String("<unknown>") : p_origin));
+ 		print_verbose(vformat("  ^ version is: %s", p_shader->version_get_debug_fingerprint(p_version)));
+ 	}
+@@ -869,7 +896,7 @@
+ 		}
+ 
+ 		if (p_shader->get_group_bake_requirements(i) & unmet_group_requirements) {
+-			const String group_dir = p_shader->get_group_cache_dir_name(i);
++			const String group_dir = p_shader->get_group_cache_dir_name(i, &target);
+ 			if (!group_dir.is_empty() && !pruned_group_dirs.has(group_dir)) {
+ 				pruned_group_dirs.insert(group_dir);
+ 				print_verbose(vformat("Shader baker: not baking %s group %d (requirements 0x%x not met by this export).", p_shader->get_name(), i, p_shader->get_group_bake_requirements(i)));
+@@ -878,7 +905,7 @@
+ 			continue;
+ 		}
+ 
+-		String cache_path = p_shader->version_get_cache_file_relative_path(p_version, i, shader_container_driver);
++		String cache_path = p_shader->version_get_cache_file_relative_path(p_version, i, shader_container_driver, &target);
+ 		if (shader_paths_processed.has(cache_path)) {
+ 			continue;
+ 		}
+@@ -894,7 +921,7 @@
+ 			bucket = PROFILE_BUCKET_HIGH;
+ 		}
+ 		group_items[i].profile_bucket = bucket;
+-		const String group_dir = p_shader->get_group_cache_dir_name(i);
++		const String group_dir = p_shader->get_group_cache_dir_name(i, &target);
+ 		if (!group_dir.is_empty()) {
+ 			group_dir_profile_buckets[group_dir] = bucket;
+ 		}
+@@ -921,7 +948,7 @@
+ 		WorkItem work_item;
+ 		work_item.cache_path = group_items[group].cache_path;
+ 		work_item.shader_name = p_shader->get_name();
+-		work_item.stage_sources = p_shader->version_build_variant_stage_sources(p_version, i);
++		work_item.stage_sources = p_shader->version_build_variant_stage_sources(p_version, i, &target);
+ 		work_item.dynamic_buffers = p_shader->get_dynamic_buffers();
+ 		work_item.variant = i;
+ 
+@@ -938,7 +965,7 @@
+ void ShaderBakerExportPlugin::_process_work_item(WorkItem p_work_item) {
+ 	if (!tasks_cancelled) {
+ 		// Only process the item if the tasks haven't been cancelled by the user yet.
+-		Vector<RD::ShaderStageSPIRVData> spirv_data = ShaderRD::compile_stages(p_work_item.stage_sources, p_work_item.dynamic_buffers, p_work_item.shader_name, shader_container_driver == "webgpu");
++		Vector<RD::ShaderStageSPIRVData> spirv_data = ShaderRD::compile_stages(p_work_item.stage_sources, p_work_item.dynamic_buffers, p_work_item.shader_name, shader_container_driver == "webgpu", shader_container_driver == "vulkan" ? shader_container_format : nullptr);
+ 		if (unlikely(spirv_data.is_empty())) {
+ 			ERR_PRINT("Unable to retrieve SPIR-V data for shader.");
+ 		} else if (batch_stage_baking) {
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -292,12 +292,12 @@
+ 	}
+ }
+ 
+-void ShaderRD::_build_variant_code(StringBuilder &builder, uint32_t p_variant, const Version *p_version, const StageTemplate &p_template) {
++void ShaderRD::_build_variant_code(StringBuilder &builder, uint32_t p_variant, const Version *p_version, const StageTemplate &p_template, const BakeTarget *p_target) {
+ 	for (const StageTemplate::Chunk &chunk : p_template.chunks) {
+ 		switch (chunk.type) {
+ 			case StageTemplate::Chunk::TYPE_VERSION_DEFINES: {
+ 				builder.append("\n"); //make sure defines begin at newline
+-				builder.append(general_defines.get_data());
++				builder.append(p_target && !p_target->defines.is_empty() ? p_target->defines.get_data() : general_defines.get_data());
+ 				builder.append(variant_defines[p_variant].text.get_data());
+ 				for (int j = 0; j < p_version->custom_defines.size(); j++) {
+ 					builder.append(p_version->custom_defines[j].get_data());
+@@ -309,7 +309,7 @@
+ 				for (const KeyValue<StringName, CharString> &E : p_version->code_sections) {
+ 					builder.append(String("#define ") + String(E.key) + "_CODE_USED\n");
+ 				}
+-				builder.append(String("#define RENDER_DRIVER_") + OS::get_singleton()->get_current_rendering_driver_name().to_upper() + "\n");
++				builder.append(String("#define RENDER_DRIVER_") + (p_target && !p_target->driver.is_empty() ? p_target->driver : OS::get_singleton()->get_current_rendering_driver_name()).to_upper() + "\n");
+ 				builder.append("#define samplerExternalOES sampler2D\n");
+ 				builder.append("#define textureExternalOES texture2D\n");
+ 			} break;
+@@ -363,55 +363,55 @@
+ 	if (pipeline_type == RD::PIPELINE_TYPE_COMPUTE) {
+ 		// Compute stage.
+ 		StringBuilder builder;
+-		_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_COMPUTE]);
++		_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_COMPUTE], p_data.target);
+ 		stage_sources.write[RD::SHADER_STAGE_COMPUTE] = builder.as_string();
+ 	} else if (pipeline_type == RD::PIPELINE_TYPE_RAYTRACING) {
+ 		{
+ 			// Raygen stage.
+ 			StringBuilder builder;
+-			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_RAYGEN]);
++			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_RAYGEN], p_data.target);
+ 			stage_sources.write[RD::SHADER_STAGE_RAYGEN] = builder.as_string();
+ 		}
+ 
+ 		{
+ 			// Any hit stage.
+ 			StringBuilder builder;
+-			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_ANY_HIT]);
++			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_ANY_HIT], p_data.target);
+ 			stage_sources.write[RD::SHADER_STAGE_ANY_HIT] = builder.as_string();
+ 		}
+ 
+ 		{
+ 			// Closest hit stage.
+ 			StringBuilder builder;
+-			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_CLOSEST_HIT]);
++			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_CLOSEST_HIT], p_data.target);
+ 			stage_sources.write[RD::SHADER_STAGE_CLOSEST_HIT] = builder.as_string();
+ 		}
+ 
+ 		{
+ 			// Miss stage.
+ 			StringBuilder builder;
+-			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_MISS]);
++			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_MISS], p_data.target);
+ 			stage_sources.write[RD::SHADER_STAGE_MISS] = builder.as_string();
+ 		}
+ 
+ 		{
+ 			// Intersection stage.
+ 			StringBuilder builder;
+-			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_INTERSECTION]);
++			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_INTERSECTION], p_data.target);
+ 			stage_sources.write[RD::SHADER_STAGE_INTERSECTION] = builder.as_string();
+ 		}
+ 	} else {
+ 		{
+ 			// Vertex stage.
+ 			StringBuilder builder;
+-			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_VERTEX]);
++			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_VERTEX], p_data.target);
+ 			stage_sources.write[RD::SHADER_STAGE_VERTEX] = builder.as_string();
+ 		}
+ 
+ 		{
+ 			// Fragment stage.
+ 			StringBuilder builder;
+-			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_FRAGMENT]);
++			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_FRAGMENT], p_data.target);
+ 			stage_sources.write[RD::SHADER_STAGE_FRAGMENT] = builder.as_string();
+ 		}
+ 	}
+@@ -438,7 +438,7 @@
+ 	}
+ }
+ 
+-Vector<String> ShaderRD::version_build_variant_stage_sources(RID p_version, int p_variant) {
++Vector<String> ShaderRD::version_build_variant_stage_sources(RID p_version, int p_variant, const BakeTarget *p_target) {
+ 	Version *version = version_owner.get_or_null(p_version);
+ 	ERR_FAIL_NULL_V(version, Vector<String>());
+ 
+@@ -448,6 +448,7 @@
+ 
+ 	CompileData compile_data;
+ 	compile_data.version = version;
++	compile_data.target = p_target;
+ 	compile_data.group = variant_to_group[p_variant];
+ 	return _build_variant_stage_sources(p_variant, compile_data);
+ }
+@@ -566,11 +567,11 @@
+ 	return source_code;
+ }
+ 
+-String ShaderRD::version_get_cache_file_relative_path(RID p_version, int p_group, const String &p_api_name) {
++String ShaderRD::version_get_cache_file_relative_path(RID p_version, int p_group, const String &p_api_name, const BakeTarget *p_target) {
+ 	Version *version = version_owner.get_or_null(p_version);
+ 	ERR_FAIL_NULL_V(version, String());
+ 
+-	return _get_cache_file_relative_path(version, p_group, p_api_name);
++	return _get_cache_file_relative_path(version, p_group, p_api_name, p_target);
+ }
+ 
+ LocalVector<RID> ShaderRD::get_all_versions() const {
+@@ -669,9 +670,9 @@
+ static const char *shader_file_header = "GDSC";
+ static const uint32_t cache_file_version = 4;
+ 
+-String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
++String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name, const BakeTarget *p_target) {
+ 	String sha1 = _version_get_sha1(p_version);
+-	return name.path_join(group_sha256[p_group]).path_join(sha1) + "." + p_api_name + ".cache";
++	return name.path_join(get_group_cache_dir_name(p_group, p_target)).path_join(sha1) + "." + p_api_name + ".cache";
+ }
+ 
+ String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir) {
+@@ -1204,8 +1205,15 @@
+ 	return group_bake_requirements[p_group];
+ }
+ 
+-String ShaderRD::get_group_cache_dir_name(int p_group) const {
++String ShaderRD::get_group_cache_dir_name(int p_group, const BakeTarget *p_target) const {
+ 	ERR_FAIL_INDEX_V(p_group, (int)group_sha256.size(), String());
++	if (p_target && !p_target->defines.is_empty()) {
++		String compiler_key;
++#ifdef MODULE_GLSLANG_ENABLED
++		glslang_shader_cache_key(compiler_key);
++#endif
++		return _group_hash(p_group, p_target->defines, compiler_key);
++	}
+ 	return group_sha256[p_group];
+ }
+ 
+@@ -1259,6 +1267,30 @@
+ 		group_sha256.resize(1);
+ 		_initialize_cache();
+ 	}
++}
++
++String ShaderRD::_group_hash(int p_group, const CharString &p_defines, const String &p_compiler_key) const {
++	const LocalVector<int> &variants = group_to_variant_map[p_group];
++	StringBuilder hash_build;
++
++	hash_build.append("[base_hash]");
++	hash_build.append(base_sha256);
++	hash_build.append(p_compiler_key);
++	hash_build.append("[general_defines]");
++	hash_build.append(p_defines.get_data());
++	hash_build.append("[group_id]");
++	hash_build.append(itos(p_group));
++	for (uint32_t i = 0; i < variants.size(); i++) {
++		hash_build.append("[variant_defines:" + itos(variants[i]) + "]");
++		hash_build.append(variant_defines[variants[i]].text.get_data());
++	}
++
++	for (const uint64_t dyn_buffer : dynamic_buffers) {
++		hash_build.append("[dynamic_buffer]");
++		hash_build.append(uitos(dyn_buffer));
++	}
++
++	return hash_build.as_string().sha256_text();
+ }
+ 
+ void ShaderRD::_initialize_cache() {
+@@ -1270,11 +1302,12 @@
+ 		return;
+ 	}
+ #endif
+-#ifdef WEBGPU_ENABLED
++#ifndef TOOLS_ENABLED
+ 	if (!shader_cache_res_dir.is_empty()) {
+-		static const String key_path = shader_cache_res_dir.path_join("webgpu.compiler");
+-		static const String baked_key = FileAccess::exists(key_path) ? FileAccess::get_file_as_string(key_path) : String();
+-		compiler_key = baked_key;
++		const String key_path = shader_cache_res_dir.path_join(OS::get_singleton()->get_current_rendering_driver_name() + ".compiler");
++		if (FileAccess::exists(key_path)) {
++			compiler_key = FileAccess::get_file_as_string(key_path);
++		}
+ 	}
+ #endif
+ 	shader_cache_user_dir_valid = !shader_cache_user_dir.is_empty();
+@@ -1284,26 +1317,7 @@
+ 	}
+ 
+ 	for (const KeyValue<int, LocalVector<int>> &E : group_to_variant_map) {
+-		StringBuilder hash_build;
+-
+-		hash_build.append("[base_hash]");
+-		hash_build.append(base_sha256);
+-		hash_build.append(compiler_key);
+-		hash_build.append("[general_defines]");
+-		hash_build.append(general_defines.get_data());
+-		hash_build.append("[group_id]");
+-		hash_build.append(itos(E.key));
+-		for (uint32_t i = 0; i < E.value.size(); i++) {
+-			hash_build.append("[variant_defines:" + itos(E.value[i]) + "]");
+-			hash_build.append(variant_defines[E.value[i]].text.get_data());
+-		}
+-
+-		for (const uint64_t dyn_buffer : dynamic_buffers) {
+-			hash_build.append("[dynamic_buffer]");
+-			hash_build.append(uitos(dyn_buffer));
+-		}
+-
+-		group_sha256[E.key] = hash_build.as_string().sha256_text();
++		group_sha256[E.key] = _group_hash(E.key, general_defines, compiler_key);
+ 
+ 		if (!shader_cache_user_dir.is_empty()) {
+ 			// Validate if it's possible to write to all the directories required by in the user directory.
+@@ -1614,7 +1628,7 @@
+ 	shader_cache_save_debug = p_enable;
+ }
+ 
+-Vector<RD::ShaderStageSPIRVData> ShaderRD::compile_stages(const Vector<String> &p_stage_sources, const Vector<uint64_t> &p_dynamic_buffers, const String &p_shader_name, bool p_webgpu) {
++Vector<RD::ShaderStageSPIRVData> ShaderRD::compile_stages(const Vector<String> &p_stage_sources, const Vector<uint64_t> &p_dynamic_buffers, const String &p_shader_name, bool p_webgpu, const RenderingShaderContainerFormat *p_target) {
+ 	RD::ShaderStageSPIRVData stage;
+ 	Vector<RD::ShaderStageSPIRVData> stages;
+ 	String error;
+@@ -1647,6 +1661,14 @@
+ 			continue;
+ 		}
+ 
++#if defined(MODULE_GLSLANG_ENABLED) && defined(TOOLS_ENABLED)
++		if (p_target) {
++			// A Vulkan export must use the destination's per-stage SPIR-V
++			// ceiling even when the editor itself is running on Metal.
++			const auto type = RD::ShaderStage(i);
++			stage.spirv = compile_glslang_shader(type, ShaderIncludeDB::parse_include_files(p_stage_sources[i]), p_target->get_shader_language_version(), p_target->get_shader_spirv_version(type), &error);
++		} else
++#endif
+ #ifdef WEBGPU_SHADER_BAKER_ENABLED
+ 		if (p_webgpu) {
+ 			// Use a consistent LLVM target regardless of the editor's graphics API.
+--- a/servers/rendering/renderer_rd/shader_rd.h
++++ b/servers/rendering/renderer_rd/shader_rd.h
+@@ -39,10 +39,16 @@
+ #include "servers/rendering/rendering_device.h"
+ #include "servers/rendering/rendering_server_types.h"
+ 
++class RenderingShaderContainerFormat;
+ class StringBuilder;
+ 
+ class ShaderRD {
+ public:
++	struct BakeTarget {
++		String driver;
++		CharString defines;
++	};
++
+ 	struct VariantDefine {
+ 		int group = 0;
+ 		CharString text;
+@@ -100,6 +106,7 @@
+ 	};
+ 
+ 	struct CompileData {
++		const BakeTarget *target = nullptr;
+ 		Version *version;
+ 		int group = 0;
+ 	};
+@@ -196,19 +203,20 @@
+ 
+ 	StageTemplate stage_templates[STAGE_TYPE_MAX];
+ 
+-	void _build_variant_code(StringBuilder &p_builder, uint32_t p_variant, const Version *p_version, const StageTemplate &p_template);
++	void _build_variant_code(StringBuilder &p_builder, uint32_t p_variant, const Version *p_version, const StageTemplate &p_template, const BakeTarget *p_target = nullptr);
+ 	Vector<String> _build_variant_stage_sources(uint32_t p_variant, CompileData p_data);
+ 
+ 	void _add_stage(const char *p_code, StageType p_stage_type);
+ 
+ 	String _version_get_sha1(Version *p_version) const;
+ 	String _version_get_debug_fingerprint(Version *p_version) const;
+-	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name);
++	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name, const BakeTarget *p_target = nullptr);
+ 	String _get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir);
+ 	void _release_group_bytecode(Version *p_version, int p_group);
+ 	void _load_variant_from_cache(uint32_t p_variant, CompileData p_data);
+ 	bool _load_from_cache(Version *p_version, int p_group);
+ 	void _save_to_cache(Version *p_version, int p_group);
++	String _group_hash(int p_group, const CharString &p_defines, const String &p_compiler_key) const;
+ 	void _initialize_cache();
+ 	void _version_set(Version *p_version, const HashMap<String, String> &p_code, const Vector<String> &p_custom_defines);
+ 
+@@ -302,7 +310,7 @@
+ 	uint32_t get_group_bake_requirements(int p_group) const;
+ 	// The group's directory name in the shader cache (its hash), which is how a
+ 	// cache file path names its group.
+-	String get_group_cache_dir_name(int p_group) const;
++	String get_group_cache_dir_name(int p_group, const BakeTarget *p_target = nullptr) const;
+ 
+ 	const String &get_name() const;
+ 
+@@ -358,12 +366,12 @@
+ 	static void set_shader_cache_save_compressed_zstd(bool p_enable);
+ 	static void set_shader_cache_save_debug(bool p_enable);
+ 
+-	static Vector<RD::ShaderStageSPIRVData> compile_stages(const Vector<String> &p_stage_sources, const Vector<uint64_t> &p_dynamic_buffers, const String &p_shader_name = String(), bool p_webgpu = false);
++	static Vector<RD::ShaderStageSPIRVData> compile_stages(const Vector<String> &p_stage_sources, const Vector<uint64_t> &p_dynamic_buffers, const String &p_shader_name = String(), bool p_webgpu = false, const RenderingShaderContainerFormat *p_target = nullptr);
+ 	static PackedByteArray save_shader_cache_bytes(const LocalVector<int> &p_variants, const Vector<Vector<uint8_t>> &p_variant_data);
+ 
+-	Vector<String> version_build_variant_stage_sources(RID p_version, int p_variant);
++	Vector<String> version_build_variant_stage_sources(RID p_version, int p_variant, const BakeTarget *p_target = nullptr);
+ 	RenderingServerTypes::ShaderNativeSourceCode version_get_native_source_code(RID p_version);
+-	String version_get_cache_file_relative_path(RID p_version, int p_group, const String &p_api_name);
++	String version_get_cache_file_relative_path(RID p_version, int p_group, const String &p_api_name, const BakeTarget *p_target = nullptr);
+ 
+ 	// A short, human-readable descriptor of what a version *is* (which material's
+ 	// generated code it holds), for diagnosing a bake gap. A version is identified
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -3761,6 +3761,32 @@
+ 	base_uniforms_changed(); //also need this
+ }
+ 
++String RenderForwardMobile::scene_shader_defines(int p_roughness_layers, bool p_octmap_array, bool p_vertex_shading, bool p_specular_occlusion) {
++	String defines = "\n#define MAX_ROUGHNESS_LOD " + itos(p_roughness_layers - 1) + ".0\n";
++	if (p_octmap_array) {
++		defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY \n";
++	}
++	defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "\n";
++	if (p_vertex_shading) {
++		defines += "\n#define USE_VERTEX_LIGHTING\n";
++	}
++	if (!p_specular_occlusion) {
++		defines += "\n#define SPECULAR_OCCLUSION_DISABLED\n";
++	}
++	defines += "\n#define MAX_LIGHTMAP_TEXTURES " + itos(MAX_LIGHTMAPS) + "\n";
++	defines += "\n#define MAX_LIGHTMAPS " + itos(MAX_LIGHTMAPS) + "\n";
++	defines += "\n#define MATERIAL_UNIFORM_SET " + itos(MATERIAL_UNIFORM_SET) + "\n";
++#ifdef REAL_T_IS_DOUBLE
++	defines += "\n#define USE_DOUBLE_PRECISION \n";
++#endif
++#ifdef MODULE_TEXTURE_STREAMING_ENABLED
++	if (GLOBAL_GET("rendering/textures/streaming/enabled")) {
++		defines += "\n#define TEXTURE_STREAMING\n";
++	}
++#endif
++	return defines;
++}
++
+ RenderForwardMobile::RenderForwardMobile() {
+ 	singleton = this;
+ 	batch_instance_draws = RD::get_singleton()->supports_batch_instance_draws();
+@@ -3775,57 +3801,14 @@
+ 
+ 	sky.set_texture_format(_render_buffers_get_preferred_color_format());
+ 
+-	String defines;
+-
+-	defines += "\n#define MAX_ROUGHNESS_LOD " + itos(get_roughness_layers() - 1) + ".0\n";
+-	if (is_using_radiance_octmap_array()) {
+-		defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY \n";
+-	}
+-	// defines += "\n#define SDFGI_OCT_SIZE " + itos(gi.sdfgi_get_lightprobe_octahedron_size()) + "\n";
+-	defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "\n";
+-
+-	bool force_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
+-	if (force_vertex_shading) {
+-		defines += "\n#define USE_VERTEX_LIGHTING\n";
+-	}
+-
+-	bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");
+-	if (!specular_occlusion) {
+-		defines += "\n#define SPECULAR_OCCLUSION_DISABLED\n";
+-	}
+-
+-	{
+-		//lightmaps
+-		scene_state.max_lightmaps = MAX_LIGHTMAPS;
+-		defines += "\n#define MAX_LIGHTMAP_TEXTURES " + itos(scene_state.max_lightmaps) + "\n";
+-		defines += "\n#define MAX_LIGHTMAPS " + itos(scene_state.max_lightmaps) + "\n";
+-
+-		scene_state.lightmap_buffer = RD::get_singleton()->storage_buffer_create(sizeof(LightmapData) * scene_state.max_lightmaps);
+-	}
+-	{
+-		//captures
+-		scene_state.max_lightmap_captures = 2048;
+-		scene_state.lightmap_captures = memnew_arr(LightmapCaptureData, scene_state.max_lightmap_captures);
+-		scene_state.lightmap_capture_buffer = RD::get_singleton()->storage_buffer_create(sizeof(LightmapCaptureData) * scene_state.max_lightmap_captures);
+-	}
+-	{
+-		defines += "\n#define MATERIAL_UNIFORM_SET " + itos(MATERIAL_UNIFORM_SET) + "\n";
+-	}
+-#ifdef REAL_T_IS_DOUBLE
+-	{
+-		defines += "\n#define USE_DOUBLE_PRECISION \n";
+-	}
+-#endif
+-	{
+-#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+-		bool texture_streaming = GLOBAL_GET("rendering/textures/streaming/enabled");
+-		if (texture_streaming) {
+-			defines += "\n#define TEXTURE_STREAMING\n";
+-		}
+-#endif
+-	}
+-
+-	scene_shader.init(defines);
++	scene_state.max_lightmaps = MAX_LIGHTMAPS;
++	scene_state.lightmap_buffer = RD::get_singleton()->storage_buffer_create(sizeof(LightmapData) * scene_state.max_lightmaps);
++	scene_state.max_lightmap_captures = 2048;
++	scene_state.lightmap_captures = memnew_arr(LightmapCaptureData, scene_state.max_lightmap_captures);
++	scene_state.lightmap_capture_buffer = RD::get_singleton()->storage_buffer_create(sizeof(LightmapCaptureData) * scene_state.max_lightmap_captures);
++
++	scene_shader.init(scene_shader_defines(get_roughness_layers(), is_using_radiance_octmap_array(),
++			GLOBAL_GET("rendering/shading/overrides/force_vertex_shading"), GLOBAL_GET("rendering/reflections/specular_occlusion/enabled")));
+ 
+ 	_update_shader_quality_settings();
+ 	_update_global_pipeline_data_requirements_from_project();
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h
+@@ -648,6 +648,7 @@
+ 	};
+ 
+ public:
++	static String scene_shader_defines(int p_roughness_layers, bool p_octmap_array, bool p_vertex_shading, bool p_specular_occlusion);
+ 	static RenderForwardMobile *get_singleton() { return singleton; }
+ 
+ 	virtual RID reflection_probe_create_framebuffer(RID p_color, RID p_depth) override;

@@ -208,6 +208,8 @@ bool Stage::finalize_bindings(std::vector<uint32_t> &words) {
 	// outer OpTypeArray is the descriptor count, never an array inside a block.
 	std::unordered_map<unsigned, unsigned> sets, indices, variables, pointees, lengths, constants;
 	std::set<unsigned> sampled, samplers, redundant;
+	std::vector<uint32_t> decorations;
+	size_t annotations = 0;
 	for (size_t i = 5; i < words.size();) {
 		auto n = words[i] >> 16;
 		if (!n || n > words.size() - i) {
@@ -233,6 +235,7 @@ bool Stage::finalize_bindings(std::vector<uint32_t> &words) {
 			constants[words[i + 2]] = words[i + 3];
 		}
 		if (op == spv::Op::OpDecorate && n == 4) {
+			annotations = i;
 			auto d = spv::Decoration(words[i + 2]);
 			if (d == spv::Decoration::DescriptorSet) {
 				sets[words[i + 1]] = words[i + 3];
@@ -262,11 +265,17 @@ bool Stage::finalize_bindings(std::vector<uint32_t> &words) {
 		if (count != found->second || sampled.count(resource) != combined.count(found->first)) {
 			return false;
 		}
+		if (volatile_buffers.count(key)) {
+			for (auto decoration : { spv::Decoration::Volatile, spv::Decoration::Coherent }) {
+				decorations.insert(decorations.end(), { (3u << 16) | unsigned(spv::Op::OpDecorate), id, unsigned(decoration) });
+			}
+		}
 		expected.erase(found);
 	}
 	if (!expected.empty()) {
 		return false;
 	}
+	words.insert(words.begin() + annotations, decorations.begin(), decorations.end());
 	if (redundant.empty()) {
 		return true;
 	}

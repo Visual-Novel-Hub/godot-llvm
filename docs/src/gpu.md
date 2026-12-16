@@ -100,7 +100,7 @@ The target depends on the stage request.
 |---|---|
 | Metal | The LLVM target emits SPIR-V 1.6. The Metal test compares pixels and compute results. |
 | Direct3D 12 | The LLVM target supports the 1.5 request. Test the actual driver before distribution. |
-| Native Vulkan | Ordinary raster and compute stages request 1.3. This LLVM backend needs at least 1.4. |
+| Native Vulkan | The compiler lowers ordinary raster and compute stages to SPIR-V 1.3 and validates them for Vulkan 1.1. |
 | WebGPU baker | The baker requests 1.6. The LLVM path rejects integer or float types with widths other than 32 bits. |
 | OpenGL, OpenGL ES and WebGL 2 | Compatibility bypasses the LLVM SPIR-V path. |
 

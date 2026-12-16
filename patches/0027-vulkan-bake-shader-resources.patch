@@ -1,0 +1,52 @@
+--- a/editor/export/shader_baker/shader_baker_export_plugin.cpp
++++ b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+@@ -53,6 +53,7 @@
+ #include "scene/resources/canvas_item_material.h"
+ #include "scene/resources/material.h"
+ #include "scene/resources/particle_process_material.h"
++#include "scene/resources/shader.h"
+ #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+@@ -260,12 +261,9 @@
+ 	// come from were all wrong. The engine has already built every version it needs
+ 	// by this point, so taking them all is both simpler and complete.
+ 	//
+-	// Only when a target capability override is active, i.e. only for a platform
+-	// that opted in (currently WebGPU). It costs extra export-time work and bakes
+-	// some versions the game will never ask for, which is a trade worth making only
+-	// where an unbaked shader means a full GLSL->SPIR-V->WGSL compile on the main
+-	// thread at load. Other platforms keep exactly their previous behavior.
+-	if (RD::get_singleton()->shader_bake_feature_override_is_active()) {
++	// Vulkan also needs the live renderer versions that have no exported
++	// material, including the built-in mobile scene variants.
++	if (shader_container_driver == "vulkan" || RD::get_singleton()->shader_bake_feature_override_is_active()) {
+ 		LocalVector<ShaderRD *> shaders_seen;
+ 		ShaderRD::shaders_embedded_set_lock();
+ 		for (Pair<ShaderRD *, RID> pair : ShaderRD::shaders_embedded_set_get()) {
+@@ -482,6 +480,25 @@
+ 	RD::ShaderBakeFeatureOverrideScope override_scope;
+ 	RendererRD::MaterialStorage *singleton = RendererRD::MaterialStorage::get_singleton();
+ 	DEV_ASSERT(singleton != nullptr);
++
++	// Scripts can load a standalone Shader and create its ShaderMaterial
++	// at runtime. Queue its native version while the resource is alive.
++	if (shader_container_driver == "vulkan") {
++		Ref<Shader> shader = p_resource;
++		if (shader.is_valid()) {
++			RID shader_rid = shader->get_rid();
++			if (shader_rid.is_valid()) {
++				RendererRD::MaterialStorage::ShaderData *data = singleton->shader_get_data(shader_rid);
++				if (data) {
++					Pair<ShaderRD *, RID> native = data->get_native_shader_and_version();
++					if (native.first && native.second.is_valid()) {
++						_customize_shader_version(native.first, native.second, p_path);
++					}
++				}
++			}
++			return Ref<Resource>();
++		}
++	}
+ 
+ 	Ref<Material> material = p_resource;
+ 	if (material.is_valid()) {

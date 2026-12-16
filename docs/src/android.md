@@ -13,6 +13,21 @@ Check `rendering/renderer/rendering_method.mobile` before export.
 Keep `vulkan=yes` for RenderingDevice and `opengl3=yes` for Compatibility.
 The desktop editor can use a different [graphics driver](gpu.md#platforms-and-drivers).
 
+To bake Vulkan shaders with the [experimental compiler](development.md#compile-shader-stages-with-llvm),
+enable `shader_baker/enabled` in the Android preset and export with a graphical editor.
+Use a template built with the same patches. The exporter includes `vulkan.compiler`
+in the shader cache so the template can reproduce the editor's group hashes.
+The baker also processes standalone shader resources used by scripts. If a
+script creates a material at runtime, include a saved material with the same
+shader options in the export. For particle materials, match the emission shape,
+enabled effects and assigned curve or ramp types.
+
+To check the cache, add `--verbose` to a test export's extra command-line
+arguments. Capture the game's logcat output on its first launch, then run
+`python3 scripts/verify_shader_cache.py game.apk startup.log`. The check compares
+the packaged Vulkan groups with the hashes reported by the running renderer.
+It reports requests for versions absent from the APK separately.
+
 Check the driver and renderer in the device log after installation.
 Test compute results and storage formats on the device.
 Use [Web instructions](web.md) for a game in an Android browser.

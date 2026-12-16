@@ -74,8 +74,8 @@ Release editors include LLVM for GDScript. They omit the optional shader compile
 4. Set `GODOT_LLVM_SHADER_TRACE=1` before launch to inspect uncached stages.
 5. Check the [target version](../../../docs/src/gpu.md#llvm-stages-and-limits) and any fallback or rejection.
 
-Ordinary Vulkan stages request SPIR-V 1.3. This LLVM backend needs at least 1.4.
-Normal mode permits glslang fallback. Strict mode can reject these stages.
+Ordinary Vulkan stages use SPIR-V 1.3 after lowering and Vulkan 1.1 validation.
+Normal mode permits glslang fallback. Strict mode rejects unsupported stages.
 Use `GODOT_LLVM_SHADER_IR=0` for a glslang comparison in normal mode only.
 Keep strict mode when the user requires it.
 On Metal, run the [GPU tests](../../../docs/src/development.md#compile-shader-stages-with-llvm) with a graphics session.

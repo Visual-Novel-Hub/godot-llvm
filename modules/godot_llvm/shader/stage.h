@@ -77,7 +77,7 @@ struct Stage {
 
 	Type type(const TType &t);
 	Value literal(TIntermConstantUnion *c);
-	Value address(TIntermTyped *node);
+	Value address(TIntermTyped *node, bool *atomic_volatile = nullptr);
 	Value temporary(Type t, const char *name);
 	Value call(TIntermAggregate *node);
 	Value spec(TIntermSymbol *symbol);
@@ -86,7 +86,7 @@ struct Stage {
 	Value element(TIntermSymbol *symbol, Type elem, Value i);
 	std::vector<TIntermSymbol *> resources;
 	std::map<std::pair<unsigned, unsigned>, unsigned> bindings;
-	std::set<std::pair<unsigned, unsigned>> combined;
+	std::set<std::pair<unsigned, unsigned>> combined, volatile_buffers;
 	Type sampler_type() { return LLVMTargetExtTypeInContext(ctx, "spirv.Sampler", nullptr, 0, nullptr, 0); }
 	bool sampled_pair(TIntermTyped *node, Value &tex, Value &smp, bool need_sampler);
 	bool keep_resources();
@@ -123,7 +123,7 @@ struct Stage {
 		std::vector<TIntermBinary *> path;
 	};
 	Value transfer(const Layout &info, Access &access, size_t depth, Value src);
-	Value indexed_access(TIntermBinary *node, TIntermTyped *rhs = nullptr, bool pointer = false);
+	Value indexed_access(TIntermBinary *node, TIntermTyped *rhs = nullptr, bool pointer = false, bool *atomic_volatile = nullptr);
 	Value matrix(TOperator op, Value left, Value right);
 	Value construct(const TType &target, const Args &args);
 	Value handle(TIntermSymbol *symbol, Type resource, Value index = nullptr);
@@ -146,6 +146,7 @@ struct Stage {
 	std::unordered_map<std::string, spv::Capability> dot_inputs;
 	Value integer_dot(TIntermAggregate *node, Args &args);
 	bool legalize_native(std::vector<uint32_t> &words);
+	static bool lower_spirv13(std::vector<uint32_t> &words);
 	static void keep_subgroup_results(std::vector<uint32_t> &words);
 	Value extended_integer(TIntermAggregate *node);
 	Value glsl(GLSLstd450 op, Type result, Args args);
