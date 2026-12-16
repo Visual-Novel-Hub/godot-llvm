@@ -165,8 +165,12 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
             raise RuntimeError(f"Expected OpLogicalOr and OpLogicalAnd for pure comparisons, see {log}")
     if "Atomic buffer values [-4, 3, -256, 42, 12, 9, 42, 32]" not in text:
         raise RuntimeError(f"Missing shared and storage buffer atomics, see {log}")
-    if "Atomic image values [16, 15, 0, 3, 1, 0, 15, 42]" not in text:
-        raise RuntimeError(f"Missing atomic image results, see {log}")
+    image = re.findall(r"^Atomic image (.+)$", text, re.M)
+    if len(image) != 1 or image[0] not in (
+        "values [16, 15, 0, 3, 1, 0, 15, 42]",
+        "SPIR-V only (R32_UINT storage atomics unsupported)",
+    ):
+        raise RuntimeError(f"Missing or invalid atomic image results, see {log}")
     if "Native operation values 280" not in text:
         raise RuntimeError(f"Missing native operation results, see {log}")
     if "Uniform values " not in text:
@@ -177,7 +181,8 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
         check_trace(text, dump, log, strict, driver)
     elif "godot-llvm shader " in text:
         raise RuntimeError(f"Disabled backend ran, see {log}")
-    return hashes, stages["fragment"][1]
+    # Compare device and capability coverage across all compiler configurations.
+    return {**hashes, "GPU": gpu[0], "Atomic image": image[0]}, stages["fragment"][1]
 
 
 def check_optimizations(editor, driver, root, reference):
@@ -188,9 +193,9 @@ def check_optimizations(editor, driver, root, reference):
         options = dict(GODOT_LLVM_OPT_LEVEL=str(level), GODOT_LLVM_LTO=str(int(level == 3)),
                        GODOT_LLVM_PROFILE_GENERATE=str(int(level == 2)), GODOT_LLVM_PROFILE_OUT=str(profile),
                        GODOT_LLVM_PROFILE_USE=str(profile) if level == 3 else "")
-        pixels, _ = run(editor, driver, 1, dump, True, options=options)
-        if pixels != reference:
-            raise RuntimeError(f"O{level} changed rendered pixels, see {dump}")
+        results, _ = run(editor, driver, 1, dump, True, options=options)
+        if results != reference:
+            raise RuntimeError(f"O{level} changed GPU results, see {dump}")
         trace = (dump / "run.log").read_text()
         if not re.search(rf"^godot-llvm passes \d+ O{level} ", trace, re.M):
             raise RuntimeError(f"Missing O{level} trace, see {dump}")
@@ -205,9 +210,9 @@ def check_optimizations(editor, driver, root, reference):
     dump = root / "O3-no-lto"
     dump.mkdir()
     options = dict(GODOT_LLVM_OPT_LEVEL="3", GODOT_LLVM_LTO="0", GODOT_LLVM_PROFILE_GENERATE="0", GODOT_LLVM_PROFILE_USE="")
-    pixels, _ = run(editor, driver, 1, dump, True, options=options)
-    if pixels != reference:
-        raise RuntimeError(f"O3 without LTO changed rendered pixels, see {dump}")
+    results, _ = run(editor, driver, 1, dump, True, options=options)
+    if results != reference:
+        raise RuntimeError(f"O3 without LTO changed GPU results, see {dump}")
     if not re.search(r"^godot-llvm passes \d+ O3 lto=0 binds=-1 .*cached samples", (dump / "run.log").read_text(), re.M):
         raise RuntimeError(f"No filter optimization without LTO or a profile, see {dump}")
     print("O0 through O3 match reference pixels. Cached filter taps, LTO and shader PGO passed.")
@@ -234,7 +239,7 @@ if __name__ == "__main__":
         if run(args.editor.resolve(), args.driver, 1, strict_dump, True) != (optimized, after):
             raise RuntimeError("Strict mode changed supported shaders")
     if reference != optimized:
-        raise RuntimeError(f"Rendered images differ. Reference {reference}, LLVM {optimized}")
+        raise RuntimeError(f"GPU results differ. Reference {reference}, LLVM {optimized}")
     if os.environ.get("GODOT_LLVM_OPT_LEVEL") not in {"0", "O0", "1", "O1"} and after >= before:
         raise RuntimeError(f"Expected fewer fragment arithmetic instructions, got {before} -> {after}")
     if args.optimizations:
@@ -242,4 +247,5 @@ if __name__ == "__main__":
     print(f"Identical triangle and viewport pixels. Fragment arithmetic {before} -> {after}.")
     print("Both switch shaders contain OpSwitch and match 4096 CPU results.")
     print("Both paths match CPU results for DirectionalLightData and std140 to std430 structure copies.")
-    print("Both paths match expected combined samplers, texture arrays, storage images and atomic results.")
+    print("Both paths match expected combined samplers, texture arrays, storage images and buffer atomics.")
+    print("Atomic image", reference["Atomic image"])

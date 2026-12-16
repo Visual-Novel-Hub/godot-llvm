@@ -157,7 +157,7 @@ func inspect_stage(label: String, data: PackedByteArray):
 				push_error("Missing native fragment opcode %d" % op)
 	if label in ["atomics", "image_atomics"]:
 		# Exchange, compare-exchange, signed/unsigned min and max, and, xor.
-		var required := [229, 230, 236, 238, 240, 242] if label == "atomics" else [229, 230, 234, 237, 239, 240, 241, 242]
+		var required := [229, 230, 236, 238, 240, 242] if label == "atomics" else [60, 229, 230, 234, 237, 239, 240, 241, 242]
 		for op in required:
 			if not opcodes.has(op):
 				push_error("Missing native atomic opcode %d for %s" % [op, label])
@@ -1178,6 +1178,11 @@ void main() {
 """
 	var code := rd.shader_compile_spirv_from_source(source, false)
 	inspect_stage("image_atomics", code.bytecode_compute)
+	# Always check OpImageTexelPointer and the atomic instructions, even on
+	# virtual Metal devices without atomic storage images.
+	if not rd.texture_is_format_supported_for_usage(RenderingDevice.DATA_FORMAT_R32_UINT, RenderingDevice.TEXTURE_USAGE_STORAGE_ATOMIC_BIT):
+		print("Atomic image SPIR-V only (R32_UINT storage atomics unsupported)")
+		return
 	var shader := rd.shader_create_from_spirv(code)
 	var pipeline := rd.compute_pipeline_create(shader)
 	var fmt := RDTextureFormat.new()

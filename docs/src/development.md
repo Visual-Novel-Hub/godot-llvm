@@ -261,8 +261,10 @@ the LOD mode or the ability to write images prevents the transformation.
 Further compute shaders test texture descriptor arrays, combined samplers, matrix inversion,
 workgroup synchronization and storage image reads and writes. The tests also check 16-bit integer
 and floating-point arithmetic, nested branches with multiple `continue` statements, atomic updates
-of buffers and a 3D image, and both outcomes of compare-exchange. They require GPU support for
-these features.
+of buffers and both outcomes of compare-exchange. Both compilers must emit `OpImageTexelPointer`
+and the expected atomics for a 3D storage image. The test dispatches that shader and checks
+eight values when the device supports atomic operations on `R32_UINT`. Otherwise it reports
+`Atomic image SPIR-V only`. The buffer atomics and ordinary storage image readbacks remain mandatory.
 Pass `--strict` to test an isolated strict project. The row-major block must return a diagnostic with no bytecode,
 and every supported stage must use LLVM. Pass `--optimizations` to exercise all four levels,
 training, profile use with LTO and a separate O3 run without LTO or a profile.
