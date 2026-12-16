@@ -544,7 +544,7 @@ diff --git a/platform/web/display_server_web.cpp b/platform/web/display_server_w
  
 +#ifdef WEBGPU_ENABLED
 +	if (p_rendering_driver == "webgpu") {
-+		Error err = _create_webgpu_rendering_device(p_resolution, p_vsync_mode);
++		Error err = _create_webgpu_rendering_device(window_get_size(), p_vsync_mode);
 +		if (err != OK) {
 +			r_error = err;
 +			return;

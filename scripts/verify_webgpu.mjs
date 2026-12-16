@@ -74,12 +74,24 @@ async function run(fallback) {
     await call('Page.enable');
     // Keep animation frames active when the host display sleeps.
     await call('Emulation.setFocusEmulationEnabled', { enabled: true });
+    // Adaptive resizing can hide an incorrectly sized first frame on the next tick.
+    await call('Emulation.setDeviceMetricsOverride', {
+      width: 456, height: 811, deviceScaleFactor: 2, mobile: true,
+    });
+    if (!fallback) await call('Page.addScriptToEvaluateOnNewDocument', {source: `
+      const getTexture = GPUCanvasContext.prototype.getCurrentTexture;
+      GPUCanvasContext.prototype.getCurrentTexture = function () {
+        const texture = getTexture.call(this);
+        globalThis.firstFrameSize ??= [texture.width, texture.height];
+        if (globalThis.pacingProbe) pacingProbe.frames++;
+        return texture;
+      };
+    `});
     const pacing = !fallback && process.argv.includes('--pacing');
     if (pacing) await call('Page.addScriptToEvaluateOnNewDocument', {source: `
       // Delay completion notifications, leaving actual GPU work untouched.
       // The single-threaded main loop must pause and return to the browser.
       const done = GPUQueue.prototype.onSubmittedWorkDone;
-      const texture = GPUCanvasContext.prototype.getCurrentTexture;
       let gate;
       globalThis.pacingProbe = {
         frames: 0,
@@ -95,10 +107,6 @@ async function run(fallback) {
         const completion = done.call(this);
         return pending ? completion.then(() => pending) : completion;
       };
-      GPUCanvasContext.prototype.getCurrentTexture = function () {
-        pacingProbe.frames++;
-        return texture.call(this);
-      };
     `});
     if (fallback === 'missing' || fallback === 'rejected') await call('Page.addScriptToEvaluateOnNewDocument', {
       source: fallback === 'missing'
@@ -111,10 +119,11 @@ async function run(fallback) {
     await sleep(500);
     if (!fallback) {
       const { result } = await call('Runtime.evaluate', {
-        expression: 'globalThis.godotWebGPUShaderStats', returnByValue: true,
+        expression: '[globalThis.godotWebGPUShaderStats, globalThis.firstFrameSize]', returnByValue: true,
       });
-      const { baked, translated } = result.value;
-      console.log({ baked, translated });
+      const [{ baked, translated }, firstFrameSize] = result.value;
+      console.log({ baked, translated, firstFrameSize });
+      assert.deepEqual(firstFrameSize, [912, 1622], 'WebGPU must use the canvas size from the first frame');
       assert(process.argv.includes('--runtime') ? translated > 0 : baked > 0);
     }
     assert.deepEqual(errors.slice(0, 3), []);
