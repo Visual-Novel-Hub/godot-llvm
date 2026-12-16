@@ -6,6 +6,17 @@ The desktop editor uses the template to package the game.
 The automated tests check ARM64 and x86-64 object files. Run the final APK on your device to check game behavior.
 The export plugin has no iOS target.
 
+## Graphics drivers
+
+Use Vulkan for Mobile or Forward+. Use OpenGL ES 3 for Compatibility.
+Check `rendering/renderer/rendering_method.mobile` before export.
+Keep `vulkan=yes` for RenderingDevice and `opengl3=yes` for Compatibility.
+The desktop editor can use a different [graphics driver](gpu.md#platforms-and-drivers).
+
+Check the driver and renderer in the device log after installation.
+Test compute results and storage formats on the device.
+Use [Web instructions](web.md) for a game in an Android browser.
+
 ## 1. Prepare the SDK and preset
 
 Use the [desktop editor and shell variables](project.md).

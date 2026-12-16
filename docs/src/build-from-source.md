@@ -3,6 +3,11 @@
 Build the editor yourself for Linux, compiler development, custom modules or a different renderer.
 For a packaged desktop editor, [install from a release](install.md).
 
+See [GPU support](gpu.md) for target drivers and editor options.
+Use `webgpu=yes` on a desktop editor for the [WGSL baker](web.md#bake-shaders-in-the-editor).
+Use `GODOT_LLVM_SHADER_IR=1` for the [experimental shader compiler](development.md#compile-shader-stages-with-llvm).
+You can select either option or both.
+
 ## 1. Get the sources
 
 Start with a checkout outside your game. The build keeps its patched copy of Godot under `target/`.
@@ -63,7 +68,7 @@ cargo test --locked --offline
 ```
 
 Check the LLVM version and target list. For example, Web export requires `WebAssembly`.
-The preparation step checks the Godot archive, applies the engine patches and installs SCons in `target/venv`.
+The preparation step checks both the Godot and WebGPU source archives, applies the engine patches and installs SCons in `target/venv`.
 Its last line gives the absolute engine directory. The Rust tests check code generation without building the editor.
 
 If you use Python 3.12 or 3.13, install `zstandard` after preparation with `target/venv/bin/python -m pip install zstandard`
@@ -122,7 +127,7 @@ editor="$engine/bin/godot.windows.editor.x86_64.console.exe"
 You can use godot-llvm under either the [MIT License](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/LICENSE-MIT) or the [Apache License 2.0](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/LICENSE-APACHE), at your option.
 Third-party components retain their own licenses.
 
-The repository includes Godot 4.8-stable, SCons 4.11.1 and the Cargo sources.
+The repository includes Godot 4.8-stable, the [WebGPU driver and shader converter](web.md#source-revisions), SCons 4.11.1 and the Cargo sources.
 The [vendor directory](https://github.com/Visual-Novel-Hub/godot-llvm/tree/master/vendor) includes upstream license files or archives with licenses.
 The compiler uses Inkwell 0.11.0 with `llvm23-1-prefer-dynamic` and `llvm-sys` 231.0.5.
 The separate hashbrown experiment has no role in the standard build. Install platform SDKs separately.

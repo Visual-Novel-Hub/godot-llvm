@@ -4,6 +4,39 @@
 
 [Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
 
+## GPU support in 0.6.0
+
+Choose a renderer for your scene. The [GPU guide](docs/src/gpu.md) compares lighting, effects, compute shaders and device limits.
+GDScript AOT runs on the CPU. The optional [LLVM shader compiler](docs/src/development.md#compile-shader-stages-with-llvm) processes vertex, fragment and compute stages in the editor.
+
+| Target | Forward+ and Mobile | Compatibility |
+|---|---|---|
+| Apple Silicon | Metal, optional Vulkan via MoltenVK | OpenGL |
+| Intel Mac | Vulkan via MoltenVK | OpenGL |
+| Linux | Vulkan | OpenGL |
+| Windows | Vulkan, optional Direct3D 12 | OpenGL |
+| Android | Vulkan | OpenGL ES 3 |
+| Web | WebGPU | WebGL 2 |
+
+The [release editors](docs/src/install.md) use Metal on Apple Silicon and Vulkan on Windows for Forward+ and Mobile.
+Both support WebGPU export with shader conversion in the browser.
+Use a [source build](docs/src/build-from-source.md) for the WGSL baker or the experimental LLVM shader compiler.
+
+### Export a WebGPU game
+
+Use a [matching checkout and editor](docs/src/install.md#build-a-game-with-the-downloaded-editor).
+Activate Emscripten. Use an existing Web preset.
+
+```sh
+python3 scripts/export_web.py "$editor" "$project" target/web-game --runtime
+```
+
+The [Web exporter](docs/src/web.md) keeps Forward+ or Mobile for WebGPU. It selects Mobile for Compatibility projects.
+Add `--webgpu-method mobile` to try Mobile without changing the game.
+Mobile can reduce GPU work but omits SSAO and volumetric fog.
+The default template can start WebGL 2 if WebGPU initialization fails.
+Serve the game over HTTPS or localhost. Threaded games need [isolation headers](docs/src/web.md#3-export-and-serve).
+
 ## What changes in a vector loop?
 
 ```gdscript

@@ -1,5 +1,25 @@
 # Troubleshooting
 
+## The game uses a different renderer
+
+Read the startup log. Check the [driver and renderer](gpu.md) on the game device.
+Check the platform override in `project.godot` and the template build flags.
+For Web, check `--webgpu-method` and the browser console.
+If the console reports WebGL 2, check HTTPS or localhost, adapter limits and the device request.
+A shader failure after startup does not trigger [WebGL fallback](web.md#export-with-webgpu).
+
+## The editor cannot compile a shader
+
+Check whether the editor includes the [LLVM shader compiler](gpu.md#llvm-stages-and-limits).
+Use `GODOT_LLVM_SHADER_TRACE=1` for uncached stages.
+In normal mode, repeat the run with `GODOT_LLVM_SHADER_IR=0` to isolate LLVM.
+Keep strict mode if the project requires it. Record the stage, target version and first diagnostic.
+
+For WebGPU, check the browser console for WGSL and resource errors.
+Compare `globalThis.godotWebGPUShaderStats.baked` and `.translated` after the scene loads.
+If the baker cannot start, check `wgsl_convert_cli` beside the editor.
+Try [runtime conversion](web.md#use-a-release-editor) to isolate the baker.
+
 ## The game starts. Did it run native code?
 
 Use the executable from the [desktop build](desktop.md). Choose a scene that calls the function you want to check.

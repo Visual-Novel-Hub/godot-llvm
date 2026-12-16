@@ -1,6 +1,6 @@
 ---
 name: godot-llvm
-description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT exports, strict mode, custom templates, verification and build errors on macOS, Linux, Windows, Android or Web.
+description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, GPU drivers, LLVM shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
 ---
 
 # Build a Godot game with godot-llvm
@@ -8,7 +8,7 @@ description: Install godot-llvm from a GitHub release or build the patched Godot
 ## Identify the game and build host
 
 Choose an editor for the host OS and architecture, independently of the export target.
-Reuse a compatible editor if available. For an editor-only install, verify the executable and report its path and version.
+Reuse a compatible editor if available. For an editor-only install, check the executable and report its path and version.
 Game exports and template builds need the project and preset details below.
 
 Read `project.godot` and `export_presets.cfg` in the requested game.
@@ -21,7 +21,7 @@ Keep signing credentials out of logs and version control.
 
 Follow [release installation](../../../docs/src/install.md). Check the requested tag or the latest stable
 [GitHub release](https://github.com/Visual-Novel-Hub/godot-llvm/releases) for a matching asset.
-For example, `v0.5.0-480` pairs godot-llvm 0.5.0 with Godot 4.8.0.
+For example, `v0.6.0-480` pairs godot-llvm 0.6.0 with Godot 4.8.0.
 Extract into a separate directory and preserve any existing Godot installation.
 
 - Apple Silicon on macOS 26+ uses `godot-llvm-macos-arm64.zip`. Keep the app bundle intact. Set `editor` to its `Contents/MacOS/Godot`.
@@ -40,6 +40,46 @@ Check Python 3.14 with Zstandard, venv, patch, Rust 2024, LLVM 23.1, Clang 23 an
 For Python 3.12 or 3.13 install `zstandard` in the build venv. On Windows follow the MSVC section for `LLVM-C.dll`.
 Set `LLVM_SYS_231_PREFIX` to the LLVM installation root when necessary.
 Use `GODOT_LLVM_CLANG` for a separate Clang 23 executable.
+
+## Select the graphics path
+
+Read the [GPU guide](../../../docs/src/gpu.md) before you change a renderer or driver.
+Identify the host, export target and game device separately.
+Read `rendering/renderer/rendering_method` and its `.mobile` and `.web` overrides.
+Keep the project settings unless the user requests a change.
+
+| Target | Forward+ or Mobile | Compatibility |
+|---|---|---|
+| Apple Silicon | Metal, optional Vulkan via MoltenVK | OpenGL |
+| Intel Mac | Vulkan via MoltenVK | OpenGL |
+| Linux | Vulkan | OpenGL |
+| Windows | Vulkan, optional Direct3D 12 in source builds | OpenGL |
+| Android | Vulkan | OpenGL ES 3 |
+| Browser on any host | WebGPU | WebGL 2 |
+
+Check the required [renderer features](../../../docs/src/gpu.md#renderer-features).
+Keep Forward+ for volumetric fog, SSAO with compute, screen-space reflections or a normal and roughness buffer.
+Check light counts per mesh before you select Mobile.
+Check device limits, texture formats and output values for compute shaders.
+Compatibility lacks RenderingDevice compute. Report any missing effect or compute path after a fallback.
+
+### Compile GPU shaders
+
+Treat GDScript AOT, LLVM shader compilation and WGSL baking as separate options.
+Release editors include LLVM for GDScript. They omit the optional shader compiler and baker.
+
+1. For LLVM shaders, follow the [compiler recipe](../../../docs/src/development.md#compile-shader-stages-with-llvm).
+2. Check bundled glslang, LLVM 23.1 with the SPIRV target, `llc`, `spirv-opt` and `spirv-val`.
+3. Set `GODOT_LLVM_SHADER_IR=1` for the editor build.
+4. Set `GODOT_LLVM_SHADER_TRACE=1` before launch to inspect uncached stages.
+5. Check the [target version](../../../docs/src/gpu.md#llvm-stages-and-limits) and any fallback or rejection.
+
+Ordinary Vulkan stages request SPIR-V 1.3. This LLVM backend needs at least 1.4.
+Normal mode permits glslang fallback. Strict mode can reject these stages.
+Use `GODOT_LLVM_SHADER_IR=0` for a glslang comparison in normal mode only.
+Keep strict mode when the user requires it.
+On Metal, run the [GPU tests](../../../docs/src/development.md#compile-shader-stages-with-llvm) with a graphics session.
+Report shader profile counts separately from GPU timings.
 
 ## Prepare the game and template
 
@@ -93,6 +133,35 @@ Read only the relevant recipe. Use the paths above throughout the recipe.
 | Android APK or AAB | [Android](../../../docs/src/android.md). Match `gradle_build/min_sdk` to `ndk_platform=android-<API>`. Use API 24 or later. Link every selected ABI before Gradle packaging. |
 | Browser game | [Web](../../../docs/src/web.md). Use Emscripten for the template. Match `variant/thread_support`, `threads`, the directory and the custom ZIP. |
 | iOS | The exporter has no iOS target. Report the limitation and continue other requested builds. |
+
+## Export a WebGPU game
+
+Use [Web instructions](../../../docs/src/web.md) for SDK requirements, presets and serving.
+Use the command below for a release editor and an existing Web preset.
+Activate Emscripten first. Use the exact preset name.
+
+```sh
+python3 scripts/export_web.py "$editor" "$project" "$out/web" --preset Web --runtime
+```
+
+The script imports the game, exports objects, links the template and exports the game.
+Skip the manual link steps for this path.
+For precompiled WGSL, build the desktop editor with `webgpu=yes`.
+Keep `wgsl_convert_cli` beside the editor. Omit `--runtime` for the final export in a graphics session.
+
+The default WebGPU path maps Compatibility to Mobile.
+Use `--webgpu-method mobile` or `--webgpu-method forward_plus` for a single export override.
+Place the option before `--scons`. Use the manual template with `webgpu=no` for WebGL 2 only.
+
+1. Serve the game on localhost or HTTPS. Check isolation headers for threads.
+2. Check the actual driver and renderer in the browser log.
+3. Check `globalThis.godotWebGPUShaderStats` for baked and translated stages on WebGPU.
+4. Check the rendered scene and the browser console.
+5. For the sample only, run the [browser test](../../../docs/src/web.md#shader-conversion) with the expected renderer.
+
+The default template can launch WebGL 2 if the device request fails or limits are insufficient.
+A later shader error or device loss does not trigger this switch.
+Report the actual driver. Never count a WebGL 2 launch as a WebGPU test.
 
 ## Keep the pack and template consistent
 

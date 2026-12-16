@@ -3,16 +3,144 @@
 The desktop editor emits WebAssembly objects. Emscripten links them into a Web template.
 The editor then exports HTML, JavaScript, WebAssembly and game data.
 
-[Godot 4.8 Web](https://docs.godotengine.org/en/4.8/tutorials/export/exporting_for_web.html#webgl-version)
-uses the Compatibility renderer and WebGL 2.0. The browser compiles GLSL ES source.
-The experimental editor SPIR-V compiler does not run in the Web template.
-The GDScript compiler can still emit WebAssembly in strict mode for either threading mode.
+## Export with WebGPU
 
-## 1. Choose a threading mode
+The godot-llvm Web template enables WebGPU by default. It runs Godot's RenderingDevice
+on the game canvas. Forward+ and Mobile keep their renderer. A Compatibility project
+uses Mobile on WebGPU. An explicit Mobile Web override takes precedence over Forward+.
+The current Mobile pipelines need at least nine storage buffers per shader stage.
+Forward+ needs at least five storage textures per shader stage. If these limits are
+too low or the browser cannot acquire a WebGPU device before startup, the default
+template starts Compatibility on WebGL 2. A lost device or a shader failure after startup
+does not trigger this switch.
+
+Use a game with an existing Web preset. The export script imports it, emits GDScript
+objects, links the template and runs the final export. It reads the threading and
+extension flags from the preset. It passes the matching template to the editor in
+`GODOT_LLVM_WEB_TEMPLATE` for one process. The script preserves the project files and custom template paths.
+Test custom shaders against the limits of the selected driver.
+
+### Use a release editor
+
+Use the editor and source tree from the [same tag](install.md#build-a-game-with-the-downloaded-editor).
+Install Emscripten 4.0.10 or later. This example uses a shell on macOS.
+On Windows, run Python from the Emscripten environment. Use the console executable as the editor.
+
+```sh
+source /path/to/emsdk/emsdk_env.sh
+python3 scripts/export_web.py "$editor" "$project" target/web-game --runtime
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/web-game
+```
+
+Open `http://127.0.0.1:8000/` for a single-threaded game.
+For threads, use a server with [isolation headers](#3-export-and-serve).
+The browser converts shaders at startup and when it needs new variants.
+See [GPU support](gpu.md#renderer-features) before you change renderers.
+
+### Bake shaders in the editor
+
+For baked WGSL, build the desktop editor with `webgpu=yes` and an active
+RenderingDevice backend. This also builds `wgsl_convert_cli` next to the editor
+using Bash and a C++17 compiler. To use the LLVM shader backend, install the
+[shader compiler prerequisites](development.md#compile-shader-stages-with-llvm).
+This example targets Apple Silicon.
+
+```sh
+python3 scripts/build.py platform=macos arch=arm64 \
+  target=editor vulkan=no metal=yes webgpu=yes
+engine=$(python3 scripts/build.py --prepare | tail -1)
+editor="$engine/bin/godot.macos.editor.arm64"
+source /path/to/emsdk/emsdk_env.sh
+python3 scripts/export_web.py "$editor" tests/webgpu target/web-demo
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/web-demo
+```
+
+Open `http://127.0.0.1:8000/`. The demo draws a red cube and a green overlay.
+Replace `tests/webgpu` with the game directory and use `--preset "Web Threads"`
+for a differently named preset. Use `--generated` if you changed the generated
+directory. Use a secure context (HTTPS or localhost). Threaded games also need the
+[isolation headers below](#3-export-and-serve).
+
+### Choose the WebGPU renderer for one export
+
+Pass `--webgpu-method mobile` to try Mobile on a Forward+ project. Pass
+`--webgpu-method forward_plus` to try Forward+ on a Compatibility or Mobile
+project. Place the option before `--scons`. Omitting it keeps the selection
+described above. Rebuild the editor with the current patches before using this option.
+
+```sh
+python3 scripts/export_web.py "$editor" path/to/game target/web-mobile --webgpu-method mobile
+```
+
+The option selects the renderer for both shader baking and browser startup.
+With `--runtime`, only browser startup needs the selection. The project settings,
+canvas resolution and WebGL 2 fallback stay unchanged. Mobile can reduce GPU work
+with a smaller color buffer and fewer render passes. Check the result in scenes
+that rely on Forward+ effects such as SSAO or volumetric fog. Mobile omits these effects.
+
+### Shader conversion
+
+The baker uses glslang to generate SPIR-V by default.
+With the [optional LLVM backend](gpu.md#llvm-stages-and-limits), LLVM can generate SPIR-V for eligible stages.
+The converter adapts resources and operations for WebGPU.
+SPIRV-Cross then generates WGSL.
+The PCK includes the shader cache and its compiler key. In normal mode, stages
+requiring unsupported arithmetic or rejected by the converter can retry through
+glslang. Strict mode can reject such projects. Games using renderer-specific
+effects or custom RenderingDevice code need testing on their target adapters.
+
+For machines without a graphics session, use `--runtime`. This also works with
+an editor built without the baker. Headless export and presets with
+`shader_baker/enabled=false` leave conversion to the browser. The Web template uses
+glslang and SPIRV-Cross for uncached stages. LLVM itself runs only on the host.
+
+To test both paths in Chrome with Node 22 or later, run
+`node scripts/verify_webgpu.mjs target/web-demo`. The test serves the sample, checks baked shaders and reads the final pixels.
+It repeats the test with WebGPU hidden, a rejected device request and reduced device limits.
+Set `CHROME` to the browser executable if needed. Pass the expected WebGPU
+renderer after the directory (default `mobile`). Append `--runtime` for a
+headless export. To check a renderer override on the same fixture, run
+
+```sh
+python3 scripts/export_web.py "$editor" tests/webgpu target/web-forward --webgpu-method forward_plus --runtime
+node scripts/verify_webgpu.mjs target/web-forward forward_plus --runtime
+```
+
+### Frame pacing and large viewports
+
+The WebGPU driver starts with a limit of five presented frames awaiting GPU
+completion. Every quarter second it uses the recent completion rate to budget roughly 32 ms of work.
+The queue has 5 to 24 slots.
+This lets fast scenes keep rendering when the browser delivers notifications
+in batches. When the queue fills, the Web main loop yields to the browser
+before starting another frame. Resource uploads do not consume frame slots.
+The budget is not a guarantee of display latency.
+
+For a single-threaded sample, add `--pacing` to the test command.
+The test delays completion notifications. It checks that drawing stops within the queue limit and resumes when notifications arrive.
+
+WebGPU automatically adjusts post-processing for viewports with at least
+six million internal 3D pixels, including native 3840 × 2160. It uses linear
+glow upscaling. For the default half-size Medium SSAO with two blur passes,
+it uses Low SSAO with one blur pass. This can soften contact shadows and
+change the appearance of glow. The profile keeps the 3D resolution and the
+set of enabled effects. The driver checks each viewport when it configures the buffers.
+A small mirror or a smaller 3D scene on a 4K canvas keeps its original settings.
+
+To keep the project's original filtering and SSAO settings at all resolutions,
+set `rendering/driver/webgpu/automatic_quality` to `false` before exporting.
+Frame pacing remains active. WebGL 2 uses the Compatibility renderer and
+does not apply these WebGPU settings.
+
+## Manual export
+
+### 1. Choose a threading mode
 
 Use the [desktop editor and shell variables](project.md).
 Check that LLVM includes `WebAssembly`. Activate [Emscripten](https://emscripten.org/docs/getting_started/downloads.html) in the shell that builds the template.
-The project used Emscripten 6.0.13 for its Web tests.
+WebGPU requires the Emscripten `emdawnwebgpu` port. The first build can download it.
+The project used Emscripten 6.0.13 for its Web tests. Use `webgpu=no` on the manual
+template build to keep a WebGL-only export.
 
 ```sh
 source /path/to/emsdk/emsdk_env.sh
@@ -24,7 +152,7 @@ emcc --version
 | `Web` | Off | `threads=no` | `nothreads` | `.nothreads.zip` |
 | `Web Threads` | On | `threads=yes` | `threads` | `.zip` |
 
-## 2. Build the template
+### 2. Build the template
 
 Choose one command group.
 
@@ -59,13 +187,13 @@ echo "$template"
 The manifest uses `wasm32-unknown-emscripten`. The exporter adds `-atomics` for a single thread or `+atomics,+bulk-memory` for multiple threads.
 Set only your additional features in `godot_llvm_features`.
 
-## 3. Export and serve
+### 3. Export and serve
 
-Set `custom_template/release` in the selected preset to the absolute ZIP path from the previous command.
-Save the preset. Keep the scripts and compiler settings unchanged.
+Keep the scripts and compiler settings unchanged. For precompiled shaders,
+run the final export with a graphics session and the WebGPU-enabled editor.
 
 ```sh
-"$editor" --headless --path "$project" --export-release "$preset" "$web/index.html"
+GODOT_LLVM_WEB_TEMPLATE="$template" "$editor" --path "$project" --export-release "$preset" "$web/index.html"
 ```
 
 For a single thread, serve the entire output directory over HTTP.
@@ -90,3 +218,14 @@ Check that the server delivers the `.wasm` file with the `application/wasm` MIME
 The simple Python server above omits the isolation headers.
 
 For debug exports, change the [profile settings](settings.md#profiles) and use the `template_debug` ZIP for the same threading mode.
+
+## Source revisions
+
+The build verifies a source overlay in `vendor/godot-webgpu-aea82c7.tar.gz`.
+It contains the new driver files, the native converter sources and vendored
+dependencies from the [Godot WebGPU port](https://github.com/Ayia-Anna/godot/compare/1c4f1d9768e72354a9f2608d2cf708d095692914...aea82c7524a4e33c66395586802075954a837e38).
+The WGSL backend uses [Ludicon SPIRV-Cross](https://github.com/Ludicon/spirv-cross-wgsl/tree/1eefa795159ab2f4a46eeb31f02ca50dae614d9f)
+with the port's four patches. The preprocessing passes accept Vulkan 1.3
+SPIR-V. Patches 0017–0019 integrate the renderer, baker and Web platform into Godot 4.8.
+Patches 0020–0024 cover audio shutdown, skeleton buffers, frame pacing, large viewports and renderer selection. See `thirdparty/README.md` and the adjacent
+license files in the prepared engine for the dependency versions and terms.

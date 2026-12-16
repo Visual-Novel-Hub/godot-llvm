@@ -11,6 +11,7 @@
 
 # Build a game
 
+- [GPU support](gpu.md)
 - [Desktop](desktop.md)
 - [Android](android.md)
 - [Web](web.md)

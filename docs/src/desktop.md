@@ -3,6 +3,15 @@
 Start with the [host editor and shell variables](project.md). The commands below produce a runnable executable and a separate pack.
 Use a host with a toolchain for the target. An LLVM backend alone can emit objects, but the platform linker still needs its SDK.
 
+## Graphics drivers
+
+Check the [GPU table](gpu.md#platforms-and-drivers) before you select the template flags.
+On Apple Silicon, the example uses Metal. The Linux and Windows examples use Vulkan for RenderingDevice.
+Keep `opengl3=yes` for Compatibility. Use the same renderer for visual comparisons.
+
+For an Intel Mac, use `arch=x86_64`. Enable Vulkan with MoltenVK for Forward+ or Mobile.
+Use Compatibility if the build includes only OpenGL.
+
 ## macOS and Linux
 
 Select one row. The preset name and architecture must match the game.
