@@ -76,6 +76,11 @@ export/strict=true
 
 The exporter stops if any function needs the VM. Look for its name, line and reason in the export log. Both typed and frame-based native bodies are valid. Runtime compilation with `GDScript.reload()` is disabled. The editor still uses the VM.
 
+An editor built with `GODOT_LLVM_SHADER_IR=1` also applies this setting to [shader compilation](development.md#shader-optimization).
+In strict mode a failed shader stage returns a compilation error and no SPIR-V. The setting takes precedence over
+the diagnostic runtime override `GODOT_LLVM_SHADER_IR=0`. Editors built without the experimental backend
+and export templates retain their usual shader compiler.
+
 ## Full bytecode
 
 ```ini
@@ -104,7 +109,8 @@ Use only the listed files. The directory can contain objects from earlier export
 | Editor build | `GODOT_LLVM_CLANG` | Absolute path to `clang++` 23 |
 | Test build | `JOBS` | Limits parallel jobs in `verify.py` |
 | Export and template build | `GODOT_LLVM_FEATURES` | Selects [CPU features](#cpu-features) or `native` |
-| Release export | `GODOT_LLVM_LTO=1` | Merges script modules before optimization |
+| Release export and LLVM shaders | `GODOT_LLVM_OPT_LEVEL` | Selects `0` through `3` or `O0` through `O3`. Defaults to `O2`. Debug script exports stay at `O0`. |
+| Release export and LLVM shaders | `GODOT_LLVM_LTO=1` | Merges script modules before optimization. Enables interprocedural passes within eligible shader stages. |
 | Release export | `GODOT_LLVM_PROFILE_GENERATE=1` | Adds training counters |
 | Training run | `GODOT_LLVM_PROFILE_OUT` | File for counters at normal exit |
 | Release export | `GODOT_LLVM_PROFILE_USE` | File with matching training data |
@@ -116,4 +122,5 @@ Use only the listed files. The directory can contain objects from earlier export
 | Game | `GODOT_LLVM_TRACE_BINDINGS=1` | Prints bindings and adds qualified names to return traces |
 | Game | `GODOT_LLVM_DISABLE=1` | Runs the same pack on the VM in a full-bytecode template |
 
-See [LTO and profiling](optimization.md) for a complete training run.
+See [LTO and profiling](optimization.md) for script training and [shader optimization](development.md#shader-optimization)
+for the separate GPU profile that uses the same environment variables.

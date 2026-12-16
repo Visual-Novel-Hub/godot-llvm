@@ -2,6 +2,18 @@ use super::*;
 use function::{BOOL, CONSTANT, INT, PARAMETER, TEMPORARY};
 use std::fs;
 
+#[test]
+fn shared_optimization_levels() {
+    assert_eq!(parse_opt_level(""), 2);
+    for level in 0..=3 {
+        assert_eq!(parse_opt_level(&level.to_string()), level);
+        assert_eq!(parse_opt_level(&format!("O{level}")), level);
+    }
+    for invalid in ["4", "-1", "O", "fast"] {
+        assert_eq!(parse_opt_level(invalid), -1);
+    }
+}
+
 struct Session(*mut Export);
 impl Drop for Session {
     fn drop(&mut self) {

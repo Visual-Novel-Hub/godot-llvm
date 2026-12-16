@@ -1,5 +1,7 @@
 #pragma once
 
+#include "settings.h"
+
 #include <array>
 #include <limits>
 #include <type_traits>
@@ -9,10 +11,6 @@
 #include "modules/gdscript/gdscript.h"
 
 namespace GodotLLVM {
-
-inline constexpr const char *SETTING_STRICT = "godot_llvm/export/strict";
-
-inline constexpr const char *SETTING_FULL_BYTECODE = "godot_llvm/export/full_bytecode";
 
 inline String fingerprint_path() {
 	return ProjectSettings::get_singleton()->get_project_data_path().path_join("godot-llvm.sha256");

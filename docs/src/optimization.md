@@ -13,7 +13,9 @@ GODOT_LLVM_LTO=1 "$editor" --headless --path "$project" \
   --export-pack "$preset" "$game.pck"
 ```
 
-Rust merges the script bitcode in memory before O2. Each target with native code gets one object.
+Rust merges the script bitcode in memory before optimization. Release exports default to O2.
+Set `GODOT_LLVM_OPT_LEVEL` to `0`, `1`, `2` or `3` to select the LLVM pass pipeline and machine optimization level.
+Each target with native code gets one object.
 Older files can remain in the output directory. SCons reads the current manifest.
 
 With LTO, LLVM can inline [direct calls](runtime.md#calls) across script files and evaluate whole chains with constant inputs. For example, put the following functions in `res://numbers.gd`.

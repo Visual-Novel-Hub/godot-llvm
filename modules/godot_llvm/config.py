@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 
@@ -8,6 +9,7 @@ def can_build(env, platform):
 
 def configure(env):
     # GDScript's SCsub runs before ours. Both modules need the same mode.
+    env["godot_llvm_shader_ir"] = env.editor_build and os.environ.get("GODOT_LLVM_SHADER_IR") == "1"
     generated = env["godot_llvm_generated"]
     if generated and not env.editor_build:
         manifest = Path(generated) / "godot_llvm.objects"

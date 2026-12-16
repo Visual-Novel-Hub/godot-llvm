@@ -39,6 +39,7 @@ extern "C" {
 // Borrowed for the lifetime of the editor. Features may be empty.
 const char *godot_llvm_host_cpu(void);
 const char *godot_llvm_host_features(void);
+int32_t godot_llvm_opt_level();
 AotExport *godot_llvm_begin_export(const char *triple, const char *cpu, const char *features, uint32_t pic, uint32_t release);
 int32_t godot_llvm_begin_script(AotExport *, const char *name);
 int32_t godot_llvm_begin_function(AotExport *, const char *symbol, uint32_t result);

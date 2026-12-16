@@ -3,6 +3,11 @@
 The desktop editor emits WebAssembly objects. Emscripten links them into a Web template.
 The editor then exports HTML, JavaScript, WebAssembly and game data.
 
+[Godot 4.8 Web](https://docs.godotengine.org/en/4.8/tutorials/export/exporting_for_web.html#webgl-version)
+uses the Compatibility renderer and WebGL 2.0. The browser compiles GLSL ES source.
+The experimental editor SPIR-V compiler does not run in the Web template.
+The GDScript compiler can still emit WebAssembly in strict mode for either threading mode.
+
 ## 1. Choose a threading mode
 
 Use the [desktop editor and shell variables](project.md).

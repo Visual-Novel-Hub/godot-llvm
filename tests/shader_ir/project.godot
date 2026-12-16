@@ -1,0 +1,16 @@
+config_version=5
+
+[application]
+config/name="Shader IR regression"
+
+[display]
+window/size/viewport_width=128
+window/size/viewport_height=64
+
+[rendering]
+renderer/rendering_method="forward_plus"
+shader_compiler/shader_cache/enabled=false
+
+[physics]
+2d/physics_engine="Dummy"
+3d/physics_engine="Dummy"

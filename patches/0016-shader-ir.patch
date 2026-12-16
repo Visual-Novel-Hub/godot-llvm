@@ -1,0 +1,169 @@
+--- a/modules/glslang/SCsub
++++ b/modules/glslang/SCsub
+@@ -77,6 +77,9 @@
+ 
+ module_obj = []
+ 
++if env.get("godot_llvm_shader_ir", False):
++    env_glslang.Append(CPPDEFINES=["GODOT_LLVM_SHADER_IR"])
++
+ env_glslang.add_source_files(module_obj, "*.cpp")
+ env.modules_sources += module_obj
+ 
+--- a/modules/glslang/register_types.cpp
++++ b/modules/glslang/register_types.cpp
+@@ -45,6 +45,15 @@
+ #include <glslang/SPIRV/GlslangToSpv.h>
+ 
+ GODOT_GCC_WARNING_POP
++
++bool glslang_shader_cache_key(String &r_key) {
++#ifdef GODOT_LLVM_SHADER_IR
++	extern bool godot_llvm_shader_cache_key(String &);
++	return godot_llvm_shader_cache_key(r_key);
++#else
++	return true;
++#endif
++}
+ 
+ Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error) {
+ 	Vector<uint8_t> ret;
+@@ -131,7 +140,18 @@
+ 		spvOptions.emitNonSemanticShaderDebugSource = true;
+ 	}
+ 
+-	glslang::GlslangToSpv(*program.getIntermediate(stages[p_stage]), SpirV, &logger, &spvOptions);
++	auto &intermediate = *program.getIntermediate(stages[p_stage]);
++#ifdef GODOT_LLVM_SHADER_IR
++	extern Error godot_llvm_shader(const glslang::TIntermediate &, std::vector<uint32_t> &, bool, String *);
++	const Error status = godot_llvm_shader(intermediate, SpirV, generate_spirv_debug_info, r_error);
++	if (status != OK && status != ERR_SKIP) {
++		return ret;
++	}
++	if (status == ERR_SKIP)
++#endif
++	{
++		glslang::GlslangToSpv(intermediate, SpirV, &logger, &spvOptions);
++	}
+ 
+ 	ret.resize(SpirV.size() * sizeof(uint32_t));
+ 	{
+@@ -157,5 +177,9 @@
+ 		return;
+ 	}
+ 
++#ifdef GODOT_LLVM_SHADER_IR
++	extern void godot_llvm_save_shader_profile();
++	godot_llvm_save_shader_profile();
++#endif
+ 	glslang::FinalizeProcess();
+ }
+--- a/modules/glslang/shader_compile.h
++++ b/modules/glslang/shader_compile.h
+@@ -32,4 +32,10 @@
+ 
+ #include "servers/rendering/rendering_device_commons.h"
+ 
++bool glslang_shader_cache_key(String &r_key);
++#ifdef GODOT_LLVM_SHADER_IR
++void godot_llvm_profile_binary(const Vector<RenderingDeviceCommons::ShaderStageSPIRVData> &p_stages, const Vector<uint8_t> &p_binary);
++void godot_llvm_profile_shader(uint64_t p_id, const Vector<uint8_t> &p_binary);
++void godot_llvm_profile_bind(uint64_t p_id);
++#endif
+ Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error);
+--- a/servers/rendering/SCsub
++++ b/servers/rendering/SCsub
+@@ -27,7 +27,11 @@
+ env.add_source_files(env.servers_sources, "shader_warnings.cpp")
+ 
+ if env["rendering_device"]:
+-    env.add_source_files(env.servers_sources, "rendering_device.cpp")
++    device = env
++    if env.get("godot_llvm_shader_ir", False):
++        device = env.Clone()
++        device.Append(CPPDEFINES=["GODOT_LLVM_SHADER_IR"])
++    device.add_source_files(env.servers_sources, "rendering_device.cpp")
+     env.add_source_files(env.servers_sources, "rendering_device_binds.cpp")
+     env.add_source_files(env.servers_sources, "rendering_device_commons.cpp")
+     env.add_source_files(env.servers_sources, "rendering_device_driver.cpp")
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -38,6 +38,10 @@
+ #include "core/os/os.h"
+ #include "core/string/string_builder.h"
+ #include "core/version.h"
++#include "modules/modules_enabled.gen.h"
++#ifdef MODULE_GLSLANG_ENABLED
++#include "modules/glslang/shader_compile.h"
++#endif
+ #include "servers/rendering/shader_include_db.h"
+ 
+ #define ENABLE_SHADER_CACHE 1
+@@ -1027,6 +1031,14 @@
+ }
+ 
+ void ShaderRD::_initialize_cache() {
++	String compiler_key;
++#ifdef MODULE_GLSLANG_ENABLED
++	if (!glslang_shader_cache_key(compiler_key)) {
++		shader_cache_user_dir_valid = false;
++		shader_cache_res_dir_valid = false;
++		return;
++	}
++#endif
+ 	shader_cache_user_dir_valid = !shader_cache_user_dir.is_empty();
+ 	shader_cache_res_dir_valid = !shader_cache_res_dir.is_empty();
+ 	if (!shader_cache_user_dir_valid) {
+@@ -1038,6 +1050,7 @@
+ 
+ 		hash_build.append("[base_hash]");
+ 		hash_build.append(base_sha256);
++		hash_build.append(compiler_key);
+ 		hash_build.append("[general_defines]");
+ 		hash_build.append(general_defines.get_data());
+ 		hash_build.append("[group_id]");
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -4269,7 +4269,11 @@
+ 	bool code_compiled = shader_container->set_code_from_spirv(p_shader_name, p_spirv);
+ 	ERR_FAIL_COND_V_MSG(!code_compiled, Vector<uint8_t>(), vformat("Failed to compile code to native for SPIR-V."));
+ 
+-	return shader_container->to_bytes();
++	Vector<uint8_t> binary = shader_container->to_bytes();
++#ifdef GODOT_LLVM_SHADER_IR
++	godot_llvm_profile_binary(p_spirv, binary);
++#endif
++	return binary;
+ }
+ 
+ RID RenderingDevice::shader_create_from_bytecode(const Vector<uint8_t> &p_shader_binary, RID p_placeholder) {
+@@ -4323,6 +4327,9 @@
+ 	shader->name.append_utf8(shader_container->shader_name);
+ 	shader->driver_id = shader_id;
+ 	shader->layout_hash = driver->shader_get_layout_hash(shader_id);
++#ifdef GODOT_LLVM_SHADER_IR
++	godot_llvm_profile_shader(id.get_id(), p_shader_binary);
++#endif
+ 
+ 	for (int i = 0; i < shader->uniform_sets.size(); i++) {
+ 		uint32_t format = 0; // No format, default.
+@@ -5836,6 +5843,9 @@
+ 	}
+ 
+ 	draw_list.state.pipeline = p_render_pipeline;
++#ifdef GODOT_LLVM_SHADER_IR
++	godot_llvm_profile_bind(pipeline->shader.get_id());
++#endif
+ 
+ 	draw_graph.add_draw_list_bind_pipeline(pipeline->driver_id, pipeline->stage_bits);
+ 
+@@ -6812,6 +6822,9 @@
+ 	}
+ 
+ 	compute_list.state.pipeline = p_compute_pipeline;
++#ifdef GODOT_LLVM_SHADER_IR
++	godot_llvm_profile_bind(pipeline->shader.get_id());
++#endif
+ 
+ 	draw_graph.add_compute_list_bind_pipeline(pipeline->driver_id);
+ 

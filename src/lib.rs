@@ -108,6 +108,7 @@ self_cell::self_cell! {
 struct Export {
     machine: Option<TargetMachine>,
     release: bool,
+    opt_level: i32,
     profile: std::rc::Rc<profile::Profile>,
     use_lto: bool,
     lto: Vec<inkwell::memory_buffer::MemoryBuffer<'static>>,
@@ -215,7 +216,7 @@ impl Export {
             if self.use_lto {
                 self.lto.push(m.write_bitcode_to_memory());
             } else {
-                write_object(machine, m, path, self.release)?;
+                write_object(machine, m, path, self.release, self.opt_level)?;
             }
             self.message = c_string(path.to_string_lossy());
             self.symbols = c_string(s.symbols.join("\n"));
@@ -246,16 +247,23 @@ fn eliminate_recursion(machine: &TargetMachine, f: &Function<'_>) -> Result<()> 
     Ok(())
 }
 
-fn write_object(machine: &TargetMachine, m: &Module<'_>, path: &Path, release: bool) -> Result<()> {
+fn write_object(
+    machine: &TargetMachine,
+    m: &Module<'_>,
+    path: &Path,
+    release: bool,
+    level: i32,
+) -> Result<()> {
     m.verify()?;
-    let passes = if release {
+    if release {
         frame::link(m)?;
         math::allow_contract(m)?;
-        "default<O2>"
-    } else {
-        "default<O0>"
-    };
-    m.run_passes(passes, machine, PassBuilderOptions::create())?;
+    }
+    m.run_passes(
+        &format!("default<O{level}>"),
+        machine,
+        PassBuilderOptions::create(),
+    )?;
     m.verify()?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     if let Err(e) = machine
@@ -300,7 +308,7 @@ extern "C" fn godot_llvm_link_project(ptr: *mut Export, path: *const c_char) -> 
         for bitcode in e.lto.drain(..) {
             m.link_in_module(Module::parse_bitcode_from_buffer(&bitcode, &c)?)?;
         }
-        write_object(machine, &m, Path::new(&input(path)?), true)
+        write_object(machine, &m, Path::new(&input(path)?), true, e.opt_level)
     })
 }
 
@@ -428,6 +436,21 @@ extern "C" fn godot_llvm_host_features() -> *const c_char {
     FEATURES.as_ptr()
 }
 
+fn parse_opt_level(value: &str) -> i32 {
+    match value {
+        "0" | "O0" => 0,
+        "1" | "O1" => 1,
+        "" | "2" | "O2" => 2,
+        "3" | "O3" => 3,
+        _ => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_opt_level() -> i32 {
+    parse_opt_level(&std::env::var("GODOT_LLVM_OPT_LEVEL").unwrap_or_default())
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn godot_llvm_begin_export(
     triple: *const c_char,
@@ -439,6 +462,11 @@ extern "C" fn godot_llvm_begin_export(
     let mut e = Box::new(Export {
         machine: None,
         release: release != 0,
+        opt_level: if release != 0 {
+            godot_llvm_opt_level()
+        } else {
+            0
+        },
         use_lto: false,
         lto: vec![],
         profile: Default::default(),
@@ -455,10 +483,12 @@ extern "C" fn godot_llvm_begin_export(
         INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
         let triple = TargetTriple::create(&input(triple)?);
         let target = Target::from_triple(&triple)?;
-        let level = if e.release {
-            OptimizationLevel::Default
-        } else {
-            OptimizationLevel::None
+        let level = match e.opt_level {
+            0 => OptimizationLevel::None,
+            1 => OptimizationLevel::Less,
+            2 => OptimizationLevel::Default,
+            3 => OptimizationLevel::Aggressive,
+            _ => return Err(fatal("GODOT_LLVM_OPT_LEVEL must be 0, 1, 2 or 3")),
         };
         let reloc = if pic != 0 {
             RelocMode::PIC
