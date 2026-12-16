@@ -1,0 +1,31 @@
+diff --git a/platform/web/js/libs/library_godot_audio.js b/platform/web/js/libs/library_godot_audio.js
+--- a/platform/web/js/libs/library_godot_audio.js
++++ b/platform/web/js/libs/library_godot_audio.js
+@@ -731,7 +731,6 @@
+ 
+ 		close_async: function (resolve, reject) {
+ 			const ctx = GodotAudio.ctx;
+-			GodotAudio.ctx = null;
+ 			// Audio was not initialized.
+ 			if (!ctx) {
+ 				resolve();
+@@ -758,6 +757,11 @@
+ 				closed = GodotAudio.driver.close();
+ 			}
+ 			closed.then(function () {
++				// A game can quit before audioWorklet.addModule resolves. Its
++				// pending create/start callbacks still need this context.
++				if (GodotAudio.ctx === ctx) {
++					GodotAudio.ctx = null;
++				}
+ 				return ctx.close();
+ 			}).then(function () {
+ 				ctx.onstatechange = null;
+@@ -1228,6 +1232,7 @@
+ 		close: function () {
+ 			return new Promise(function (resolve, reject) {
+ 				if (GodotAudioWorklet.promise === null) {
++					resolve();
+ 					return;
+ 				}
+ 				const p = GodotAudioWorklet.promise;

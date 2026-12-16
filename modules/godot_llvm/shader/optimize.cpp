@@ -10,6 +10,8 @@
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 
+#include <spirv.hpp11>
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,25 @@ namespace {
 enum class Mode { Disabled,
 	Normal,
 	Strict };
+
+// Even 32-bit GLSL can acquire narrow or wide temporaries in LLVM. In a
+// WebGPU bake these would be discarded as "unused variants" by the WGSL
+// converter. Retry from the original GLSL while it is still available.
+bool webgpu_compatible(const std::vector<uint32_t> &words) {
+	using spv::Op;
+	for (size_t i = 5; i < words.size();) {
+		const auto n = words[i] >> 16;
+		if (!n || n > words.size() - i) {
+			return false;
+		}
+		const auto op = Op(words[i] & 0xffff);
+		if ((op == Op::OpTypeInt || op == Op::OpTypeFloat) && n >= 3 && words[i + 2] != 32) {
+			return false;
+		}
+		i += n;
+	}
+	return true;
+}
 
 Mode shader_mode() {
 	if (bool(GLOBAL_GET(GodotLLVM::SETTING_STRICT))) {
@@ -496,7 +517,7 @@ bool godot_llvm_shader_cache_key(String &key) {
 	return true;
 }
 
-Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> &out, bool debug, String *r_error) {
+Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> &out, bool debug, String *r_error, bool webgpu) {
 	const auto mode = shader_mode();
 	if (mode == Mode::Disabled) {
 		return ERR_SKIP;
@@ -539,6 +560,10 @@ Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> 
 		if (!ok) {
 			stage.error = retry.error;
 		}
+	}
+	if (ok && webgpu && !webgpu_compatible(out)) {
+		stage.error = "WebGPU requires 32-bit arithmetic";
+		ok = false;
 	}
 	const char *kind = stage.kind ? stage.kind : glslang::StageName(ir.getStage());
 	const bool strict = mode == Mode::Strict;

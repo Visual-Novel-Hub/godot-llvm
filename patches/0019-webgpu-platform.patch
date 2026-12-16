@@ -1,0 +1,1267 @@
+diff --git a/SConstruct b/SConstruct
+--- a/SConstruct
++++ b/SConstruct
+@@ -207,6 +207,7 @@
+ opts.Add(BoolVariable("opengl3", "Enable the OpenGL/GLES3 rendering driver", True))
+ opts.Add(BoolVariable("d3d12", "Enable the Direct3D 12 rendering driver on supported platforms", False))
+ opts.Add(BoolVariable("metal", "Enable the Metal rendering driver on supported platforms (Apple arm64 only)", False))
++opts.Add(BoolVariable("webgpu", "Enable the WebGPU rendering driver on supported platforms", False))
+ opts.Add(BoolVariable("use_volk", "Use the volk library to load the Vulkan loader dynamically", True))
+ opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
+ opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
+@@ -546,6 +547,8 @@
+ # - Debug symbols for crash traces / debuggers
+ 
+ env.editor_build = env["target"] == "editor"
++if env["platform"] == "web" and env["webgpu"]:
++    env["module_glslang_enabled"] = True
+ env.dev_build = env["dev_build"]
+ env.debug_features = env["target"] in ["editor", "template_debug"]
+ 
+@@ -711,16 +714,16 @@
+ 
+     methods.set_scu_folders(scu_builders.generate_scu_files(max_includes_per_scu))
+ 
++if env["platform"] == "web":
++    # Enable RenderingDevice on Web only when building with webgpu=yes.
++    env["rendering_device"] = env["webgpu"]
++
+ if env["rendering_device"]:
+-    if env["platform"] == "web":
+-        # Not available in the web platform.
+-        env["rendering_device"] = False
+-    else:
+-        env.Append(CPPDEFINES=["RD_ENABLED"])
+-        if env["forward_mobile_renderer"]:
+-            env.Append(CPPDEFINES=["MOBILE_RD_ENABLED"])
+-        if env["forward_plus_renderer"]:
+-            env.Append(CPPDEFINES=["FORWARD_RD_ENABLED"])
++    env.Append(CPPDEFINES=["RD_ENABLED"])
++    if env["forward_mobile_renderer"]:
++        env.Append(CPPDEFINES=["MOBILE_RD_ENABLED"])
++    if env["forward_plus_renderer"]:
++        env.Append(CPPDEFINES=["FORWARD_RD_ENABLED"])
+ # These need to be set before platform detection.
+ if not env["rendering_device"] or not (env["forward_mobile_renderer"] or env["forward_plus_renderer"]):
+     env["d3d12"] = False
+diff --git a/main/main.cpp b/main/main.cpp
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -2398,6 +2398,7 @@
+ 		GLOBAL_DEF_RST(PropertyInfo(Variant::STRING, "rendering/rendering_device/driver.ios", PROPERTY_HINT_ENUM, "metal,vulkan"), "metal");
+ 		GLOBAL_DEF_RST(PropertyInfo(Variant::STRING, "rendering/rendering_device/driver.visionos", PROPERTY_HINT_ENUM, "metal"), "metal");
+ 		GLOBAL_DEF_RST(PropertyInfo(Variant::STRING, "rendering/rendering_device/driver.macos", PROPERTY_HINT_ENUM, "metal,vulkan"), "metal");
++		GLOBAL_DEF_RST(PropertyInfo(Variant::STRING, "rendering/rendering_device/driver.web", PROPERTY_HINT_ENUM, "webgpu"), "webgpu");
+ 
+ 		GLOBAL_DEF_RST("rendering/rendering_device/fallback_to_vulkan", true);
+ 		GLOBAL_DEF_RST("rendering/rendering_device/fallback_to_d3d12", true);
+@@ -2623,6 +2624,9 @@
+ #ifdef METAL_ENABLED
+ 			available_drivers.push_back("metal");
+ #endif
++#ifdef WEBGPU_ENABLED
++			available_drivers.push_back("webgpu");
++#endif
+ 		}
+ #endif // RD_ENABLED
+ 
+@@ -2664,11 +2668,25 @@
+ 	default_renderer = renderer_hints.get_slicec(',', 0);
+ 	GLOBAL_DEF_RST_BASIC(PropertyInfo(Variant::STRING, "rendering/renderer/rendering_method", PROPERTY_HINT_ENUM, renderer_hints), default_renderer);
+ 	GLOBAL_DEF_RST_BASIC("rendering/renderer/rendering_method.mobile", default_renderer_mobile);
+-	GLOBAL_DEF_RST_BASIC(PropertyInfo(Variant::STRING, "rendering/renderer/rendering_method.web", PROPERTY_HINT_ENUM, "gl_compatibility"), "gl_compatibility"); // This is a bit of a hack until we have WebGPU support.
++	GLOBAL_DEF_RST_BASIC(PropertyInfo(Variant::STRING, "rendering/renderer/rendering_method.web", PROPERTY_HINT_ENUM, "forward_plus,mobile,gl_compatibility"), "gl_compatibility");
+ 
+ 	// Default to ProjectSettings default if nothing set on the command line.
+ 	if (rendering_method.is_empty()) {
+ 		rendering_method = GLOBAL_GET("rendering/renderer/rendering_method");
++#ifdef WEBGPU_SHADER_BAKER_ENABLED
++		// The native baker enumerates variants of the active editor renderer.
++		// Match the linked Web export even for Compatibility projects.
++		if (display_driver != NULL_DISPLAY_DRIVER && (main_args.find("--export-release") || main_args.find("--export-debug")) &&
++				!OS::get_singleton()->get_environment("GODOT_LLVM_WEB_TEMPLATE").is_empty()) {
++			const String web_method = GLOBAL_GET("rendering/renderer/rendering_method.web");
++			if (web_method != "gl_compatibility") {
++				rendering_method = web_method;
++			}
++			if (rendering_method != "forward_plus") {
++				rendering_method = "mobile";
++			}
++		}
++#endif
+ 		rendering_method_source = OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
+ 	}
+ 
+diff --git a/misc/dist/html/full-size.html b/misc/dist/html/full-size.html
+--- a/misc/dist/html/full-size.html
++++ b/misc/dist/html/full-size.html
+@@ -160,7 +160,10 @@
+ 		initializing = false;
+ 	}
+ 
++	const webgpu = GODOT_CONFIG['renderingDriver'] === 'webgpu';
+ 	const missing = Engine.getMissingFeatures({
++		webgl: !webgpu,
++		webgpu: webgpu && !GODOT_CONFIG['webglFallback'],
+ 		threads: GODOT_THREADS_ENABLED,
+ 	});
+ 
+diff --git a/modules/glslang/config.py b/modules/glslang/config.py
+--- a/modules/glslang/config.py
++++ b/modules/glslang/config.py
+@@ -1,7 +1,7 @@
+ def can_build(env, platform):
+-    # glslang is only needed when Vulkan, Direct3D 12 or Metal-based renderers are available,
+-    # as OpenGL doesn't use glslang.
+-    return env["vulkan"] or env["d3d12"] or env["metal"]
++    # glslang is needed for any RenderingDevice backend (Vulkan, D3D12, Metal, WebGPU).
++    # OpenGL/GLES3 doesn't use glslang.
++    return env["vulkan"] or env["d3d12"] or env["metal"] or env["webgpu"]
+ 
+ 
+ def configure(env):
+diff --git a/modules/glslang/register_types.cpp b/modules/glslang/register_types.cpp
+--- a/modules/glslang/register_types.cpp
++++ b/modules/glslang/register_types.cpp
+@@ -55,7 +55,7 @@
+ #endif
+ }
+ 
+-Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error) {
++Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error, bool p_webgpu) {
+ 	Vector<uint8_t> ret;
+ 	EShLanguage stages[RenderingDeviceCommons::SHADER_STAGE_MAX] = {
+ 		EShLangVertex,
+@@ -142,14 +142,15 @@
+ 
+ 	auto &intermediate = *program.getIntermediate(stages[p_stage]);
+ #ifdef GODOT_LLVM_SHADER_IR
+-	extern Error godot_llvm_shader(const glslang::TIntermediate &, std::vector<uint32_t> &, bool, String *);
+-	const Error status = godot_llvm_shader(intermediate, SpirV, generate_spirv_debug_info, r_error);
++	extern Error godot_llvm_shader(const glslang::TIntermediate &, std::vector<uint32_t> &, bool, String *, bool);
++	const Error status = godot_llvm_shader(intermediate, SpirV, generate_spirv_debug_info, r_error, p_webgpu);
+ 	if (status != OK && status != ERR_SKIP) {
+ 		return ret;
+ 	}
+ 	if (status == ERR_SKIP)
+ #endif
+ 	{
++		SpirV.clear();
+ 		glslang::GlslangToSpv(intermediate, SpirV, &logger, &spvOptions);
+ 	}
+ 
+diff --git a/modules/glslang/shader_compile.h b/modules/glslang/shader_compile.h
+--- a/modules/glslang/shader_compile.h
++++ b/modules/glslang/shader_compile.h
+@@ -38,4 +38,4 @@
+ void godot_llvm_profile_shader(uint64_t p_id, const Vector<uint8_t> &p_binary);
+ void godot_llvm_profile_bind(uint64_t p_id);
+ #endif
+-Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error);
++Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error, bool p_webgpu = false);
+diff --git a/modules/texture_streaming/texture_streaming.cpp b/modules/texture_streaming/texture_streaming.cpp
+--- a/modules/texture_streaming/texture_streaming.cpp
++++ b/modules/texture_streaming/texture_streaming.cpp
+@@ -283,7 +283,7 @@
+ }
+ 
+ void TextureStreaming::_start_streaming() {
+-	if (feedback_buffer_thread.is_started()) {
++	if (streaming_active.load(std::memory_order_relaxed)) {
+ 		return; // Already running.
+ 	}
+ 
+@@ -293,10 +293,13 @@
+ 		return;
+ 	}
+ 
++	streaming_active.store(true, std::memory_order_relaxed);
++#ifdef THREADS_ENABLED
+ 	feedback_buffer_thread.start(_feedback_buffer_thread_func, this);
+ 	texture_reload_thread.start(_texture_reload_thread_func, this);
+-
+-	// Use frame_post_draw for continuous per-frame feedback submission.
++#endif
++
++	// Use frame_post_draw for continuous per-frame feedback submission (and cooperative main-loop processing when threads are disabled).
+ 	Error err = RenderingServer::get_singleton()->connect("frame_post_draw", callable_mp(this, &TextureStreaming::_feedback_frame_done_callback));
+ 	if (err != OK) {
+ 		ERR_PRINT("Failed to connect frame post draw signal.");
+@@ -310,7 +313,7 @@
+ }
+ 
+ void TextureStreaming::_stop_streaming() {
+-	if (!feedback_buffer_thread.is_started()) {
++	if (!streaming_active.exchange(false, std::memory_order_relaxed)) {
+ 		return; // Not running.
+ 	}
+ 
+@@ -323,12 +326,20 @@
+ 		rs->disconnect("frame_post_draw", callable_mp(this, &TextureStreaming::_feedback_frame_done_callback));
+ 	}
+ 
+-	// Stop the feedback processing thread first — no more budget fitting or mip decisions.
++	// Stop the feedback processing and I/O threads first — no more budget fitting or mip decisions.
+ 	command_queue.request_exit();
+ 	io_command_queue.request_exit();
+ 
+-	feedback_buffer_thread.wait_to_finish();
+-	texture_reload_thread.wait_to_finish();
++	if (feedback_buffer_thread.is_started()) {
++		feedback_buffer_thread.wait_to_finish();
++	} else {
++		command_queue.flush();
++	}
++	if (texture_reload_thread.is_started()) {
++		texture_reload_thread.wait_to_finish();
++	} else {
++		io_command_queue.flush();
++	}
+ 
+ 	// Clean up feedback buffer pool. The MaterialFeedbackBuffer destructor
+ 	// schedules RD resource cleanup on the render thread via call_on_render_thread.
+@@ -389,6 +400,16 @@
+ 		return;
+ 	}
+ 
++	// On single-threaded builds (e.g., Web threads=no), drain feedback processing and a bounded
++	// per-frame slice of mip reload operations cooperatively on the main/render loop.
++	if (!feedback_buffer_thread.is_started()) {
++		command_queue.flush();
++	}
++	if (!texture_reload_thread.is_started()) {
++		constexpr uint32_t SINGLE_THREAD_MAX_RELOADS_PER_FRAME = 4;
++		io_command_queue.flush_budget(flushing_count.load(std::memory_order_relaxed) > 0 ? UINT32_MAX : SINGLE_THREAD_MAX_RELOADS_PER_FRAME);
++	}
++
+ 	// Throttle feedback buffer submission to once every 30ms
+ 	const uint64_t current_ticks = OS::get_singleton()->get_ticks_msec();
+ 	if (current_ticks - feedback_buffer_last_submit_ticks < 30) {
+@@ -812,9 +833,9 @@
+ 
+ 	bool is_flushing = flushing_count.load(std::memory_order_relaxed) > 0;
+ 
+-	// Throttle I/O operations to limit disk/memory bandwidth usage.
+-	// Skip throttling during flush for immediate loading.
+-	if (!is_flushing && setting_max_ops_per_second > 0) {
++	// Throttle I/O operations to limit disk/memory bandwidth usage (background thread only;
++	// single-threaded builds rely on per-frame command budgeting and must never sleep the main loop).
++	if (!is_flushing && texture_reload_thread.is_started() && setting_max_ops_per_second > 0) {
+ 		const uint64_t min_interval_usec = 1000000 / setting_max_ops_per_second;
+ 		if (min_interval_usec > 0) {
+ 			const uint64_t sleep_threshold_usec = 2000;
+@@ -867,9 +888,17 @@
+ 
+ void TextureStreaming::flush_texture_streaming() {
+ 	print_verbose("Texture Streaming flush requested.");
+-	if (!feedback_buffer_thread.is_started()) {
++	if (!streaming_active.load(std::memory_order_relaxed)) {
+ 		// Not running — nothing to flush, signal immediately.
+ 		callable_mp(this, &TextureStreaming::_emit_flush_completed).call_deferred();
++		return;
++	}
++	if (!feedback_buffer_thread.is_started()) {
++		command_queue.flush();
++		_flush_texture_streaming_impl();
++		if (!texture_reload_thread.is_started()) {
++			io_command_queue.flush();
++		}
+ 		return;
+ 	}
+ 	command_queue.push_internal("_flush_texture_streaming_impl", this, &TextureStreaming::_flush_texture_streaming_impl);
+diff --git a/modules/texture_streaming/texture_streaming.h b/modules/texture_streaming/texture_streaming.h
+--- a/modules/texture_streaming/texture_streaming.h
++++ b/modules/texture_streaming/texture_streaming.h
+@@ -105,6 +105,7 @@
+ 		mutable BinaryMutex mutex;
+ 		mutable ConditionVariable condvar;
+ 		LocalVector<uint8_t> command_mem;
++		uint64_t read_offset = 0; // Always accessed under `mutex`.
+ 		bool pending = false; // Always accessed under `mutex`; no atomic needed.
+ 		bool should_exit = false; // Always accessed under `mutex`; no atomic needed.
+ 
+@@ -120,27 +121,28 @@
+ 			new (cmd) T(p_method_name, std::forward<Args>(p_args)...);
+ 		}
+ 
+-		void _flush_locked(MutexLock<BinaryMutex> &p_lock) {
++		uint32_t _flush_locked(MutexLock<BinaryMutex> &p_lock, uint32_t p_max_commands = UINT32_MAX) {
+ 			if (!pending) {
+-				return;
++				return 0;
+ 			}
+ 
+ 			// Buffer to copy command into before unlocking.
+ 			// This protects against reallocs invalidating the pointer during execution.
+ 			char cmd_buffer[MAX_COMMAND_SIZE];
+ 
+-			uint64_t read_ptr = 0;
+-			while (read_ptr < command_mem.size()) {
+-				uint64_t size = *(uint64_t *)&command_mem[read_ptr];
+-				read_ptr += sizeof(uint64_t);
+-
+-				CommandBase *cmd = reinterpret_cast<CommandBase *>(&command_mem[read_ptr]);
++			uint32_t executed = 0;
++			while (read_offset < command_mem.size() && executed < p_max_commands) {
++				uint64_t size = *(uint64_t *)&command_mem[read_offset];
++				read_offset += sizeof(uint64_t);
++
++				CommandBase *cmd = reinterpret_cast<CommandBase *>(&command_mem[read_offset]);
+ 
+ 				// Copy command to local buffer so we can safely unlock during execution.
+ 				// The copy is shallow - complex types like Callable share internal data with the original.
+ 				memcpy(cmd_buffer, (char *)cmd, size);
+ 
+-				read_ptr += size;
++				uint64_t cmd_offset = read_offset;
++				read_offset += size;
+ 
+ 				// Unlock while executing the command (allows new commands to be pushed)
+ 				p_lock.temp_unlock();
+@@ -151,12 +153,17 @@
+ 				// We must not destroy before call() because the backup is a shallow copy
+ 				// that shares internal data (e.g., Callable's bound arguments).
+ 				// Handle potential realloc that may have happened during unlock.
+-				cmd = reinterpret_cast<CommandBase *>(&command_mem[read_ptr - size]);
++				cmd = reinterpret_cast<CommandBase *>(&command_mem[cmd_offset]);
+ 				cmd->~CommandBase();
+-			}
+-
+-			command_mem.clear();
+-			pending = false;
++				executed++;
++			}
++
++			if (read_offset >= command_mem.size()) {
++				command_mem.clear();
++				read_offset = 0;
++				pending = false;
++			}
++			return executed;
+ 		}
+ 
+ 	public:
+@@ -185,6 +192,12 @@
+ 			_flush_locked(lock);
+ 		}
+ 
++		// Flush up to p_max_commands pending commands (for cooperative main-loop execution when threads are disabled).
++		uint32_t flush_budget(uint32_t p_max_commands) {
++			MutexLock lock(mutex);
++			return _flush_locked(lock, p_max_commands);
++		}
++
+ 		// Wait for commands or exit signal, then flush. Returns true if should continue, false if should exit.
+ 		// This is the main loop function for the processing thread.
+ 		bool wait_and_flush() {
+@@ -211,6 +224,7 @@
+ 			MutexLock lock(mutex);
+ 			should_exit = false;
+ 			pending = false;
++			read_offset = 0;
+ 			command_mem.clear();
+ 		}
+ 
+@@ -525,6 +539,7 @@
+ 	void _feedback_frame_done_callback_render_thread();
+ 	RID _feedback_buffer_get_next();
+ 
++	std::atomic<bool> streaming_active{ false };
+ 	std::atomic<bool> initialized{ false };
+ 	std::atomic<uint32_t> flushing_count{ 0 };
+ 
+diff --git a/platform/linuxbsd/detect.py b/platform/linuxbsd/detect.py
+--- a/platform/linuxbsd/detect.py
++++ b/platform/linuxbsd/detect.py
+@@ -89,7 +89,7 @@
+ def get_flags():
+     return {
+         "arch": detect_arch(),
+-        "supported": ["library", "mono"],
++        "supported": ["library", "mono", "webgpu"],
+     }
+ 
+ 
+@@ -97,6 +97,9 @@
+     # Validate arch.
+     supported_arches = ["x86_32", "x86_64", "arm32", "arm64", "rv64", "ppc64", "loongarch64"]
+     validate_arch(env["arch"], get_name(), supported_arches)
++
++    if env["webgpu"] and env.editor_build:
++        env.AppendUnique(CPPDEFINES=["WEBGPU_SHADER_BAKER_ENABLED"])
+ 
+     ## Build type
+ 
+diff --git a/platform/macos/detect.py b/platform/macos/detect.py
+--- a/platform/macos/detect.py
++++ b/platform/macos/detect.py
+@@ -88,7 +88,7 @@
+         "arch": detect_arch(),
+         "use_volk": False,
+         "metal": True,
+-        "supported": ["library", "metal", "mono"],
++        "supported": ["library", "metal", "mono", "webgpu"],
+     }
+ 
+ 
+@@ -96,6 +96,9 @@
+     # Validate arch.
+     supported_arches = ["x86_64", "arm64"]
+     validate_arch(env["arch"], get_name(), supported_arches)
++
++    if env["webgpu"] and env.editor_build:
++        env.AppendUnique(CPPDEFINES=["WEBGPU_SHADER_BAKER_ENABLED"])
+ 
+     ## Compiler configuration
+ 
+diff --git a/platform/web/SCsub b/platform/web/SCsub
+--- a/platform/web/SCsub
++++ b/platform/web/SCsub
+@@ -60,6 +60,8 @@
+     "js/patches/patch_em_gl.js",
+ ])
+ 
++if env["webgpu"]:
++    sys_env.AddJSLibraries(["js/libs/library_godot_webgpu.js"])
+ if env["javascript_eval"]:
+     sys_env.AddJSLibraries(["js/libs/library_godot_javascript_singleton.js"])
+ if env["target"] == "editor":
+diff --git a/platform/web/detect.py b/platform/web/detect.py
+--- a/platform/web/detect.py
++++ b/platform/web/detect.py
+@@ -80,7 +80,9 @@
+         "arch": "wasm32",
+         "target": "template_debug",
+         "builtin_pcre2_with_jit": False,
++        "webgpu": True,
+         "rendering_device": False,
++        "vulkan": False,
+         # Embree is heavy and requires too much memory (GH-70621).
+         "module_raycast_enabled": False,
+         # Use -Os to prioritize optimizing for reduced file size. This is
+@@ -91,6 +93,7 @@
+         # run-time performance.
+         # Note that this overrides the "auto" behavior for target/dev_build.
+         "optimize": "size",
++        "supported": ["webgpu"],
+     }
+ 
+ 
+@@ -251,6 +254,21 @@
+         # See https://emscripten.org/docs/tools_reference/settings_reference.html#gl-enable-get-proc-address
+         env.Append(LINKFLAGS=["-sGL_ENABLE_GET_PROC_ADDRESS=0"])
+ 
++    if env["webgpu"]:
++        if cc_semver < (4, 0, 10):
++            print_error(
++                "webgpu=yes requires Emscripten 4.0.10 or newer (detected {}.{}.{}) for the emdawnwebgpu port.".format(
++                    *cc_semver
++                )
++            )
++            sys.exit(255)
++        env.AppendUnique(CPPDEFINES=["WEBGPU_ENABLED", "RD_ENABLED"])
++        # Emscripten 4.0.10+ uses the emdawnwebgpu port; pass to both CCFLAGS (headers) and LINKFLAGS (JS glue).
++        env.Append(CCFLAGS=["--use-port=emdawnwebgpu"])
++        env.Append(LINKFLAGS=["--use-port=emdawnwebgpu"])
++        # SPIRV-Cross throws on unsupported shaders; its TUs are built with wasm exceptions.
++        env.Append(LINKFLAGS=["-fwasm-exceptions"])
++
+     if env["javascript_eval"]:
+         env.Append(CPPDEFINES=["JAVASCRIPT_EVAL_ENABLED"])
+ 
+@@ -305,6 +323,7 @@
+     # when using WebAssembly (in comparison to asm.js) and works well for
+     # us since we don't know requirements at compile-time.
+     env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=1"])
++    env.Append(LINKFLAGS=["-sABORTING_MALLOC=0"])
+ 
+     # Do not call main immediately when the support code is ready.
+     env.Append(LINKFLAGS=["-sINVOKE_RUN=0"])
+diff --git a/platform/web/display_server_web.cpp b/platform/web/display_server_web.cpp
+--- a/platform/web/display_server_web.cpp
++++ b/platform/web/display_server_web.cpp
+@@ -42,6 +42,7 @@
+ #include "core/os/os.h"
+ #include "servers/display/native_menu.h"
+ #include "servers/rendering/dummy/rasterizer_dummy.h"
++#include "servers/rendering/rendering_device.h"
+ 
+ #ifdef PROXY_TO_PTHREAD_ENABLED
+ #include "core/object/callable_mp.h"
+@@ -49,6 +50,11 @@
+ 
+ #ifdef GLES3_ENABLED
+ #include "drivers/gles3/rasterizer_gles3.h"
++#endif
++
++#ifdef WEBGPU_ENABLED
++#include "drivers/webgpu/rendering_context_driver_webgpu.h"
++#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+ #endif
+ 
+ #include <emscripten.h>
+@@ -67,13 +73,24 @@
+ // Window (canvas)
+ bool DisplayServerWeb::check_size_force_redraw() {
+ 	bool size_changed = godot_js_display_size_update() != 0;
+-	if (size_changed && rect_changed_callback.is_valid()) {
++	if (size_changed) {
++		_canvas_size_changed();
++	}
++	return size_changed;
++}
++
++void DisplayServerWeb::_canvas_size_changed() {
++	if (rect_changed_callback.is_valid()) {
+ 		Size2i window_size = window_get_size();
+ 		Variant size = Rect2i(Point2i(), window_size); // TODO use window_get_position if implemented.
+ 		rect_changed_callback.call(size);
+ 		emscripten_set_canvas_element_size(canvas_id, window_size.x, window_size.y);
+-	}
+-	return size_changed;
++#ifdef WEBGPU_ENABLED
++		if (rendering_context != nullptr) {
++			rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, window_size.x, window_size.y);
++		}
++#endif
++	}
+ }
+ 
+ void DisplayServerWeb::fullscreen_change_callback(int p_fullscreen) {
+@@ -1009,6 +1026,9 @@
+ 
+ Vector<String> DisplayServerWeb::get_rendering_drivers_func() {
+ 	Vector<String> drivers;
++#ifdef WEBGPU_ENABLED
++	drivers.push_back("webgpu");
++#endif
+ #ifdef GLES3_ENABLED
+ 	drivers.push_back("opengl3");
+ #endif
+@@ -1137,35 +1157,47 @@
+ 	// Expose method for requesting quit.
+ 	godot_js_os_request_quit_cb(request_quit_callback);
+ 
++#ifdef WEBGPU_ENABLED
++	if (p_rendering_driver == "webgpu") {
++		Error err = _create_webgpu_rendering_device(p_resolution, p_vsync_mode);
++		if (err != OK) {
++			r_error = err;
++			return;
++		}
++		RendererCompositorRD::make_current();
++	} else
++#endif // WEBGPU_ENABLED
++	{
+ #ifdef GLES3_ENABLED
+-	bool webgl2_inited = false;
+-	if (godot_js_display_has_webgl(2)) {
+-		EmscriptenWebGLContextAttributes attributes;
+-		emscripten_webgl_init_context_attributes(&attributes);
+-		attributes.alpha = OS::get_singleton()->is_layered_allowed();
+-		attributes.antialias = false;
+-		attributes.majorVersion = 2;
+-		attributes.explicitSwapControl = true;
+-
+-		webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
+-		webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
+-	}
+-	if (webgl2_inited) {
+-		if (!emscripten_webgl_enable_extension(webgl_ctx, "OVR_multiview2")) {
+-			print_verbose("Failed to enable WebXR extension.");
+-		}
+-		RasterizerGLES3::make_current(false);
+-
+-	} else {
+-		OS::get_singleton()->alert(
+-				"Your browser seems not to support WebGL 2.\n\n"
+-				"If possible, consider updating your browser version and video card drivers.",
+-				"Unable to initialize WebGL 2 video driver");
++		bool webgl2_inited = false;
++		if (godot_js_display_has_webgl(2)) {
++			EmscriptenWebGLContextAttributes attributes;
++			emscripten_webgl_init_context_attributes(&attributes);
++			attributes.alpha = OS::get_singleton()->is_layered_allowed();
++			attributes.antialias = false;
++			attributes.majorVersion = 2;
++			attributes.explicitSwapControl = true;
++
++			webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
++			webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
++		}
++		if (webgl2_inited) {
++			if (!emscripten_webgl_enable_extension(webgl_ctx, "OVR_multiview2")) {
++				print_verbose("Failed to enable WebXR extension.");
++			}
++			RasterizerGLES3::make_current(false);
++
++		} else {
++			OS::get_singleton()->alert(
++					"Your browser seems not to support WebGL 2.\n\n"
++					"If possible, consider updating your browser version and video card drivers.",
++					"Unable to initialize WebGL 2 video driver");
++			RasterizerDummy::make_current();
++		}
++#else
+ 		RasterizerDummy::make_current();
+-	}
+-#else
+-	RasterizerDummy::make_current();
+-#endif
++#endif
++	}
+ 
+ 	// JS Input interface (js/libs/library_godot_input.js)
+ 	godot_js_input_mouse_button_cb(&DisplayServerWeb::mouse_button_callback);
+@@ -1191,6 +1223,43 @@
+ 	Input::get_singleton()->set_event_dispatch_function(_dispatch_input_event);
+ }
+ 
++#ifdef WEBGPU_ENABLED
++Error DisplayServerWeb::_create_webgpu_rendering_device(const Size2i &p_size, DisplayServerEnums::VSyncMode p_vsync_mode) {
++	rendering_context = memnew(RenderingContextDriverWebGPU);
++	if (rendering_context->initialize() != OK) {
++		memdelete(rendering_context);
++		rendering_context = nullptr;
++		ERR_FAIL_V_MSG(ERR_CANT_CREATE, "WebGPU: Failed to initialize rendering context. Ensure navigator.gpu is available and the device was pre-initialized in the HTML shell.");
++	}
++	RenderingContextDriverWebGPU::WindowPlatformData wpd;
++	wpd.canvas_selector = canvas_id;
++	Error err = rendering_context->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &wpd);
++	if (err != OK) {
++		memdelete(rendering_context);
++		rendering_context = nullptr;
++		ERR_FAIL_V_MSG(err, "WebGPU: Failed to create canvas surface.");
++	}
++	rendering_context->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, p_size.x, p_size.y);
++	rendering_context->window_set_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID, p_vsync_mode);
++
++	rendering_device = memnew(RenderingDevice);
++	err = rendering_device->initialize(rendering_context, DisplayServerEnums::MAIN_WINDOW_ID);
++	if (err != OK) {
++		memdelete(rendering_device);
++		rendering_device = nullptr;
++		memdelete(rendering_context);
++		rendering_context = nullptr;
++		ERR_FAIL_V_MSG(err, "WebGPU: Failed to initialize rendering device.");
++	}
++	err = rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);
++	if (err != OK) {
++		WARN_PRINT("WebGPU: screen_create() failed — swapchain will be set up on first frame.");
++	}
++
++	return OK;
++}
++#endif // WEBGPU_ENABLED
++
+ DisplayServerWeb::~DisplayServerWeb() {
+ 	if (native_menu) {
+ 		memdelete(native_menu);
+@@ -1200,6 +1269,17 @@
+ 	if (webgl_ctx) {
+ 		emscripten_webgl_commit_frame();
+ 		emscripten_webgl_destroy_context(webgl_ctx);
++	}
++#endif
++#ifdef WEBGPU_ENABLED
++	if (rendering_device) {
++		rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
++		memdelete(rendering_device);
++		rendering_device = nullptr;
++	}
++	if (rendering_context) {
++		memdelete(rendering_context);
++		rendering_context = nullptr;
+ 	}
+ #endif
+ }
+@@ -1393,7 +1473,9 @@
+ }
+ 
+ void DisplayServerWeb::window_set_size(const Size2i p_size, DisplayServerEnums::WindowID p_window) {
+-	godot_js_display_desired_size_set(p_size.x, p_size.y);
++	if (godot_js_display_desired_size_set(p_size.x, p_size.y) != 0) {
++		_canvas_size_changed();
++	}
+ }
+ 
+ Size2i DisplayServerWeb::window_get_size(DisplayServerEnums::WindowID p_window) const {
+diff --git a/platform/web/display_server_web.h b/platform/web/display_server_web.h
+--- a/platform/web/display_server_web.h
++++ b/platform/web/display_server_web.h
+@@ -39,6 +39,10 @@
+ #include <emscripten.h>
+ #include <emscripten/html5.h>
+ 
++#ifdef WEBGPU_ENABLED
++#include "servers/rendering/rendering_device.h"
++#endif
++
+ class InputEvent;
+ class InputEventWithModifiers;
+ class NativeMenu;
+@@ -63,6 +67,12 @@
+ #ifdef GLES3_ENABLED
+ 	EMSCRIPTEN_WEBGL_CONTEXT_HANDLE webgl_ctx = 0;
+ #endif
++#ifdef WEBGPU_ENABLED
++	RenderingContextDriver *rendering_context = nullptr;
++	RenderingDevice *rendering_device = nullptr;
++	Error _create_webgpu_rendering_device(const Size2i &p_size, DisplayServerEnums::VSyncMode p_vsync_mode);
++#endif
++	void _canvas_size_changed();
+ 
+ 	HashMap<int64_t, CharString> utterance_ids;
+ 
+diff --git a/platform/web/emscripten_helpers.py b/platform/web/emscripten_helpers.py
+--- a/platform/web/emscripten_helpers.py
++++ b/platform/web/emscripten_helpers.py
+@@ -127,6 +127,26 @@
+         in_files.append("#misc/dist/html/offline-export.html")
+         out_files.append(zip_dir.File("godot.offline.html"))
+ 
++        # Template capabilities manifest validated by the Web export plugin so a
++        # WebGPU/WebGL backend mismatch or shader container mismatch fails loudly.
++        manifest_data = {
++            "formatVersion": 1,
++            "engineVersion": get_build_version(False),
++            "webgpu": bool(env["webgpu"]),
++            "opengl3": bool(env["opengl3"]),
++            "threads": bool(env["threads"]),
++            "dlink": bool(env["dlink_enabled"]),
++            "shaderContainerVersion": 2 if env["webgpu"] else 0,
++            "supportsSeparateShaderPack": False,
++            "supportsZstdShaderPack": False,
++        }
++        manifest = env.Textfile(
++            target="#bin/godot${PROGSUFFIX}.manifest.json",
++            source=json.dumps(manifest_data, indent=2) + "\n",
++        )
++        in_files.append(manifest)
++        out_files.append(zip_dir.File("godot.manifest.json"))
++
+     zip_files = env.NoCache(env.InstallAs(out_files, in_files))
+     env.NoCache(
+         env.Zip(
+diff --git a/platform/web/export/export_plugin.cpp b/platform/web/export/export_plugin.cpp
+--- a/platform/web/export/export_plugin.cpp
++++ b/platform/web/export/export_plugin.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include "core/config/project_settings.h"
+ #include "core/io/dir_access.h"
++#include "core/io/json.h"
+ #include "core/io/zip_io.h"
+ #include "core/os/os.h"
+ #include "editor/editor_string_names.h"
+@@ -48,7 +49,7 @@
+ #include "modules/modules_enabled.gen.h" // IWYU pragma: keep. For mono.
+ #include "modules/svg/image_loader_svg.h"
+ 
+-Error EditorExportPlatformWeb::_extract_template(const String &p_template, const String &p_dir, const String &p_name, bool pwa) {
++Error EditorExportPlatformWeb::_extract_template(const String &p_template, const String &p_dir, const String &p_name, bool pwa, Dictionary &r_capabilities) {
+ 	Ref<FileAccess> io_fa;
+ 	zlib_filefunc_def io = zipio_create_io(&io_fa);
+ 	unzFile pkg = unzOpen2(p_template.utf8().get_data(), &io);
+@@ -88,6 +89,17 @@
+ 		unzOpenCurrentFile(pkg);
+ 		unzReadCurrentFile(pkg, data.ptrw(), data.size());
+ 		unzCloseCurrentFile(pkg);
++
++		if (file == "godot.manifest.json") {
++			Variant parsed = JSON::parse_string(String::utf8((const char *)data.ptr(), data.size()));
++			if (parsed.get_type() != Variant::DICTIONARY) {
++				unzClose(pkg);
++				add_message(EXPORT_MESSAGE_ERROR, TTR("Prepare Templates"), TTR("Invalid Web template capabilities."));
++				return ERR_FILE_CORRUPT;
++			}
++			r_capabilities = parsed;
++			continue;
++		}
+ 
+ 		//write
+ 		String dst = p_dir.path_join(file.replace("godot", p_name));
+@@ -132,7 +144,7 @@
+ 	}
+ }
+ 
+-void EditorExportPlatformWeb::_fix_html(Vector<uint8_t> &p_html, const Ref<EditorExportPreset> &p_preset, const String &p_name, bool p_debug, BitField<EditorExportPlatform::DebugFlags> p_flags, const Vector<SharedObject> p_shared_objects, const Dictionary &p_file_sizes) {
++void EditorExportPlatformWeb::_fix_html(Vector<uint8_t> &p_html, const Ref<EditorExportPreset> &p_preset, const String &p_name, bool p_debug, BitField<EditorExportPlatform::DebugFlags> p_flags, const Vector<SharedObject> p_shared_objects, const Dictionary &p_file_sizes, const Dictionary &p_capabilities) {
+ 	// Engine.js config
+ 	Dictionary config;
+ 	Array libs;
+@@ -150,6 +162,15 @@
+ 	config["gdextensionLibs"] = libs;
+ 	config["executable"] = p_name;
+ 	config["args"] = args;
++	if (p_capabilities.get("webgpu", false)) {
++		// A Web export normally overrides even Forward+ projects to Compatibility.
++		// Select the RD renderer for this export only. Never change project.godot.
++		const String web_method = GLOBAL_GET("rendering/renderer/rendering_method.web");
++		const String method = web_method == "gl_compatibility" ? String(GLOBAL_GET("rendering/renderer/rendering_method")) : web_method;
++		config["renderingDriver"] = "webgpu";
++		config["renderingMethod"] = method == "forward_plus" ? "forward_plus" : "mobile";
++		config["webglFallback"] = p_capabilities.get("opengl3", false);
++	}
+ 	config["fileSizes"] = p_file_sizes;
+ 	config["ensureCrossOriginIsolationHeaders"] = (bool)p_preset->get("progressive_web_app/ensure_cross_origin_isolation_headers");
+ 
+@@ -365,6 +386,11 @@
+ 		r_features->push_back("web_noextensions");
+ 	}
+ 	r_features->push_back("wasm32");
++#ifdef WEBGPU_SHADER_BAKER_ENABLED
++	if (p_preset->get("shader_baker/enabled")) {
++		r_features->push_back("shader_baker");
++	}
++#endif
+ }
+ 
+ void EditorExportPlatformWeb::get_export_options(List<ExportOption> *r_options) const {
+@@ -394,6 +420,9 @@
+ 
+ 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "threads/emscripten_pool_size"), 8));
+ 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "threads/godot_pool_size"), 4));
++#ifdef WEBGPU_SHADER_BAKER_ENABLED
++	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "shader_baker/enabled"), true));
++#endif
+ }
+ 
+ bool EditorExportPlatformWeb::get_export_option_visibility(const EditorExportPreset *p_preset, const String &p_option) const {
+@@ -434,6 +463,17 @@
+ 	bool extensions = (bool)p_preset->get("variant/extensions_support");
+ 	bool thread_support = (bool)p_preset->get("variant/thread_support");
+ 
++	// An AOT template is specific to the game and profile. A build script can
++	// supply it for one export without rewriting the project's preset.
++	const String linked_template = OS::get_singleton()->get_environment("GODOT_LLVM_WEB_TEMPLATE");
++	if (!linked_template.is_empty()) {
++		r_missing_templates = !FileAccess::exists(linked_template);
++		if (r_missing_templates) {
++			r_error = vformat(TTR("Web template not found: %s"), linked_template);
++		}
++		return !r_missing_templates;
++	}
++
+ 	// Look for export templates (first official, and if defined custom templates).
+ 	bool dvalid = exists_export_template(_get_template_name(extensions, thread_support, true), &err);
+ 	bool rvalid = exists_export_template(_get_template_name(extensions, thread_support, false), &err);
+@@ -509,7 +549,10 @@
+ 	}
+ 
+ 	// Find the correct template
+-	String template_path = p_debug ? custom_debug : custom_release;
++	String template_path = OS::get_singleton()->get_environment("GODOT_LLVM_WEB_TEMPLATE");
++	if (template_path.is_empty()) {
++		template_path = p_debug ? custom_debug : custom_release;
++	}
+ 	template_path = template_path.strip_edges();
+ 	if (template_path.is_empty()) {
+ 		bool extensions = (bool)p_preset->get("variant/extensions_support");
+@@ -544,7 +587,8 @@
+ 	}
+ 
+ 	// Extract templates.
+-	error = _extract_template(template_path, base_dir, base_name, pwa);
++	Dictionary capabilities;
++	error = _extract_template(template_path, base_dir, base_name, pwa, capabilities);
+ 	if (error) {
+ 		// Message is supplied by the subroutine method.
+ 		return error;
+@@ -574,7 +618,12 @@
+ 	f.unref(); // close file.
+ 
+ 	// Generate HTML file with replaced strings.
+-	_fix_html(html, p_preset, base_name, p_debug, p_flags, shared_objects, file_sizes);
++	if (!capabilities.is_empty() && (bool(capabilities["threads"]) != bool(p_preset->get("variant/thread_support")) ||
++			bool(capabilities["dlink"]) != bool(p_preset->get("variant/extensions_support")))) {
++		add_message(EXPORT_MESSAGE_ERROR, TTR("Prepare Templates"), TTR("Web template threads or extension support does not match the preset."));
++		return ERR_INVALID_PARAMETER;
++	}
++	_fix_html(html, p_preset, base_name, p_debug, p_flags, shared_objects, file_sizes, capabilities);
+ 	Error err = _write_or_error(html.ptr(), html.size(), p_path);
+ 	if (err != OK) {
+ 		// Message is supplied by the subroutine method.
+diff --git a/platform/web/export/export_plugin.h b/platform/web/export/export_plugin.h
+--- a/platform/web/export/export_plugin.h
++++ b/platform/web/export/export_plugin.h
+@@ -100,9 +100,9 @@
+ 		return splash;
+ 	}
+ 
+-	Error _extract_template(const String &p_template, const String &p_dir, const String &p_name, bool pwa);
++	Error _extract_template(const String &p_template, const String &p_dir, const String &p_name, bool pwa, Dictionary &r_capabilities);
+ 	void _replace_strings(const HashMap<String, String> &p_replaces, Vector<uint8_t> &r_template);
+-	void _fix_html(Vector<uint8_t> &p_html, const Ref<EditorExportPreset> &p_preset, const String &p_name, bool p_debug, BitField<EditorExportPlatform::DebugFlags> p_flags, const Vector<SharedObject> p_shared_objects, const Dictionary &p_file_sizes);
++	void _fix_html(Vector<uint8_t> &p_html, const Ref<EditorExportPreset> &p_preset, const String &p_name, bool p_debug, BitField<EditorExportPlatform::DebugFlags> p_flags, const Vector<SharedObject> p_shared_objects, const Dictionary &p_file_sizes, const Dictionary &p_capabilities);
+ 	Error _add_manifest_icon(const Ref<EditorExportPreset> &p_preset, const String &p_path, const String &p_icon, int p_size, Array &r_arr);
+ 	Error _build_pwa(const Ref<EditorExportPreset> &p_preset, const String p_path, const Vector<SharedObject> &p_shared_objects);
+ 	Error _write_or_error(const uint8_t *p_content, int p_len, String p_path);
+diff --git a/platform/web/godot_js.h b/platform/web/godot_js.h
+--- a/platform/web/godot_js.h
++++ b/platform/web/godot_js.h
+@@ -103,7 +103,7 @@
+ extern int godot_js_display_canvas_is_focused();
+ 
+ // Display window
+-extern void godot_js_display_desired_size_set(int p_width, int p_height);
++extern int godot_js_display_desired_size_set(int p_width, int p_height);
+ extern int godot_js_display_size_update();
+ extern void godot_js_display_window_size_get(int32_t *p_x, int32_t *p_y);
+ extern void godot_js_display_screen_size_get(int32_t *p_x, int32_t *p_y);
+diff --git a/platform/web/js/engine/config.js b/platform/web/js/engine/config.js
+--- a/platform/web/js/engine/config.js
++++ b/platform/web/js/engine/config.js
+@@ -269,6 +269,34 @@
+ 		onPrintError: function (var_args) {
+ 			console.error.apply(console, Array.from(arguments)); // eslint-disable-line no-console
+ 		},
++		/**
++		 * Rendering driver configured for this Web export (e.g. ``'webgpu'`` or ``'opengl3'``).
++		 *
++		 * @ignore
++		 * @export
++		 * @type {?string}
++		 */
++		renderingDriver: null,
++		/** @export @type {string} */
++		renderingMethod: 'mobile',
++		/** @export @type {boolean} */
++		webglFallback: false,
++		/**
++		 * Pre-initialized WebGPU ``GPUDevice`` to hand to the Emscripten module.
++		 *
++		 * @ignore
++		 * @export
++		 * @type {?GPUDevice}
++		 */
++		preinitializedWebGPUDevice: null,
++		/**
++		 * Callback invoked if the WebGPU device is lost after startup.
++		 *
++		 * @ignore
++		 * @export
++		 * @type {?function(string, string)}
++		 */
++		onWebGPUDeviceLost: null,
+ 	};
+ 
+ 	/**
+@@ -315,6 +343,7 @@
+ 			'noExitRuntime': false,
+ 			'dynamicLibraries': [`${loadPath}.side.wasm`].concat(this.gdextensionLibs),
+ 			'emscriptenPoolSize': this.emscriptenPoolSize,
++			...(this.preinitializedWebGPUDevice ? { 'preinitializedWebGPUDevice': this.preinitializedWebGPUDevice } : {}),
+ 			'instantiateWasm': function (imports, onSuccess) {
+ 				function done(result) {
+ 					onSuccess(result['instance'], result['module']);
+diff --git a/platform/web/js/engine/engine.js b/platform/web/js/engine/engine.js
+--- a/platform/web/js/engine/engine.js
++++ b/platform/web/js/engine/engine.js
+@@ -207,10 +207,27 @@
+ 				this.config.args = ['--main-pack', pack].concat(this.config.args);
+ 				// Start and init with execName as loadPath if not inited.
+ 				const me = this;
+-				return Promise.all([
+-					this.init(exe),
+-					this.preloadFile(pack, pack),
+-				]).then(function () {
++				let ready = Promise.resolve();
++				if (me.config.renderingDriver === 'webgpu') {
++					const request = me.config.preinitializedWebGPUDevice
++						? Promise.resolve(me.config.preinitializedWebGPUDevice)
++						: Promise.resolve().then(function () { return Engine.requestWebGPUDevice(undefined, undefined, undefined, undefined, me.config.renderingMethod); });
++					ready = request.then(function (device) {
++						me.config.preinitializedWebGPUDevice = device;
++						me.config.args.unshift('--rendering-driver', 'webgpu', '--rendering-method', me.config.renderingMethod);
++					}, function (error) {
++						// Only switch before creating the canvas context or starting Wasm.
++						if (!me.config.webglFallback || !Features.isWebGLAvailable(2)) {
++							throw error;
++						}
++						console.warn('WebGPU initialization failed, using WebGL 2.', error);
++						me.config.renderingDriver = 'opengl3';
++						me.config.args.unshift('--rendering-driver', 'opengl3', '--rendering-method', 'gl_compatibility');
++					});
++				}
++				return ready.then(function () {
++					return Promise.all([me.init(exe), me.preloadFile(pack, pack)]);
++				}).then(function () {
+ 					return me.start.apply(me);
+ 				});
+ 			},
+@@ -293,12 +310,175 @@
+ 		return new Engine(initConfig);
+ 	}
+ 
++	/**
++	 * Request a WebGPU adapter and device configured for Godot's RenderingDevice driver.
++	 *
++	 * @param {!GPURequestAdapterOptions=} adapterOptions Optional adapter options.
++	 * @param {!GPUDeviceDescriptor=} deviceDescriptor Optional device descriptor.
++	 * @param {string=} fallbackPolicy Optional fallback policy (``'allow_mobile'``, ``'strict_forward_plus'``, ``'webgl_redirect'``).
++	 * @param {string=} bindingProfile Optional binding profile (``'auto'``, ``'high'``, ``'compact'``).
++	 * @param {string=} renderingMethod Godot renderer whose pipelines have to fit.
++	 * @returns {!Promise<!GPUDevice>} A promise resolving to the GPU device.
++	 * @function Engine.requestWebGPUDevice
++	 */
++	Engine.requestWebGPUDevice = function (adapterOptions, deviceDescriptor, fallbackPolicy, bindingProfile, renderingMethod) {
++		if (typeof navigator === 'undefined' || !navigator.gpu) {
++			return Promise.reject(new Error(
++				'WebGPU is not supported in this browser.\n'
++				+ 'Try using a recent version of Chrome, Edge, Firefox, or Safari 26+.'
++			));
++		}
++		let forcedProfile = (bindingProfile === 'compact') ? 'compact' : '';
++		try {
++			if (typeof window !== 'undefined' && window.location && window.location.search) {
++				const queryProfile = new URLSearchParams(window.location.search).get('webgpu_profile') || '';
++				if (queryProfile) {
++					forcedProfile = queryProfile;
++				}
++			}
++		} catch (e) { /* Ignore malformed query */ }
++		return navigator.gpu.requestAdapter(adapterOptions || {
++			powerPreference: 'high-performance',
++		}).then(function (adapter) {
++			if (!adapter) {
++				return Promise.reject(new Error(
++					'WebGPU adapter not found. Your GPU or browser configuration may not support WebGPU.'
++				));
++			}
++			const adapterLimits = adapter.limits || {};
++			const effectiveMaxTextures = forcedProfile === 'compact'
++				? 16
++				: (adapterLimits['maxSampledTexturesPerShaderStage'] || 16);
++			const effectiveMaxStorageBuffers = forcedProfile === 'compact'
++				? 8
++				: (adapterLimits['maxStorageBuffersPerShaderStage'] || 8);
++			// Check the layouts created at startup, before committing the canvas.
++			// Mobile binds nine fragment buffers. Forward+ creates the VoxelGI
++			// compute layout even in projects that never enable the effect.
++			const storageTextures = forcedProfile === 'compact' ? 4 : adapterLimits['maxStorageTexturesPerShaderStage'];
++			if (renderingMethod === 'mobile' && effectiveMaxStorageBuffers < 9) {
++				throw new Error('WebGPU Mobile requires 9 storage buffers per shader stage.');
++			}
++			if (renderingMethod === 'forward_plus' && storageTextures < 5) {
++				throw new Error('WebGPU Forward+ requires 5 storage textures per shader stage.');
++			}
++			const profile = (effectiveMaxTextures >= 48 && effectiveMaxStorageBuffers >= 10) ? 'high' : 'compact';
++
++			if (fallbackPolicy === 'strict_forward_plus' && (effectiveMaxTextures < 48 || effectiveMaxStorageBuffers < 10)) {
++				return Promise.reject(new Error(
++					'Forward+ WebGPU requires at least 48 sampled textures and 10 storage buffers per shader stage, '
++					+ `but this device provides ${effectiveMaxTextures} textures and ${effectiveMaxStorageBuffers} storage buffers (profile=${profile}).`
++				));
++			}
++
++			const desc = /** @type {!GPUDeviceDescriptor} */ (deviceDescriptor || {
++				requiredFeatures: [],
++			});
++			const optionalFeatures = [
++				'timestamp-query',
++				'readonly-and-readwrite-storage-textures',
++				'texture-formats-tier1',
++				'texture-formats-tier2',
++				'float32-filterable',
++				'float32-blendable',
++				'rg11b10ufloat-renderable',
++				'clip-distances',
++				'dual-source-blending',
++				'depth32float-stencil8',
++				'subgroups',
++				'texture-compression-bc',
++				'texture-compression-etc2',
++				'texture-compression-astc',
++				'multi-draw-indirect',
++				'depth-clip-control',
++			];
++			for (let i = 0; i < optionalFeatures.length; i++) {
++				if (adapter.features.has(optionalFeatures[i])) {
++					desc.requiredFeatures = (desc.requiredFeatures || []).concat([optionalFeatures[i]]);
++				}
++			}
++			desc.requiredLimits = desc.requiredLimits || {};
++			if (forcedProfile === 'compact') {
++				desc.requiredLimits['maxSampledTexturesPerShaderStage'] = 16;
++				desc.requiredLimits['maxStorageBuffersPerShaderStage'] = 8;
++				desc.requiredLimits['maxStorageTexturesPerShaderStage'] = 4;
++				desc.requiredLimits['maxComputeInvocationsPerWorkgroup'] = 256;
++				const compactPassthroughLimits = [
++					'maxStorageBufferBindingSize',
++					'maxBufferSize',
++					'maxUniformBufferBindingSize',
++					'maxTextureDimension1D',
++					'maxTextureDimension2D',
++					'maxTextureDimension3D',
++					'maxTextureArrayLayers',
++					'maxColorAttachmentBytesPerSample',
++				];
++				for (let li = 0; li < compactPassthroughLimits.length; li++) {
++					const key = compactPassthroughLimits[li];
++					if (adapterLimits[key] !== undefined && desc.requiredLimits[key] === undefined) {
++						desc.requiredLimits[key] = adapterLimits[key];
++					}
++				}
++			} else {
++				const limitsToRequest = [
++					'maxStorageBuffersPerShaderStage',
++					'maxStorageBufferBindingSize',
++					'maxBufferSize',
++					'maxUniformBufferBindingSize',
++					'maxUniformBuffersPerShaderStage',
++					'maxSampledTexturesPerShaderStage',
++					'maxSamplersPerShaderStage',
++					'maxColorAttachments',
++					'maxBindGroups',
++					'maxStorageTexturesPerShaderStage',
++					'maxComputeInvocationsPerWorkgroup',
++					'maxComputeWorkgroupSizeX',
++					'maxComputeWorkgroupSizeY',
++					'maxComputeWorkgroupSizeZ',
++					'maxComputeWorkgroupStorageSize',
++					'maxInterStageShaderVariables',
++					'maxInterStageShaderComponents',
++					'maxTextureDimension1D',
++					'maxTextureDimension2D',
++					'maxTextureDimension3D',
++					'maxTextureArrayLayers',
++					'maxColorAttachmentBytesPerSample',
++				];
++				for (let li = 0; li < limitsToRequest.length; li++) {
++					const key = limitsToRequest[li];
++					if (adapterLimits[key] !== undefined && desc.requiredLimits[key] === undefined) {
++						desc.requiredLimits[key] = adapterLimits[key];
++					}
++				}
++			}
++			return adapter.requestDevice(desc).then(function (device) {
++				console.log(`[Godot] WebGPU device negotiated (profile=${profile}, maxSampledTexturesPerShaderStage=${device.limits['maxSampledTexturesPerShaderStage']}, maxStorageBuffersPerShaderStage=${device.limits['maxStorageBuffersPerShaderStage']}, maxStorageTexturesPerShaderStage=${device.limits['maxStorageTexturesPerShaderStage']})`); // eslint-disable-line no-console
++				device.lost.then(function (info) {
++					const reason = info.reason || 'unknown';
++					const msg = info.message || '';
++					console.error(`[Godot] WebGPU device lost (reason: ${reason}): ${msg}`); // eslint-disable-line no-console
++					window['GODOT_WEBGPU_DEVICE_LOST'] = true;
++				});
++				device.addEventListener('uncapturederror', function (event) {
++					const errorEvent = /** @type {!GPUUncapturedErrorEvent} */ (event);
++					const err = errorEvent.error;
++					const kind = (err && err.constructor && err.constructor.name) || 'UnknownError';
++					const msg = (err && err.message) ? err.message : String(err);
++					console.error(`[Godot] WebGPU uncaptured error: ${kind}: ${msg}`); // eslint-disable-line no-console
++				});
++				return device;
++			});
++		});
++	};
++
+ 	// Closure compiler exported static methods.
+ 	SafeEngine['load'] = Engine.load;
+ 	SafeEngine['unload'] = Engine.unload;
++	SafeEngine['requestWebGPUDevice'] = Engine.requestWebGPUDevice;
+ 
+ 	// Feature-detection utilities.
+ 	SafeEngine['isWebGLAvailable'] = Features.isWebGLAvailable;
++	SafeEngine['isWebGPUAvailable'] = Features.isWebGPUAvailable;
+ 	SafeEngine['isFetchAvailable'] = Features.isFetchAvailable;
+ 	SafeEngine['isSecureContext'] = Features.isSecureContext;
+ 	SafeEngine['isCrossOriginIsolated'] = Features.isCrossOriginIsolated;
+diff --git a/platform/web/js/engine/features.js b/platform/web/js/engine/features.js
+--- a/platform/web/js/engine/features.js
++++ b/platform/web/js/engine/features.js
+@@ -69,28 +69,47 @@
+ 	},
+ 
+ 	/**
++	 * Check whether WebGPU is available in this browser.
++	 *
++	 * @returns {boolean} If WebGPU is available.
++	 * @function Engine.isWebGPUAvailable
++	 */
++	isWebGPUAvailable: function () {
++		return typeof navigator !== 'undefined' && 'gpu' in navigator && !!navigator.gpu;
++	},
++
++	/**
+ 	 * Return an array of missing required features (as string).
+ 	 *
+ 	 * @returns {!Array<string>} A list of human-readable missing features.
+ 	 * @function Engine.getMissingFeatures
+-	 * @param {{threads: (boolean|undefined)}=} supportedFeatures
++	 * @param {{threads: (boolean|undefined), webgl: (boolean|undefined), webgpu: (boolean|undefined)}=} supportedFeatures
+ 	 */
+ 	getMissingFeatures: function (supportedFeatures = {}) {
+ 		const {
+ 			// Quotes are needed for the Closure compiler.
+ 			'threads': supportsThreads = true,
++			'webgl': requiresWebGL = true,
++			'webgpu': requiresWebGPU = false,
+ 		} = supportedFeatures;
+ 
+ 		const missing = [];
+-		if (!Features.isWebGLAvailable(2)) {
++		if (requiresWebGL && !Features.isWebGLAvailable(2)) {
+ 			missing.push('WebGL2 - Check web browser configuration and hardware support');
++		}
++		if (requiresWebGPU) {
++			if (!Features.isSecureContext()) {
++				missing.push('Secure Context - WebGPU requires HTTPS or localhost');
++			} else if (!Features.isWebGPUAvailable()) {
++				missing.push('WebGPU - Check web browser version, configuration, and GPU support');
++			}
+ 		}
+ 		if (!Features.isFetchAvailable()) {
+ 			missing.push('Fetch - Check web browser version');
+ 		}
+ 
+ 		if (supportsThreads) {
+-			if (!Features.isSecureContext()) {
++			if (!requiresWebGPU && !Features.isSecureContext()) {
+ 				missing.push('Secure Context - Check web server configuration (use HTTPS)');
+ 			}
+ 			if (!Features.isCrossOriginIsolated()) {
+diff --git a/platform/web/js/libs/library_godot_display.js b/platform/web/js/libs/library_godot_display.js
+--- a/platform/web/js/libs/library_godot_display.js
++++ b/platform/web/js/libs/library_godot_display.js
+@@ -490,10 +490,17 @@
+ 	},
+ 
+ 	godot_js_display_desired_size_set__proxy: 'sync',
+-	godot_js_display_desired_size_set__sig: 'vii',
++	godot_js_display_desired_size_set__sig: 'iii',
+ 	godot_js_display_desired_size_set: function (width, height) {
++		if (GodotConfig.canvas_resize_policy === 0) {
++			return 0;
++		}
+ 		GodotDisplayScreen.desired_size = [width, height];
+-		GodotDisplayScreen.updateSize();
++		const updated = GodotDisplayScreen.updateSize();
++		if (updated) {
++			GodotDisplayVK.updateSize();
++		}
++		return updated;
+ 	},
+ 
+ 	godot_js_display_size_update__proxy: 'sync',
+diff --git a/platform/windows/detect.py b/platform/windows/detect.py
+--- a/platform/windows/detect.py
++++ b/platform/windows/detect.py
+@@ -271,7 +271,7 @@
+     return {
+         "arch": arch,
+         "d3d12": True,
+-        "supported": ["d3d12", "dcomp", "library", "mono", "xaudio2"],
++        "supported": ["d3d12", "dcomp", "library", "mono", "webgpu", "xaudio2"],
+     }
+ 
+ 
+@@ -973,6 +973,9 @@
+     supported_arches = ["x86_32", "x86_64", "arm32", "arm64"]
+     validate_arch(env["arch"], get_name(), supported_arches)
+ 
++    if env["webgpu"] and env.editor_build:
++        env.AppendUnique(CPPDEFINES=["WEBGPU_SHADER_BAKER_ENABLED"])
++
+     # At this point the env has been set up with basic tools/compilers.
+     env.Prepend(CPPPATH=["#platform/windows"])
+ 

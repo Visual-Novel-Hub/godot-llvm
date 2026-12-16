@@ -1,0 +1,220 @@
+diff --git a/servers/rendering/renderer_rd/effects/ss_effects.cpp b/servers/rendering/renderer_rd/effects/ss_effects.cpp
+--- a/servers/rendering/renderer_rd/effects/ss_effects.cpp
++++ b/servers/rendering/renderer_rd/effects/ss_effects.cpp
+@@ -1173,6 +1173,13 @@
+ 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+ 	ERR_FAIL_NULL(material_storage);
+ 
++	// Keep the project settings intact for smaller views and explicit quality
++	// overrides. Both Medium and Low gather all four deinterleaved slices.
++	const bool use_fast_path = p_render_buffers->use_webgpu_large_view_profile() &&
++			ssao_quality == RSE::ENV_SSAO_QUALITY_MEDIUM && ssao_half_size && ssao_blur_passes == 2;
++	const RSE::EnvironmentSSAOQuality quality = use_fast_path ? RSE::ENV_SSAO_QUALITY_LOW : ssao_quality;
++	const int blur_passes = use_fast_path || quality == RSE::ENV_SSAO_QUALITY_VERY_LOW ? 1 : ssao_blur_passes;
++
+ 	// Obtain our (cached) buffer slices for the view we are rendering.
+ 	RID ao_deinterleaved = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_DEINTERLEAVED, p_view * 4, 0, 4, 1);
+ 	RID ao_pong = p_render_buffers->get_texture_slice(RB_SCOPE_SSAO, RB_DEINTERLEAVED_PONG, p_view * 4, 0, 4, 1);
+@@ -1220,10 +1227,10 @@
+ 
+ 		ssao.gather_push_constant.radius = p_settings.radius;
+ 		float radius_near_limit = (p_settings.radius * 1.2f);
+-		if (ssao_quality <= RSE::ENV_SSAO_QUALITY_LOW) {
++		if (quality <= RSE::ENV_SSAO_QUALITY_LOW) {
+ 			radius_near_limit *= 1.50f;
+ 
+-			if (ssao_quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) {
++			if (quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) {
+ 				ssao.gather_push_constant.radius *= 0.8f;
+ 			}
+ 		}
+@@ -1241,7 +1248,7 @@
+ 		ssao.gather_push_constant.adaptive_sample_limit = ssao_adaptive_target;
+ 
+ 		ssao.gather_push_constant.detail_intensity = p_settings.detail;
+-		ssao.gather_push_constant.quality = MAX(0, ssao_quality - 1);
++		ssao.gather_push_constant.quality = MAX(0, quality - 1);
+ 		ssao.gather_push_constant.size_multiplier = ssao_half_size ? 2 : 1;
+ 
+ 		// We are using our uniform cache so our uniform sets are automatically freed when our textures are freed.
+@@ -1292,7 +1299,7 @@
+ 			importance_map_uniform_set = uniform_set_cache->get_cache(shader_adaptive, 1, u_pong, u_importance_map, u_load_counter);
+ 		}
+ 
+-		if (ssao_quality == RSE::ENV_SSAO_QUALITY_ULTRA) {
++		if (quality == RSE::ENV_SSAO_QUALITY_ULTRA) {
+ 			RD::get_singleton()->draw_command_begin_label("Generate Importance Map");
+ 			ssao.importance_map_push_constant.half_screen_pixel_size[0] = 1.0 / p_ssao_buffers.buffer_width;
+ 			ssao.importance_map_push_constant.half_screen_pixel_size[1] = 1.0 / p_ssao_buffers.buffer_height;
+@@ -1363,13 +1370,11 @@
+ 		ssao.blur_push_constant.half_screen_pixel_size[0] = 1.0 / p_ssao_buffers.buffer_width;
+ 		ssao.blur_push_constant.half_screen_pixel_size[1] = 1.0 / p_ssao_buffers.buffer_height;
+ 
+-		int blur_passes = ssao_quality > RSE::ENV_SSAO_QUALITY_VERY_LOW ? ssao_blur_passes : 1;
+-
+ 		shader = ssao.blur_shader.version_get_shader(ssao.blur_shader_version, 0);
+ 
+ 		for (int pass = 0; pass < blur_passes; pass++) {
+ 			int blur_pipeline = SSAO_BLUR_PASS;
+-			if (ssao_quality > RSE::ENV_SSAO_QUALITY_VERY_LOW) {
++			if (quality > RSE::ENV_SSAO_QUALITY_VERY_LOW) {
+ 				if (pass < blur_passes - 2) {
+ 					blur_pipeline = SSAO_BLUR_PASS_WIDE;
+ 				} else {
+@@ -1378,14 +1383,14 @@
+ 			}
+ 
+ 			for (int i = 0; i < 4; i++) {
+-				if ((ssao_quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) && ((i == 1) || (i == 2))) {
++				if ((quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) && ((i == 1) || (i == 2))) {
+ 					continue;
+ 				}
+ 
+ 				RID blur_shader = ssao.blur_shader.version_get_shader(ssao.blur_shader_version, blur_pipeline - SSAO_BLUR_PASS);
+ 				RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssao.pipelines[blur_pipeline].get_rid());
+ 				if (pass % 2 == 0) {
+-					if (ssao_quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) {
++					if (quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) {
+ 						RD::Uniform u_ao_slices_with_sampler(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, ao_deinterleaved_slices[i] }));
+ 						RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(blur_shader, 0, u_ao_slices_with_sampler), 0);
+ 					} else {
+@@ -1396,7 +1401,7 @@
+ 					RD::Uniform u_ao_pong_slices(RD::UNIFORM_TYPE_IMAGE, 0, Vector<RID>({ ao_pong_slices[i] }));
+ 					RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(blur_shader, 1, u_ao_pong_slices), 1);
+ 				} else {
+-					if (ssao_quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) {
++					if (quality == RSE::ENV_SSAO_QUALITY_VERY_LOW) {
+ 						RD::Uniform u_ao_pong_slices_with_sampler(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, ao_pong_slices[i] }));
+ 						RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(blur_shader, 0, u_ao_pong_slices_with_sampler), 0);
+ 					} else {
+@@ -1430,9 +1435,9 @@
+ 		shader = ssao.interleave_shader.version_get_shader(ssao.interleave_shader_version, 0);
+ 
+ 		int interleave_pipeline = SSAO_INTERLEAVE_HALF;
+-		if (ssao_quality == RSE::ENV_SSAO_QUALITY_LOW) {
++		if (quality == RSE::ENV_SSAO_QUALITY_LOW) {
+ 			interleave_pipeline = SSAO_INTERLEAVE;
+-		} else if (ssao_quality >= RSE::ENV_SSAO_QUALITY_MEDIUM) {
++		} else if (quality >= RSE::ENV_SSAO_QUALITY_MEDIUM) {
+ 			interleave_pipeline = SSAO_INTERLEAVE_SMART;
+ 		}
+ 
+@@ -1442,7 +1447,7 @@
+ 		RD::Uniform u_upscale_buffer(RD::UNIFORM_TYPE_IMAGE, 0, Vector<RID>({ ao_final }));
+ 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(interleave_shader, 0, u_upscale_buffer), 0);
+ 
+-		if (ssao_quality > RSE::ENV_SSAO_QUALITY_VERY_LOW && ssao_blur_passes % 2 == 0) {
++		if (quality > RSE::ENV_SSAO_QUALITY_VERY_LOW && blur_passes % 2 == 0) {
+ 			RD::Uniform u_ao(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, ao_deinterleaved }));
+ 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(interleave_shader, 1, u_ao), 1);
+ 		} else {
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -610,7 +610,7 @@
+ 	if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+ 		RENDER_TIMESTAMP("Glow");
+ 
+-		rb->allocate_blur_textures();
++		rb->allocate_blur_textures(can_use_storage && rb->use_webgpu_large_view_profile());
+ 
+ 		int mipmaps = int(rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps);
+ 		Vector<float> glow_levels = environment_get_glow_levels(p_render_data->environment);
+@@ -729,7 +729,7 @@
+ 			Size2i msize = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0);
+ 			tonemap.glow_texture_size.x = msize.width;
+ 			tonemap.glow_texture_size.y = msize.height;
+-			tonemap.glow_use_bicubic_upscale = glow_bicubic_upscale;
++			tonemap.glow_use_bicubic_upscale = glow_bicubic_upscale && !rb->use_webgpu_large_view_profile();
+ 
+ 			if (can_use_storage) {
+ 				tonemap.glow_texture = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1);
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -31,6 +31,7 @@
+ #include "render_scene_buffers_rd.h"
+ #include "render_scene_buffers_rd.compat.inc"
+ 
++#include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+ #include "servers/rendering/rendering_device_binds.h"
+@@ -160,6 +161,11 @@
+ 
+ 	target_size = p_config->get_target_size();
+ 	internal_size = p_config->get_internal_size();
++#ifdef WEBGPU_ENABLED
++	// Use the actual 3D workload, not the canvas size. Re-evaluate on resize.
++	webgpu_large_view = int64_t(internal_size.x) * internal_size.y >= 6000000 && RD::get_singleton()->get_device_api_name() == "WebGPU" &&
++			bool(GLOBAL_GET("rendering/driver/webgpu/automatic_quality"));
++#endif
+ 	view_count = p_config->get_view_count();
+ 
+ 	scaling_3d_mode = p_config->get_scaling_3d_mode();
+@@ -218,6 +224,7 @@
+ 
+ 	target_size = p_reflection_size;
+ 	internal_size = p_reflection_size;
++	webgpu_large_view = false;
+ 	render_target = RID();
+ 	scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
+ 	fsr_sharpness = 0.0;
+@@ -511,8 +518,10 @@
+ }
+ 
+ // Allocate shared buffers
+-void RenderSceneBuffersRD::allocate_blur_textures() {
+-	if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
++void RenderSceneBuffersRD::allocate_blur_textures(bool p_half_only) {
++	// Compute glow starts at half resolution. Screen reads and depth of field
++	// can still request the full chain later, reusing the cached half chain.
++	if (has_texture(RB_SCOPE_BUFFERS, p_half_only ? RB_TEX_BLUR_1 : RB_TEX_BLUR_0)) {
+ 		// already allocated...
+ 		return;
+ 	}
+@@ -532,7 +541,9 @@
+ 		usage_bits += RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+ 	}
+ 
+-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, mipmaps_required);
++	if (!p_half_only || !can_be_storage) {
++		create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, mipmaps_required);
++	}
+ 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
+ 
+ 	// TODO redo this:
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h
+@@ -68,6 +68,7 @@
+ 
+ private:
+ 	bool can_be_storage = true;
++	bool webgpu_large_view = false;
+ 	bool force_hdr = false;
+ 	uint32_t max_cluster_elements = 512;
+ 	RD::DataFormat preferred_data_format = RD::DATA_FORMAT_MAX;
+@@ -228,7 +229,8 @@
+ 	void clear_context(const StringName &p_context);
+ 
+ 	// Allocate shared buffers
+-	void allocate_blur_textures();
++	bool use_webgpu_large_view_profile() const { return webgpu_large_view; }
++	void allocate_blur_textures(bool p_half_only = false);
+ 
+ 	// Custom data
+ 	bool has_custom_data(const StringName &p_name);
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -3734,6 +3734,9 @@
+ 	GLOBAL_DEF("rendering/shading/overrides/force_lambert_over_burley", false);
+ 	GLOBAL_DEF("rendering/shading/overrides/force_lambert_over_burley.mobile", true);
+ 
++#if defined(WEBGPU_ENABLED) || defined(WEBGPU_SHADER_BAKER_ENABLED)
++	GLOBAL_DEF_RST("rendering/driver/webgpu/automatic_quality", true);
++#endif
+ 	GLOBAL_DEF_RST("rendering/driver/depth_prepass/enable", true);
+ 	GLOBAL_DEF_RST("rendering/driver/depth_prepass/disable_for_vendors", "PowerVR,Mali,Adreno,Apple");
+ 

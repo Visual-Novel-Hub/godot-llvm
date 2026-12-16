@@ -1,0 +1,27 @@
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -217,6 +217,7 @@
+ 		new_capacity *= 2;
+ 	}
+ 
++	const bool had_draw_set = skeleton_atlas_uniform_set_3d.is_valid();
+ 	if (skeleton_atlas_buffer.is_valid()) {
+ 		RD::get_singleton()->free_rid(skeleton_atlas_buffer);
+ 	}
+@@ -225,6 +226,15 @@
+ 	skeleton_atlas_data.resize(new_capacity);
+ 	skeleton_atlas_uniform_set = RID(); // Invalidate.
+ 	skeleton_atlas_uniform_set_3d = RID(); // Invalidate draw-time set too.
++	// Geometry instances cache the draw set, which was freed with the old buffer.
++	if (had_draw_set) {
++		for (const RID &rid : skeleton_owner.get_owned_list()) {
++			Skeleton *sk = skeleton_owner.get_or_null(rid);
++			if (sk && sk->atlas_alloc_size > 0) {
++				sk->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_SKELETON_DATA);
++			}
++		}
++	}
+ 	_skeleton_atlas_rebuild_uniform_set(); // Rebuild immediately so it's always available.
+ 
+ 	// The old GPU buffer's contents are gone. Re-upload everything already

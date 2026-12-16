@@ -1,0 +1,215 @@
+diff --git a/drivers/webgpu/rendering_device_driver_webgpu.cpp b/drivers/webgpu/rendering_device_driver_webgpu.cpp
+--- a/drivers/webgpu/rendering_device_driver_webgpu.cpp
++++ b/drivers/webgpu/rendering_device_driver_webgpu.cpp
+@@ -35,6 +35,7 @@
+ #include "core/os/os.h"
+ #include "core/templates/hash_map.h"
+ #include "core/templates/hashfuncs.h"
++#include "core/templates/safe_refcount.h"
+ #include "drivers/webgpu/pixel_formats_webgpu.h"
+ #include "drivers/webgpu/rendering_context_driver_webgpu.h"
+ #include "drivers/webgpu/rendering_shader_container_webgpu.h"
+@@ -78,22 +79,42 @@
+ // Forward declaration for timestamp readback callback (defined below command_timestamp_query_pool_reset).
+ static void _timestamp_readback_callback(WGPUMapAsyncStatus p_status, WGPUStringView p_message, void *p_userdata1, void *p_userdata2);
+ 
+-// Fence work-done callback: fires when wgpuQueueSubmit work completes on GPU.
+-static void _fence_work_done_callback(WGPUQueueWorkDoneStatus p_status, WGPUStringView p_message, void *p_userdata1, void *p_userdata2) {
+-	WGFence *fence = (WGFence *)p_userdata1;
+-	if (!fence) {
+-		return;
+-	}
+-
+-	fence->work_done_pending = false;
+-
+-	// Fence was freed while this callback was in flight — clean up.
+-	if (fence->freed) {
+-		memdelete(fence);
+-		return;
+-	}
+-
+-	fence->signaled = true;
++// One canvas and one browser main loop per Wasm instance. Count presentations,
++// not transfer submissions. The callback can outlive a reused fence or driver.
++static SafeNumeric<uint32_t> submitted_presentations;
++static SafeNumeric<uint32_t> completed_presentations;
++
++bool RenderingDeviceDriverWebGPU::is_frame_queue_full() {
++	// Browser notifications can arrive in batches. A fixed five-slot limit
++	// starves fast views when a batch takes longer than five frames to arrive.
++	// Budget about 32 ms of completed work, bounded even if callbacks stall.
++	constexpr uint32_t min_frames = 5;
++	constexpr uint32_t max_frames = 24;
++	constexpr uint64_t budget_usec = 32000;
++	constexpr uint64_t sample_usec = 250000;
++	static uint32_t limit = min_frames;
++	static uint32_t previous_completed = 0;
++	static uint64_t previous_time = 0;
++
++	const uint32_t completed = completed_presentations.get();
++	const uint32_t pending = submitted_presentations.get() - completed;
++	if (pending < min_frames && completed == previous_completed) {
++		return false;
++	}
++	const uint64_t now = OS::get_singleton()->get_ticks_usec();
++	const uint64_t elapsed = now - previous_time;
++	if (elapsed >= sample_usec) {
++		const uint32_t count = completed - previous_completed;
++		limit = CLAMP(uint32_t(count * budget_usec / elapsed), min_frames, max_frames);
++		previous_completed = completed;
++		previous_time = now;
++	}
++	return pending >= limit;
++}
++
++static void _presentation_done_callback(WGPUQueueWorkDoneStatus p_status, WGPUStringView p_message, void *p_userdata1, void *p_userdata2) {
++	// Release the slot on validation failure and device loss as well.
++	completed_presentations.increment();
+ }
+ 
+ // Submit-to-done latency sample (WGSubmitLatency): pairs with the oldest outstanding submit.
+@@ -3944,43 +3965,20 @@
+ 	WGFence *fence = (WGFence *)(p_fence.id);
+ 	ERR_FAIL_NULL_V(fence, ERR_INVALID_PARAMETER);
+ 
+-	// In the browser's single-threaded model, GPU work submitted via
+-	// wgpuQueueSubmit completes asynchronously.  The emdawnwebgpu
+-	// implementation resolves AllowSpontaneous callbacks during
+-	// wgpuInstanceProcessEvents.  Poll the instance to allow the
+-	// work-done callback (registered in command_queue_execute_and_present)
+-	// to fire and set fence->signaled = true.
++	// Blocking here would prevent the browser from delivering completions.
++	// Queue operations are ordered. Readbacks wait for their own map callbacks.
+ 	WGPUInstance inst = context_driver ? context_driver->get_instance() : nullptr;
+ 	if (inst) {
+ 		wgpuInstanceProcessEvents(inst);
+ 	}
+-
+-	// On single-threaded WASM, the callback may not fire until the next
+-	// browser event loop tick. Between frames the GPU typically completes
+-	// the previous frame's work, so the callback fires during processEvents
+-	// above. If it hasn't fired yet, we force-signal to avoid deadlock —
+-	// the engine calls fence_wait at frame start for the *previous* frame's
+-	// fence, so the GPU has had a full frame duration to finish.
+-	if (!fence->signaled) {
+-		fence->signaled = true;
+-	}
+ 	return OK;
+ }
+ 
+ void RenderingDeviceDriverWebGPU::fence_free(FenceID p_fence) {
+-	WGFence *fence = (WGFence *)(p_fence.id);
+-	if (!fence) {
+-		return;
+-	}
+-
+-	// If an async work-done callback is in flight, mark freed and let
+-	// the callback handle deletion (use-after-free prevention).
+-	if (fence->work_done_pending) {
+-		fence->freed = true;
+-		return;
+-	}
+-
+-	memdelete(fence);
++	WGFence *fence = (WGFence *)p_fence.id;
++	if (fence) {
++		memdelete(fence);
++	}
+ }
+ 
+ // =============================================================================
+@@ -4073,19 +4071,12 @@
+ 		wgpuQueueOnSubmittedWorkDone(queue, latency_cb);
+ 	}
+ 
+-	// Signal fence when GPU work completes via async callback.
+-	if (p_cmd_fence) {
+-		WGFence *fence = (WGFence *)(p_cmd_fence.id);
+-		if (fence) {
+-			fence->signaled = false;
+-			fence->work_done_pending = true;
+-			WGPUQueueWorkDoneCallbackInfo cb = {};
+-			cb.mode = WGPUCallbackMode_AllowSpontaneous;
+-			cb.callback = _fence_work_done_callback;
+-			cb.userdata1 = fence;
+-			cb.userdata2 = nullptr;
+-			wgpuQueueOnSubmittedWorkDone(queue, cb);
+-		}
++	if (p_swap_chains.size() > 0) {
++		submitted_presentations.increment();
++		WGPUQueueWorkDoneCallbackInfo cb = {};
++		cb.mode = WGPUCallbackMode_AllowSpontaneous;
++		cb.callback = _presentation_done_callback;
++		wgpuQueueOnSubmittedWorkDone(queue, cb);
+ 	}
+ 
+ 	// Present swap chains.
+diff --git a/drivers/webgpu/rendering_device_driver_webgpu.h b/drivers/webgpu/rendering_device_driver_webgpu.h
+--- a/drivers/webgpu/rendering_device_driver_webgpu.h
++++ b/drivers/webgpu/rendering_device_driver_webgpu.h
+@@ -399,6 +399,9 @@
+ 
+ 	/// Initialize the WebGPU driver: import the device from JS, create push
+ 	/// constant ring buffer, bind group layouts, fallback textures, and samplers.
++	// Called by the Web main loop before starting another iteration.
++	static bool is_frame_queue_full();
++
+ 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override final;
+ 
+ 	// -----------------------------------------------------------------------
+diff --git a/drivers/webgpu/webgpu_objects.h b/drivers/webgpu/webgpu_objects.h
+--- a/drivers/webgpu/webgpu_objects.h
++++ b/drivers/webgpu/webgpu_objects.h
+@@ -634,18 +634,11 @@
+ // Fence
+ // =============================================================================
+ 
+-struct WGFence {
+-	bool signaled = false;
+-	uint64_t submission_id = 0;
+-	bool work_done_pending = false; // True while wgpuQueueOnSubmittedWorkDone callback is in flight.
+-	bool freed = false; // Freed while callback pending; callback will delete.
+-};
+-
+-// Submit-to-done latency of the frame submissions (RDD::get_submit_to_done_latency_usec()). Its own work-done
+-// callback per submit rather than the frame fence's: a fence is resubmitted while its previous callback can still be
+-// pending (fence_wait() force-signals), which would pair a callback with the wrong submit time. Work-done callbacks
+-// resolve in submission order, so a FIFO of submit times pairs them. Owned by the driver; when the driver goes away
+-// with callbacks in flight it is orphaned and the last callback deletes it (the fence pattern).
++// Single ordered queue. Callbacks for presented frames never retain a fence.
++struct WGFence {};
++
++// Optional submit-to-done latency samples for dynamic resolution. The oldest
++// outstanding sample is consumed first. The last callback deletes an orphan.
+ struct WGSubmitLatency {
+ 	static constexpr uint32_t RING = 64;
+ 	uint64_t submit_usec[RING] = {};
+diff --git a/platform/web/web_main.cpp b/platform/web/web_main.cpp
+--- a/platform/web/web_main.cpp
++++ b/platform/web/web_main.cpp
+@@ -39,6 +39,10 @@
+ #include "core/profiling/profiling.h"
+ #include "main/main.h"
+ 
++#ifdef WEBGPU_ENABLED
++#include "drivers/webgpu/rendering_device_driver_webgpu.h"
++#endif
++
+ #ifdef TOOLS_ENABLED
+ #include "core/io/file_access.h"
+ #include "editor/editor_debugger_server_messageport.h"
+@@ -79,6 +83,14 @@
+ }
+ 
+ void main_loop_callback() {
++#ifdef WEBGPU_ENABLED
++	// Yield to the browser. Emscripten schedules another animation frame.
++	// Do this before consuming a resize or advancing the frame deadline.
++	if (RenderingDeviceDriverWebGPU::is_frame_queue_full()) {
++		return;
++	}
++#endif
++
+ #ifndef PROXY_TO_PTHREAD_ENABLED
+ 	uint64_t current_ticks = os->get_ticks_usec();
+ #endif

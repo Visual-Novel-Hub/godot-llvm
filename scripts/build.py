@@ -12,9 +12,11 @@ import venv
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target"
 GODOT = ROOT / "vendor/godot-4.8-stable.tar.gz"
+WEBGPU = ROOT / "vendor/godot-webgpu-aea82c7.tar.gz"
+WEBGPU_SHA256 = "96d3ab1b139db6ea112cc49edd328704525f1f4ba7eb41fa3fbb8339d7f4117b"
 SCONS = ROOT / "vendor/scons-4.11.1-py3-none-any.whl"
 PATCHES = sorted((ROOT / "patches").glob("*.patch"))
-STAMP = hashlib.sha256(b"".join(p.read_bytes() for p in PATCHES)).hexdigest()[:12]
+STAMP = hashlib.sha256(bytes.fromhex(WEBGPU_SHA256) + b"".join(p.read_bytes() for p in PATCHES)).hexdigest()[:12]
 ENGINE = OUT / f"godot-4.8-{STAMP}"
 BIN = OUT / "venv" / ("Scripts" if os.name == "nt" else "bin")
 
@@ -29,10 +31,13 @@ def prepare():
     OUT.mkdir(exist_ok=True)
     if not ENGINE.exists():
         checked(GODOT, "74132e9628bb6ca0875109f10db5ac919b7e458b35d532f09e26a3194146021d")
+        checked(WEBGPU, WEBGPU_SHA256)
         with tempfile.TemporaryDirectory(dir=OUT) as stage:
             with tarfile.open(GODOT) as archive:
                 archive.extractall(stage, filter="data")
             src = Path(stage) / "godot-4.8-stable"
+            with tarfile.open(WEBGPU) as archive:
+                archive.extractall(src, filter="data")
             for patch in PATCHES:
                 subprocess.run(["patch", "-p1", "-i", patch], cwd=src, check=True)
             src.rename(ENGINE)
@@ -47,6 +52,12 @@ def prepare():
 def build(*args):
     subprocess.run([BIN / "scons", f"custom_modules={ROOT / 'modules'}",
                     "module_godot_llvm_enabled=yes", *args], cwd=ENGINE, check=True)
+    options = dict(a.split("=", 1) for a in args if "=" in a)
+    if (options.get("target", "editor") == "editor"
+            and options.get("webgpu", "").lower() in {"yes", "true", "1", "on"}
+            and not {"-n", "--no-exec", "-c", "--clean", "-h", "--help"}.intersection(args)):
+        # The editor runs the converter in a separate process next to its executable.
+        subprocess.run(["bash", "drivers/webgpu/wgsl_cli/build.sh"], cwd=ENGINE, check=True)
 
 
 if __name__ == "__main__":

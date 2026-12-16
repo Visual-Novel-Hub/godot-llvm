@@ -1,0 +1,20 @@
+diff --git a/platform/web/export/export_plugin.cpp b/platform/web/export/export_plugin.cpp
+--- a/platform/web/export/export_plugin.cpp
++++ b/platform/web/export/export_plugin.cpp
+@@ -166,7 +166,15 @@
+ 		// A Web export normally overrides even Forward+ projects to Compatibility.
+ 		// Select the RD renderer for this export only. Never change project.godot.
+ 		const String web_method = GLOBAL_GET("rendering/renderer/rendering_method.web");
+-		const String method = web_method == "gl_compatibility" ? String(GLOBAL_GET("rendering/renderer/rendering_method")) : web_method;
++		String method = web_method == "gl_compatibility" ? String(GLOBAL_GET("rendering/renderer/rendering_method")) : web_method;
++		// export_web.py selects the matching baker with --rendering-method.
++		// Headless exports also need the choice in the generated launch config.
++		if (!OS::get_singleton()->get_environment("GODOT_LLVM_WEB_TEMPLATE").is_empty()) {
++			const String requested = OS::get_singleton()->get_environment("GODOT_LLVM_WEB_METHOD");
++			if (requested == "mobile" || requested == "forward_plus") {
++				method = requested;
++			}
++		}
+ 		config["renderingDriver"] = "webgpu";
+ 		config["renderingMethod"] = method == "forward_plus" ? "forward_plus" : "mobile";
+ 		config["webglFallback"] = p_capabilities.get("opengl3", false);

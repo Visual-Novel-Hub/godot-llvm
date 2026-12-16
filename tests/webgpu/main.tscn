@@ -1,0 +1,24 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://main.gd" id="1"]
+
+[sub_resource type="StandardMaterial3D" id="Red"]
+shading_mode = 0
+albedo_color = Color(1, 0, 0, 1)
+
+[sub_resource type="BoxMesh" id="Cube"]
+material = SubResource("Red")
+
+[node name="Main" type="Node"]
+script = ExtResource("1")
+
+[node name="Camera" type="Camera3D" parent="."]
+
+[node name="Cube" type="MeshInstance3D" parent="."]
+position = Vector3(0, 0, -3)
+mesh = SubResource("Cube")
+
+[node name="Overlay" type="ColorRect" parent="."]
+offset_right = 100.0
+offset_bottom = 100.0
+color = Color(0, 1, 0, 1)
