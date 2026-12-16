@@ -4,7 +4,7 @@
 
 [Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
 
-## GPU support in 0.6.0
+## GPU support in 0.7.0
 
 Choose a renderer for your scene. The [GPU guide](docs/src/gpu.md) compares lighting, effects, compute shaders and device limits.
 GDScript AOT runs on the CPU. The optional [LLVM shader compiler](docs/src/development.md#compile-shader-stages-with-llvm) processes vertex, fragment and compute stages in the editor.
@@ -21,6 +21,11 @@ GDScript AOT runs on the CPU. The optional [LLVM shader compiler](docs/src/devel
 The [release editors](docs/src/install.md) use Metal on Apple Silicon and Vulkan on Windows for Forward+ and Mobile.
 Both support WebGPU export with shader conversion in the browser.
 Use a [source build](docs/src/build-from-source.md) for the WGSL baker or the experimental LLVM shader compiler.
+
+### Bake Vulkan shaders for Android
+
+The experimental compiler now emits SPIR-V 1.3 for Vulkan and validates it for Vulkan 1.1.
+The editor can bake these shaders on a Mac running Metal. Follow the [Android guide](docs/src/android.md#graphics-drivers) to package the cache and check it against the device log.
 
 ### Export a WebGPU game
 
