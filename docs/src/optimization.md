@@ -9,13 +9,18 @@ You can enable either option independently. Both default to off.
 Use the [desktop paths](desktop.md). For LTO alone, run the following export and repeat the usual template build.
 
 ```sh
-GODOT_LLVM_LTO=1 "$editor" --headless --path "$project" \
+GODOT_LLVM_LTO=full "$editor" --headless --path "$project" \
   --export-pack "$preset" "$game.pck"
 ```
 
-Rust merges the script bitcode in memory before optimization. Release exports default to O2.
-Set `GODOT_LLVM_OPT_LEVEL` to `0`, `1`, `2` or `3` to select the LLVM pass pipeline and machine optimization level.
-Each target with native code gets one object.
+| `GODOT_LLVM_LTO` | Release export |
+|---|---|
+| `off` (default) or `0` | Optimize each script independently. |
+| `thin` | Run LLVM’s ThinLTO passes with a script symbol index. Import definitions from directly referenced scripts for inlining. Keep one object per script with native code. |
+| `full`, `on` or `1` | Merge script bitcode before optimization and emit one object per target with native code. |
+
+Release exports default to O3. Set `GODOT_LLVM_OPT_LEVEL` to `0`, `1`, `2` or `3` to select the LLVM pass pipeline and machine optimization level.
+Debug exports stay at O0 with LTO disabled.
 Older files can remain in the output directory. SCons reads the current manifest.
 
 With LTO, LLVM can inline [direct calls](runtime.md#calls) across script files and evaluate whole chains with constant inputs. For example, put the following functions in `res://numbers.gd`.
@@ -45,14 +50,14 @@ Calls within a single file already share an LLVM module in release builds. LLVM 
 ## Train a release build
 
 The next example uses LTO and PGO on macOS or Linux.
-For PGO alone, omit `GODOT_LLVM_LTO=1` from both exports.
+For PGO alone, omit `GODOT_LLVM_LTO=full` from both exports.
 
 1. Export an instrumented pack. Link a separate training executable.
 
 ```sh
 profile="$out/$platform/training.prof"
 train="$out/$platform/train"
-GODOT_LLVM_LTO=1 GODOT_LLVM_PROFILE_GENERATE=1 \
+GODOT_LLVM_LTO=full GODOT_LLVM_PROFILE_GENERATE=1 \
   "$editor" --headless --path "$project" --export-pack "$preset" "$train.pck"
 python3 scripts/build.py platform="$platform" arch="$arch" target=template_release \
   godot_llvm_generated="$dir"
@@ -73,7 +78,7 @@ The [first line](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/
 3. Export with the profile. Relink the final game.
 
 ```sh
-GODOT_LLVM_LTO=1 GODOT_LLVM_PROFILE_USE="$profile" \
+GODOT_LLVM_LTO=full GODOT_LLVM_PROFILE_USE="$profile" \
   "$editor" --headless --path "$project" --export-pack "$preset" "$game.pck"
 python3 scripts/build.py platform="$platform" arch="$arch" target=template_release \
   godot_llvm_generated="$dir"

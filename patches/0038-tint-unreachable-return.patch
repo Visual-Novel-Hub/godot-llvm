@@ -1,0 +1,39 @@
+--- a/thirdparty/tint/src/tint/lang/wgsl/writer/ir_to_program/ir_to_program.cc
++++ b/thirdparty/tint/src/tint/lang/wgsl/writer/ir_to_program/ir_to_program.cc
+@@ -412,10 +412,22 @@
+             TINT_ICE_ON_NO_MATCH);
+     }
+ 
+-    // In the case of an `unreachable` as the last statement in a non-void function, swap it to a
+-    // `return` of the zero value for the return type. This is to satisfy the requirement for WGSL
+-    // to always end in a `return` but `unreachable` really only meaning undefined behaviour if you
+-    // get here.
++    // SPIR-V requires a merge block even if both arms return. Check the
++    // emitted AST because nested selections may have become else-if chains.
++    static bool EndsInReturn(const ast::Statement* stmt) {
++        if (!stmt) {
++            return false;
++        }
++        if (auto* block = stmt->As<ast::BlockStatement>()) {
++            return EndsInReturn(block->Last());
++        }
++        if (auto* branch = stmt->As<ast::IfStatement>()) {
++            return EndsInReturn(branch->body) && EndsInReturn(branch->else_statement);
++        }
++        return stmt->Is<ast::ReturnStatement>();
++    }
++
++    // Keep the synthetic return when WGSL can reach the end of the function.
+     void Unreachable(const core::ir::Unreachable* u) {
+         if (current_function_->ReturnType()->Is<core::type::Void>()) {
+             return;
+@@ -424,6 +436,9 @@
+             return;
+         }
+ 
++        if (!statements_->IsEmpty() && EndsInReturn(statements_->Back())) {
++            return;
++        }
+         Append(b.Return(b.Call(Type(current_function_->ReturnType()))));
+     }
+ 

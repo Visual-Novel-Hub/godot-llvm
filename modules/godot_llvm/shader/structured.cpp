@@ -149,31 +149,126 @@ void hoist(LoopLikeOpInterface loop) {
 	}
 }
 
-// Reuse pure expressions, including pointer computations, but never the
-// contents of a pointer. Equality includes precision and other decorations.
+// Restrict reuse to immutable shader inputs. A load of a mutable buffer
+// may observe a store through an alias, even within the same basic block.
+bool reusableLoad(Operation &op) {
+	auto load = dyn_cast<sp::LoadOp>(op);
+	if (!load || load.getMemoryAccess() || op.hasAttr("non_uniform")) {
+		return false;
+	}
+	Value ptr = op.getOperand(0);
+	auto storage = cast<sp::PointerType>(ptr.getType()).getStorageClass();
+	if (storage != sp::StorageClass::Input && storage != sp::StorageClass::PushConstant && storage != sp::StorageClass::Uniform) {
+		return false;
+	}
+	while (auto chain = ptr.getDefiningOp<sp::AccessChainOp>()) {
+		if (chain->hasAttr("non_uniform")) {
+			return false;
+		}
+		ptr = chain->getOperand(0);
+	}
+	auto address = ptr.getDefiningOp<sp::AddressOfOp>();
+	if (!address) {
+		return false;
+	}
+	auto var = op.getParentOfType<sp::ModuleOp>().lookupSymbol<sp::GlobalVariableOp>(address.getVariable());
+	return var && !var->hasAttr("coherent") && !var->hasAttr("volatile");
+}
+
+bool closeLoads(Operation *previous, Operation *load) {
+	auto type = load->getResult(0).getType();
+	auto vector = dyn_cast<VectorType>(type);
+	if (!vector && !type.isIntOrFloat()) {
+		return false;
+	}
+	unsigned width = vector ? vector.getNumElements() : 1;
+	// Limit the extra lifetime to four component-instruction pairs:
+	// a scalar can span four operations, a vec4 only one. Ignore addresses
+	// and constants, which do not keep an intermediate result live.
+	unsigned limit = 4 / width;
+	unsigned gap = 0;
+	for (auto *op = previous->getNextNode(); op != load; op = op->getNextNode()) {
+		if (op->getNumRegions() || isa<sp::FunctionCallOp>(op)) {
+			return false;
+		}
+		if (!isa<sp::ConstantOp, sp::AccessChainOp, sp::AddressOfOp>(op) && ++gap > limit) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void shareExpressions(Block &block) {
 	using Eq = OperationEquivalence;
 	constexpr auto flags = Eq::IgnoreLocations | Eq::IgnoreCommutativity;
 	llvm::DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> known;
 	for (auto &op : llvm::make_early_inc_range(block)) {
-		if (!invariantCandidate(&op) && !isa<sp::AddressOfOp, sp::AccessChainOp>(op)) {
+		if (!invariantCandidate(&op) && !isa<sp::AddressOfOp, sp::AccessChainOp>(op) && !reusableLoad(op)) {
 			continue;
 		}
 		auto &bucket = known[Eq::computeHash(&op, Eq::directHashValue, Eq::ignoreHashValue, flags)];
 		auto found = llvm::find_if(bucket, [&](Operation *prev) { return Eq::isEquivalentTo(prev, &op, flags); });
 		if (found == bucket.end()) {
 			bucket.push_back(&op);
+		} else if (isa<sp::LoadOp>(op) && !closeLoads(*found, &op)) {
+			*found = &op;
 		} else {
 			op.replaceAllUsesWith(*found);
 			op.erase();
 		}
 	}
+	// A narrowing swizzle can disappear during SPIR-V simplification,
+	// leaving the original wide vector live across an entire loop. Reuse
+	// dominating scalar extracts only if they cover every nested use.
+	for (auto shuffle : block.getOps<sp::VectorShuffleOp>()) {
+		Value result = shuffle->getResult(0);
+		if (shuffle->getOperand(0) != shuffle->getOperand(1) ||
+				cast<VectorType>(result.getType()).getNumElements() >= cast<VectorType>(shuffle->getOperand(0).getType()).getNumElements()) {
+			continue;
+		}
+		SmallVector<Operation *> lanes;
+		SmallVector<Operation *> nested;
+		for (auto *user : result.getUsers()) {
+			if (!isa<sp::CompositeExtractOp>(user)) {
+				nested.clear();
+				break;
+			}
+			(user->getBlock() == &block ? lanes : nested).push_back(user);
+		}
+		SmallVector<Operation *> replacements;
+		for (auto *user : nested) {
+			auto *anchor = block.findAncestorOpInBlock(*user);
+			auto found = llvm::find_if(lanes, [&](Operation *lane) {
+				return anchor && lane->isBeforeInBlock(anchor) && Eq::isEquivalentTo(lane, user, flags);
+			});
+			if (found == lanes.end()) {
+				break;
+			}
+			replacements.push_back(*found);
+		}
+		if (replacements.size() == nested.size()) {
+			for (auto [user, lane] : llvm::zip(nested, replacements)) {
+				user->replaceAllUsesWith(lane);
+				user->erase();
+			}
+		}
+	}
 }
 
-// Delay a pure operation until its first user, without extending the
-// live range of any input. Stay in the same block and never move a load,
-// derivative, sample, subgroup operation or other invocation-sensitive work.
-void shortenLiveRanges(Block &block) {
+unsigned liveWords(Type type) {
+	if (auto vector = dyn_cast<VectorType>(type)) {
+		return vector.getNumElements();
+	}
+	if (auto matrix = dyn_cast<sp::MatrixType>(type)) {
+		return matrix.getNumColumns() * liveWords(matrix.getColumnType());
+	}
+	return type.isIntOrFloat() ? 1 : 0;
+}
+
+// Stay inside a basic block. Sink a computation if the result occupies
+// more lanes than the inputs that would have to live longer. Restrict
+// rematerialization to cheap operations across a gap, with inputs still live.
+void shortenLiveRanges(Block &block, Stage &stage) {
 	SmallVector<Operation *> candidates;
 	for (auto &op : llvm::reverse(block)) {
 		if (invariantCandidate(&op) && op.getNumOperands() && !op.use_empty()) {
@@ -181,31 +276,179 @@ void shortenLiveRanges(Block &block) {
 		}
 	}
 	for (auto *op : candidates) {
-		Operation *first = nullptr;
+		Operation *first = nullptr, *last = nullptr;
 		for (auto *user : op->getUsers()) {
 			auto *anchor = block.findAncestorOpInBlock(*user);
 			if (!anchor) {
-				first = nullptr; // A user in a different CFG block.
+				first = nullptr;
 				break;
 			}
 			if (!first || anchor->isBeforeInBlock(first)) {
 				first = anchor;
 			}
+			if (!last || last->isBeforeInBlock(anchor)) {
+				last = anchor;
+			}
 		}
-		if (!first || first == op->getNextNode()) {
+		if (!first) {
 			continue;
 		}
-		auto liveAtFirstUse = [&](Value input) {
-			if (input.getDefiningOp<sp::ConstantOp>()) {
-				return true;
+		auto extraWords = [&](Operation *at) {
+			unsigned words = 0;
+			llvm::SmallDenseSet<Value, 4> counted;
+			for (Value input : op->getOperands()) {
+				if (!counted.insert(input).second || input.getDefiningOp<sp::ConstantOp>()) {
+					continue;
+				}
+				if (!llvm::any_of(input.getUsers(), [&](Operation *user) {
+						auto *anchor = block.findAncestorOpInBlock(*user);
+						return anchor && !anchor->isBeforeInBlock(at);
+					})) {
+					words += liveWords(input.getType());
+				}
 			}
-			return llvm::any_of(input.getUsers(), [&](Operation *user) {
-				auto *anchor = block.findAncestorOpInBlock(*user);
-				return anchor && !anchor->isBeforeInBlock(first);
-			});
+			return words;
 		};
-		if (llvm::all_of(op->getOperands(), liveAtFirstUse)) {
+		if (first != op->getNextNode() && extraWords(first) < liveWords(op->getResult(0).getType())) {
 			op->moveBefore(first);
+			++stage.scheduled;
+		}
+		if (first == last || !isa<sp::CompositeExtractOp, sp::FNegateOp, sp::SNegateOp, sp::BitcastOp>(op) ||
+				!llvm::hasNItems(op->getUses(), 2) || extraWords(last) != 0) {
+			continue;
+		}
+		Operation *gap = first;
+		for (int i = 0; i < 8 && gap != last; ++i) {
+			gap = gap->getNextNode();
+		}
+		if (gap == last) {
+			continue;
+		}
+		for (OpOperand &use : op->getUses()) {
+			if (use.getOwner() == last) {
+				OpBuilder b(last);
+				use.set(b.clone(*op)->getResult(0));
+				++stage.rematerialized;
+				break;
+			}
+		}
+	}
+	// Bring a reduction forward when it releases more components than
+	// it produces. Never move before the last other use of a dying input.
+	for (auto *op : llvm::reverse(candidates)) {
+		Operation *after = nullptr;
+		auto require = [&](Operation *anchor) {
+			if (!after || after->isBeforeInBlock(anchor)) {
+				after = anchor;
+			}
+		};
+		unsigned released = 0;
+		llvm::SmallDenseSet<Value, 4> seen;
+		for (Value input : op->getOperands()) {
+			auto *def = input.getDefiningOp();
+			if (!def || def->getBlock() != &block || !seen.insert(input).second) {
+				continue;
+			}
+			require(def);
+			if (isa<sp::ConstantOp>(def)) {
+				continue;
+			}
+			Operation *previous = def;
+			bool dies = true;
+			for (auto *user : input.getUsers()) {
+				if (user == op) {
+					continue;
+				}
+				auto *anchor = block.findAncestorOpInBlock(*user);
+				if (!anchor || !anchor->isBeforeInBlock(op)) {
+					dies = false;
+					break;
+				}
+				if (previous->isBeforeInBlock(anchor)) {
+					previous = anchor;
+				}
+			}
+			if (dies) {
+				released += liveWords(input.getType());
+				require(previous);
+			}
+		}
+		if (after && after->getNextNode() != op && released > liveWords(op->getResult(0).getType())) {
+			op->moveAfter(after);
+			++stage.scheduled;
+		}
+	}
+}
+
+// Keep 16-bit arithmetic within a block and widen at every boundary. In
+// particular, never change the type of a branch argument, phi or interface.
+// Isolated arithmetic generally costs more conversions than it saves.
+void narrowChains(Block &block, Stage &stage) {
+	auto eligible = [&](Operation *op) {
+		return op && op->getBlock() == &block && isa<sp::FMulOp, sp::FAddOp, sp::FSubOp>(op) &&
+				op->hasAttr("relaxed_precision") && !op->hasAttr("no_contraction");
+	};
+	SmallVector<Operation *> chain;
+	for (auto &op : block) {
+		if (eligible(&op) && (llvm::any_of(op.getOperands(), [&](Value v) { return eligible(v.getDefiningOp()); }) ||
+									llvm::any_of(op.getUsers(), eligible))) {
+			chain.push_back(&op);
+		}
+	}
+	llvm::DenseMap<Value, Value> halves;
+	for (auto *op : chain) {
+		auto result = op->getResult(0);
+		Type full = result.getType();
+		auto vec = dyn_cast<VectorType>(full);
+		if (!(vec ? vec.getElementType() : full).isF32()) {
+			continue;
+		}
+		OpBuilder b(op);
+		Type half = b.getF16Type();
+		if (vec) {
+			half = VectorType::get(vec.getShape(), half);
+		}
+		for (OpOperand &arg : op->getOpOperands()) {
+			auto &v = halves[arg.get()];
+			if (!v) {
+				v = sp::FConvertOp::create(b, op->getLoc(), half, arg.get());
+			}
+			arg.set(v);
+		}
+		op->removeAttr("relaxed_precision");
+		result.setType(half);
+		b.setInsertionPointAfter(op);
+		auto wide = sp::FConvertOp::create(b, op->getLoc(), full, result);
+		result.replaceAllUsesExcept(wide.getResult(), wide);
+		halves[wide.getResult()] = result;
+		++stage.narrowed;
+	}
+}
+
+// An explicit fused operation changes rounding. Only contract single-use
+// products in fast mode, never across precision or precise boundaries.
+void fuseProducts(Block &block, Stage &stage) {
+	for (auto &op : llvm::make_early_inc_range(block)) {
+		if (!isa<sp::FAddOp>(op) || !op.getAttrs().empty()) {
+			continue;
+		}
+		auto type = op.getResult(0).getType();
+		auto vector = dyn_cast<VectorType>(type);
+		if (!(vector ? vector.getElementType() : type).isF32()) {
+			continue;
+		}
+		for (unsigned i = 0; i < 2; ++i) {
+			auto mul = op.getOperand(i).getDefiningOp<sp::FMulOp>();
+			if (!mul || mul->getBlock() != &block || !mul->hasOneUse() || !mul->getAttrs().empty()) {
+				continue;
+			}
+			OpBuilder b(&op);
+			auto fma = sp::GLFmaOp::create(b, op.getLoc(), type, mul->getOperand(0), mul->getOperand(1), op.getOperand(1 - i));
+			op.getResult(0).replaceAllUsesWith(fma.getResult());
+			op.erase();
+			mul.erase();
+			++stage.fused;
+			break;
 		}
 	}
 }
@@ -386,6 +629,9 @@ bool lowerStructured(Stage &stage, Operation *module, bool capture) {
 	memref::registerMemorySlotExternalModels(registry);
 	context->appendDialectRegistry(registry);
 	context->loadDialect<memref::MemRefDialect, arith::ArithDialect, ub::UBDialect>();
+	if (stage.level >= 2) {
+		optimizeCalls(stage, module);
+	}
 	// Rewriting a slot can also erase the next operation in the block.
 	SmallVector<sp::VariableOp> locals;
 	module->walk([&](sp::VariableOp op) { locals.push_back(op); });
@@ -406,16 +652,32 @@ bool lowerStructured(Stage &stage, Operation *module, bool capture) {
 	if (stage.level >= 2) {
 		module->walk([](scf::ForOp loop) { pruneCarried(loop); });
 		module->walk([](LoopLikeOpInterface loop) { hoist(loop); });
-		module->walk<WalkOrder::PreOrder>([](Block *block) {
+		module->walk<WalkOrder::PreOrder>([&](Block *block) {
 			shareExpressions(*block);
-			shortenLiveRanges(*block);
+			if (stage.math == MathMode::Fast) {
+				if (stage.has_float16 && stage.version == glslang::EShTargetSpv_1_6) {
+					narrowChains(*block, stage);
+				}
+				fuseProducts(*block, stage);
+			}
+			shortenLiveRanges(*block, stage);
 		});
 	}
 	if (capture) {
 		dump(module, stage.ssa_ir);
 	}
 	auto result = module->walk([&](Operation *op) {
-		if (auto selection = dyn_cast<scf::IfOp>(op)) {
+		if (!stage.partial_matrix_store && isa<sp::StoreOp>(op)) {
+			Value ptr = op->getOperand(0);
+			while (auto chain = ptr.getDefiningOp<sp::AccessChainOp>()) {
+				ptr = chain->getOperand(0);
+				auto base = cast<sp::PointerType>(ptr.getType());
+				if (base.getStorageClass() == sp::StorageClass::Function && isa<sp::MatrixType>(base.getPointeeType())) {
+					stage.partial_matrix_store = true;
+					break;
+				}
+			}
+		} else if (auto selection = dyn_cast<scf::IfOp>(op)) {
 			lowerIf(selection);
 		} else if (isa<scf::ForOp, scf::WhileOp>(op)) {
 			lowerLoop(op);

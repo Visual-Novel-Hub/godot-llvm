@@ -166,19 +166,31 @@ func _initialize():
 """
 
 
-def check_binding_ids(cli, root):
+def check_tint_fixtures(cli, root):
     # ID 13 and the literal for GLSL.std.450 Sin have the same value.
     # A literal rewrite can still yield valid WGSL with a different function.
     assembler = shutil.which("spirv-as") or shutil.which("spirv-as", path=str(OUT / "spirv-tools/bin"))
     if not assembler:
-        raise RuntimeError("The Tint binding regression test requires spirv-as from SPIRV-Tools")
-    source = ROOT / "tests/shader_ir/binding_ids.spvasm"
-    binary = root / "bindings.spv"
-    subprocess.run([assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", source, "-o", binary],
-                   check=True, timeout=30)
-    text = subprocess.check_output([cli, binary], text=True, timeout=30)
+        raise RuntimeError("The Tint regression tests require spirv-as from SPIRV-Tools")
+
+    def convert(name, *flags):
+        source = ROOT / "tests/shader_ir" / f"{name}.spvasm"
+        binary = root / f"{name}.spv"
+        subprocess.run([assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", source, "-o", binary],
+                       check=True, timeout=30)
+        return subprocess.check_output([cli, *flags, binary], text=True, timeout=30)
+
+    text = convert("binding_ids")
     if "sin(" not in text:
         raise RuntimeError(f"WebGPU binding remapping changed the GLSL instruction\n{text}")
+
+    # Exercise Tint directly, before driver optimizations can remove helpers.
+    text = convert("canvas_returns", "--raw")
+    if "return vec3<f32>();" in text or text.count("return f32();") != 1:
+        raise RuntimeError(f"Incorrect WGSL return at a selection merge\n{text}")
+    text = convert("texture_calls", "--raw")
+    if text.count("textureNumLevels(") != 2:
+        raise RuntimeError(f"Nested calls lost a texture query\n{text}")
 
 
 def check(editor, cli):
@@ -246,7 +258,7 @@ def check(editor, cli):
                 if before.count(op) != 2 or after.count(op) != 1:
                     raise RuntimeError(f"Expected two uses of a shared {op} for {target}")
         if cli:
-            check_binding_ids(cli, root)
+            check_tint_fixtures(cli, root)
             wgsl = subprocess.check_output([cli, root / "web.spv"], text=True, timeout=30)
             if not all(token in wgsl for token in ("@compute", "var<workgroup>", "workgroupBarrier()", "mat4x4")):
                 raise RuntimeError(f"Unexpected Tint output\n{wgsl}")

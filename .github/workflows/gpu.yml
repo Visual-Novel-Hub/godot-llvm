@@ -16,7 +16,6 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: stable
-      GODOT_LLVM_SHADER_IR: "1"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -65,7 +64,6 @@ jobs:
             --tint target/godot-*/bin/wgsl_convert_cli
       - name: Compare glslang and MLIR on the GPU
         env:
-          GODOT_LLVM_OPT_LEVEL: "3"
           GODOT_LLVM_LTO: "0"
         run: |
           python -u scripts/verify_shader_ir.py target/godot-*/bin/godot.macos.editor.arm64 \

@@ -412,12 +412,15 @@ Error compile_project(const AotTarget &target, String &digest) {
 	}
 	String version = target.debug ? "godot-llvm/17-debug" : "godot-llvm/17-release";
 	version += target.strict ? "-strict" : target.full_bytecode ? "-full" : "-fallback";
+	if (!target.debug) {
+		version += "-math" + itos(godot_llvm_fast_math());
+	}
 	version += inputs.names.vm_only.sha256_text();
 	for (const String &path : paths) {
 		version += path.sha256_text() + sources.scripts[path]->get_source_code().sha256_text();
 	}
 	digest = version.sha256_text();
-	const bool lto = !target.debug && OS::get_singleton()->get_environment("GODOT_LLVM_LTO") == "1";
+	const AotLto lto = target.debug ? AOT_LTO_OFF : godot_llvm_lto();
 	if (!target.debug) {
 		ERR_FAIL_COND_V_MSG(godot_llvm_profile(out, digest.utf8().get_data(), lto) != 0, FAILED, String::utf8(godot_llvm_message(out)));
 	}
@@ -446,11 +449,13 @@ Error compile_project(const AotTarget &target, String &digest) {
 		err = inputs.metadata.add(script.ptr(), target.debug);
 		ERR_FAIL_COND_V_MSG(err != OK, err, path);
 	}
-	if (lto && !inputs.objects.is_empty()) {
+	if (lto != AOT_LTO_OFF && !inputs.objects.is_empty()) {
 		const String file = digest.substr(0, 24) + (target.platform == "windows" ? ".obj" : ".o");
 		ERR_FAIL_COND_V_MSG(godot_llvm_link_project(out, target.directory.path_join(file).utf8().get_data()) != 0, FAILED, String::utf8(godot_llvm_message(out)));
-		inputs.objects.clear();
-		inputs.objects.push_back(file);
+		if (lto == AOT_LTO_FULL) {
+			inputs.objects.clear();
+			inputs.objects.push_back(file);
+		}
 	}
 	err = inputs.write(target, digest);
 	ERR_FAIL_COND_V(err != OK, err);

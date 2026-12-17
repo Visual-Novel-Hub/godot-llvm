@@ -40,6 +40,9 @@ extern "C" {
 const char *godot_llvm_host_cpu(void);
 const char *godot_llvm_host_features(void);
 int32_t godot_llvm_opt_level();
+typedef enum { AOT_LTO_INVALID = -1, AOT_LTO_OFF, AOT_LTO_FULL, AOT_LTO_THIN } AotLto;
+AotLto godot_llvm_lto();
+int32_t godot_llvm_fast_math();
 AotExport *godot_llvm_begin_export(const char *triple, const char *cpu, const char *features, uint32_t pic, uint32_t release);
 int32_t godot_llvm_begin_script(AotExport *, const char *name);
 int32_t godot_llvm_begin_function(AotExport *, const char *symbol, uint32_t result);
@@ -82,7 +85,7 @@ int32_t godot_llvm_logic_end(AotExport *, AotAddress);
 int32_t godot_llvm_line(AotExport *, uint32_t line);
 int32_t godot_llvm_reject(AotExport *, const char *reason);
 int32_t godot_llvm_finish_function(AotExport *);
-int32_t godot_llvm_profile(AotExport *, const char *digest, bool lto);
+int32_t godot_llvm_profile(AotExport *, const char *digest, AotLto lto);
 int32_t godot_llvm_discard_script(AotExport *);
 int32_t godot_llvm_link_project(AotExport *, const char *path);
 // Group symbols are newline-separated. A step is an index into this group.

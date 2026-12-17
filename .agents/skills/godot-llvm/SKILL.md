@@ -1,6 +1,6 @@
 ---
 name: godot-llvm
-description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
+description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, environment variables, LTO, PGO, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
 ---
 
 # Build a Godot game with godot-llvm
@@ -41,6 +41,25 @@ For Python 3.12 or 3.13 install `zstandard` in the build venv. On Windows follow
 Set `LLVM_SYS_231_PREFIX` to the LLVM installation root when necessary.
 Use `GODOT_LLVM_CLANG` for a separate Clang 23 executable.
 
+## Configure the environment
+
+Check the [environment variable reference](../../../docs/src/settings.md#environment-variables) for defaults, overrides and diagnostics.
+Inspect only relevant variables. Set editor options before launch and restart after changes.
+Use the same settings for pack export and final packaging. Re-export and relink after changing script options.
+
+| Variable | Default | Selection |
+|---|---|---|
+| `GODOT_LLVM_SHADER_IR` | `on` | Use only `on` or `off` at editor build and launch. Replace legacy `1` and `0`. A build with `off` cannot enable MLIR at launch. |
+| `GODOT_LLVM_OPT_LEVEL` | `3` | Use `0`–`3` or `O0`–`O3` for release scripts and MLIR shaders. |
+| `GODOT_LLVM_LTO` | `off` | `thin` imports definitions across scripts and keeps separate objects. `full` emits one project object. `on` and `1` mean `full`, `0` means `off`. Both modes enable inlining within eligible shader stages. |
+| `GODOT_LLVM_FAST_MATH` | `balanced` | Select [`strict`, `balanced` or `fast`](../../../docs/src/math.md#math-modes). Verify rounding on the target before using `fast`. Math mode is independent of strict export. |
+| `GODOT_LLVM_FEATURES` | Preset | Keep [CPU flags or `native`](../../../docs/src/settings.md#cpu-features) identical for export and template build. Use `native` only for matching hardware. |
+
+Debug scripts use O0 without LTO or optional fast-math flags. Check [LTO](../../../docs/src/optimization.md#merge-script-modules) against the manifest, ignoring stale files.
+For PGO, use `GODOT_LLVM_PROFILE_GENERATE=1` for training, `GODOT_LLVM_PROFILE_OUT` for the run and `GODOT_LLVM_PROFILE_USE` for the final export.
+Do not combine generation and use. The MLIR profile adds `.shaders` to the base path. Regenerate profiles after changing math mode or compiler version.
+Use `GODOT_LLVM_REPORT_TYPES=1` for export diagnostics. Disable tracing before measuring performance.
+
 ## Select the graphics path
 
 Read the [GPU guide](../../../docs/src/gpu.md) before you change a renderer or driver.
@@ -70,13 +89,13 @@ Release editors include LLVM for GDScript. They omit the optional shader compile
 
 1. For MLIR shaders, follow the [compiler recipe](../../../docs/src/development.md#compile-shader-stages-with-mlir).
 2. Check bundled glslang, LLVM 23.1 with MLIR headers and shared library, `spirv-opt` and `spirv-val`.
-3. Set `GODOT_LLVM_SHADER_IR=1` for the editor build.
-4. Set `GODOT_LLVM_SHADER_TRACE=1` before launch to inspect uncached stages.
+3. Keep the default `GODOT_LLVM_SHADER_IR=on` for the editor build and launch. Only `on` and `off` are valid.
+4. Set `GODOT_LLVM_SHADER_TRACE=1` to inspect uncached stages. Set `GODOT_LLVM_SHADER_DUMP` to an existing directory for intermediates. Use `GODOT_LLVM_SHADER_WORKER=0` for a macOS CLI comparison.
 5. Check the [target version](../../../docs/src/gpu.md#mlir-stages-and-limits) and any fallback or rejection.
 
 Desktop and mobile use SPIR-V 1.6 with Vulkan 1.3. WebGPU uses SPIR-V 1.3 with Vulkan 1.1 and Tint.
 Normal mode permits glslang fallback. Strict mode rejects unsupported stages.
-Use `GODOT_LLVM_SHADER_IR=0` for a glslang comparison in normal mode only.
+Use `GODOT_LLVM_SHADER_IR=off` for a glslang comparison in normal mode only.
 Keep strict mode when the user requires it.
 On Metal, run the [GPU tests](../../../docs/src/development.md#compile-shader-stages-with-mlir) with a graphics session.
 Report shader profile counts separately from GPU timings.

@@ -1156,12 +1156,14 @@ Value Lowering::read(Value v) {
 	}
 	if (auto *def = r.getDefiningOp()) {
 		auto &q = typed(v)->getQualifier();
-		if (q.isNoContraction() && mlir::isa<sp::FAddOp, sp::FSubOp, sp::FMulOp, sp::FDivOp, sp::FRemOp,
+		if ((q.isNoContraction() || stage.math == MathMode::Strict) && mlir::isa<sp::FAddOp, sp::FSubOp, sp::FMulOp, sp::FDivOp, sp::FRemOp,
 					sp::FModOp, sp::DotOp, sp::MatrixTimesMatrixOp, sp::MatrixTimesVectorOp, sp::VectorTimesMatrixOp,
 					sp::MatrixTimesScalarOp, sp::VectorTimesScalarOp>(def)) {
 			def->setAttr("no_contraction", b.getUnitAttr());
 		}
-		if ((q.precision == EpqMedium || q.precision == EpqLow) && mlir::isa<sp::LoadOp>(def)) {
+		if ((q.precision == EpqMedium || q.precision == EpqLow) &&
+				(mlir::isa<sp::LoadOp>(def) || (stage.math == MathMode::Fast && !q.isNoContraction() &&
+						mlir::isa<sp::FMulOp, sp::FAddOp, sp::FSubOp>(def)))) {
 			def->setAttr("relaxed_precision", b.getUnitAttr());
 		}
 	}
@@ -2843,6 +2845,7 @@ bool Lowering::run(Value root, std::vector<uint32_t> &words, bool capture) {
 	if (version == sp::Version::V_1_3 && llvm::is_contained(caps, Cap::ShaderNonUniform)) {
 		extensions.push_back(sp::Extension::SPV_EXT_descriptor_indexing);
 	}
+	stage.has_float16 = llvm::is_contained(caps, Cap::Float16);
 	auto triple = sp::VerCapExtAttr::get(version, caps, extensions, b.getContext());
 	mod->setVceTripleAttr(triple);
 	(*mod)->setAttr(sp::getTargetEnvAttrName(), sp::TargetEnvAttr::get(triple, sp::getDefaultResourceLimits(b.getContext()), sp::ClientAPI::Vulkan));

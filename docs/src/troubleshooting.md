@@ -12,7 +12,7 @@ A shader failure after startup does not trigger [WebGL fallback](web.md#export-w
 
 Check whether the editor includes the [MLIR shader compiler](gpu.md#mlir-stages-and-limits).
 Use `GODOT_LLVM_SHADER_TRACE=1` for uncached stages.
-In normal mode, repeat the run with `GODOT_LLVM_SHADER_IR=0` to isolate MLIR.
+In normal mode, repeat the run with `GODOT_LLVM_SHADER_IR=off` to isolate MLIR.
 Keep strict mode if the project requires it. Record the stage, target version and first diagnostic.
 
 For WebGPU, check the browser console for WGSL and resource errors.

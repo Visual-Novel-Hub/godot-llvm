@@ -5,6 +5,7 @@ mod frame;
 mod function;
 mod inference;
 mod llvm;
+mod lto;
 mod math;
 mod native;
 mod profile;
@@ -23,6 +24,7 @@ use inkwell::{
     },
     values::BasicValue,
 };
+use lto::{Lto, Project};
 use std::{
     ffi::{CStr, CString, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -119,10 +121,10 @@ struct Export {
     machine: Option<TargetMachine>,
     release: bool,
     opt_level: i32,
+    fast_math: math::FastMath,
     profile: std::rc::Rc<profile::Profile>,
     inference: inference::Project,
-    use_lto: bool,
-    lto: Vec<inkwell::memory_buffer::MemoryBuffer<'static>>,
+    lto: Project,
     script: Option<OwnedScript>,
     message: CString,
     line: u32,
@@ -233,10 +235,30 @@ impl Export {
             let m = &s.module;
             m.verify()?;
             let path = Path::new(path);
-            if self.use_lto {
-                self.lto.push(m.write_bitcode_to_memory());
-            } else {
-                write_object(machine, m, path, self.release, self.opt_level)?;
+            match &mut self.lto {
+                Project::Full(modules) => modules.push(m.write_bitcode_to_memory()),
+                Project::Thin(project) => {
+                    optimize(
+                        machine,
+                        m,
+                        true,
+                        self.opt_level,
+                        self.fast_math,
+                        "thinlto-pre-link",
+                    )?;
+                    project.add(m, path.to_owned())?;
+                }
+                Project::Off => {
+                    optimize(
+                        machine,
+                        m,
+                        self.release,
+                        self.opt_level,
+                        self.fast_math,
+                        "default",
+                    )?;
+                    emit_object(machine, m, path)?;
+                }
             }
             self.message = c_string(path.to_string_lossy());
             self.symbols = c_string(s.symbols.join("\n"));
@@ -267,23 +289,27 @@ fn eliminate_recursion(machine: &TargetMachine, f: &Function<'_>) -> Result<()> 
     Ok(())
 }
 
-fn write_object(
+fn optimize(
     machine: &TargetMachine,
     m: &Module<'_>,
-    path: &Path,
     release: bool,
     level: i32,
+    fast_math: math::FastMath,
+    pipeline: &str,
 ) -> Result<()> {
-    m.verify()?;
     if release {
         frame::link(m)?;
-        math::allow_contract(m)?;
+        math::apply_fast_math(m, fast_math)?;
     }
     m.run_passes(
-        &format!("default<O{level}>"),
+        &format!("{pipeline}<O{level}>"),
         machine,
         PassBuilderOptions::create(),
     )?;
+    Ok(())
+}
+
+fn emit_object(machine: &TargetMachine, m: &Module<'_>, path: &Path) -> Result<()> {
     m.verify()?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     if let Err(e) = machine
@@ -298,9 +324,18 @@ fn write_object(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn godot_llvm_profile(ptr: *mut Export, digest: *const c_char, lto: bool) -> i32 {
+extern "C" fn godot_llvm_profile(ptr: *mut Export, digest: *const c_char, lto: Lto) -> i32 {
     invoke(ptr, |e| {
-        e.use_lto = e.release && lto;
+        e.lto = match if e.release { lto } else { Lto::Off } {
+            Lto::Off => Project::Off,
+            Lto::Full => Project::Full(Vec::new()),
+            Lto::Thin => Project::Thin(Default::default()),
+            Lto::Invalid => {
+                return Err(fatal(
+                    "GODOT_LLVM_LTO must be off, thin, full or on (0 and 1 are also accepted)",
+                ));
+            }
+        };
         e.profile = std::rc::Rc::new(profile::Profile::load(&input(digest)?)?);
         e.inference.resolve(&e.profile);
         Ok(())
@@ -320,16 +355,23 @@ extern "C" fn godot_llvm_discard_script(ptr: *mut Export) -> i32 {
 #[unsafe(no_mangle)]
 extern "C" fn godot_llvm_link_project(ptr: *mut Export, path: *const c_char) -> i32 {
     invoke(ptr, |e| {
-        if e.lto.is_empty() || e.script.is_some() {
-            return Err(fatal("empty or incomplete LTO project"));
+        if e.script.is_some() {
+            return Err(fatal("incomplete LTO project"));
         }
-        let c = Context::create();
         let machine = e.machine.as_ref().unwrap();
+        let modules = match std::mem::take(&mut e.lto) {
+            Project::Thin(project) => return project.emit(machine, e.opt_level),
+            Project::Full(modules) if !modules.is_empty() => modules,
+            _ => return Err(fatal("empty LTO project")),
+        };
+        let c = Context::create();
         let m = module(&c, machine, "godot-llvm.project");
-        for bitcode in e.lto.drain(..) {
+        for bitcode in modules {
             m.link_in_module(Module::parse_bitcode_from_buffer(&bitcode, &c)?)?;
         }
-        write_object(machine, &m, Path::new(&input(path)?), true, e.opt_level)
+        m.verify()?;
+        optimize(machine, &m, true, e.opt_level, e.fast_math, "default")?;
+        emit_object(machine, &m, Path::new(&input(path)?))
     })
 }
 
@@ -464,14 +506,24 @@ extern "C" fn godot_llvm_host_features() -> *const c_char {
     FEATURES.as_ptr()
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_lto() -> Lto {
+    Lto::parse(&std::env::var("GODOT_LLVM_LTO").unwrap_or_default())
+}
+
 fn parse_opt_level(value: &str) -> i32 {
     match value {
         "0" | "O0" => 0,
         "1" | "O1" => 1,
-        "" | "2" | "O2" => 2,
-        "3" | "O3" => 3,
+        "2" | "O2" => 2,
+        "" | "3" | "O3" => 3,
         _ => -1,
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_fast_math() -> i32 {
+    math::FastMath::configured().map_or(-1, |mode| mode as i32)
 }
 
 #[unsafe(no_mangle)]
@@ -490,14 +542,14 @@ extern "C" fn godot_llvm_begin_export(
     let mut e = Box::new(Export {
         machine: None,
         release: release != 0,
+        fast_math: math::FastMath::Strict,
         opt_level: if release != 0 {
             godot_llvm_opt_level()
         } else {
             0
         },
         inference: Default::default(),
-        use_lto: false,
-        lto: vec![],
+        lto: Project::Off,
         profile: Default::default(),
         script: None,
         message: CString::default(),
@@ -512,6 +564,10 @@ extern "C" fn godot_llvm_begin_export(
         INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
         let triple = TargetTriple::create(&input(triple)?);
         let target = Target::from_triple(&triple)?;
+        if e.release {
+            e.fast_math = math::FastMath::configured()
+                .ok_or_else(|| fatal("GODOT_LLVM_FAST_MATH must be strict, balanced or fast"))?;
+        }
         let level = match e.opt_level {
             0 => OptimizationLevel::None,
             1 => OptimizationLevel::Less,

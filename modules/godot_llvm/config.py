@@ -8,8 +8,13 @@ def can_build(env, platform):
 
 
 def configure(env):
-    # GDScript's SCsub runs before ours. Both modules need the same mode.
-    env["godot_llvm_shader_ir"] = env.editor_build and os.environ.get("GODOT_LLVM_SHADER_IR") == "1"
+    # OpenGL-only builds have no glslang stage to compile.
+    shader_ir = os.environ.get("GODOT_LLVM_SHADER_IR", "on")
+    if env.editor_build and shader_ir not in ("on", "off"):
+        raise ValueError("GODOT_LLVM_SHADER_IR must be on or off")
+    env["godot_llvm_shader_ir"] = env.editor_build and shader_ir == "on" and any(
+        env[driver] for driver in ("vulkan", "d3d12", "metal", "webgpu")
+    )
     generated = env["godot_llvm_generated"]
     if generated and not env.editor_build:
         manifest = Path(generated) / "godot_llvm.objects"

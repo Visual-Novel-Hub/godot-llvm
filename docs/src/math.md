@@ -39,12 +39,36 @@ All checks precede the result store. Calls with side effects run only once. Both
 | Bounds and signs | `absi`, `absf`, `signi`, `signf`, `mini`, `minf`, `maxi`, `maxf`, `clampi`, `clampf`. Generic `min`, `max` and `clamp` require arguments of the same numeric type. |
 | Rounding | `floori`, `floorf`, `ceili`, `ceilf`, `roundi`, `roundf` and numeric versions of `abs`, `sign`, `floor`, `ceil`, `round` |
 | Interpolation | `lerpf`, `inverse_lerp`, `move_toward` |
+| Hyperbolic | `sinh`, `cosh`, `tanh` |
 | Angles | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `deg_to_rad`, `rad_to_deg` |
 | Other functions | `sqrt`, `pow`, `exp`, `log`, `fmod`, `is_nan`, `is_inf`, `is_finite` |
 
-GDScript `float` arithmetic uses double precision and rounds multiplication and addition separately, as in the VM. This matters when a result falls near a boundary such as the wrap point of `fposmod`.
+LLVM 23 has intrinsics for the three hyperbolic functions above. The target may implement them using a system library. GDScript calls to `asinh`, `acosh` and `atanh` still use Godot utilities.
 
-Release builds allow LLVM to contract single-precision vector arithmetic into fused multiply-add (FMA) instructions. On supported CPUs the low bits of a vector result can differ from the VM's result. Reassociation of sums and assumptions that inputs exclude NaN or infinity remain disabled. Debug builds omit `contract`. LLVM may implement a math function by calling a system library.
+## Math modes
+
+Set `GODOT_LLVM_FAST_MATH` before starting the editor. The default is `balanced`.
+The editor reads the setting once and uses it for both release scripts and MLIR shaders.
+For example, to test faster math on an Android export, run
+
+```sh
+GODOT_LLVM_FAST_MATH=fast GODOT_LLVM_SHADER_IR=on \
+  "$editor" --path "$project" --export-pack Android "$PWD/game.zip"
+```
+
+| Mode | GDScript release | MLIR shaders |
+|---|---|---|
+| `strict` | Omit optional fast-math flags. | Mark eligible floating-point arithmetic with `NoContraction`. Explicit `fma` calls remain fused. |
+| `balanced` | Permit multiply-add contraction for single-precision vector math. Round GDScript double multiplication and addition separately. | Preserve source precision and contraction controls. |
+| `fast` | Permit reassociation and contraction including doubles, reciprocal division and approximations for selected LLVM math intrinsics. | At O2 and O3, fuse eligible single-use float32 products and sums and narrow eligible medium or low precision chains in Vulkan stages that already require Float16. |
+
+Debug script exports omit fast-math flags in all modes. The compiler never assumes all values are finite.
+Even a small rounding difference can change a branch, a pixel or an animation at a `fposmod` boundary.
+Compare outputs and frame times on your target before shipping `fast`.
+Math mode is independent of `godot_llvm/export/strict`, which controls compiler fallback.
+
+Changing the mode invalidates the shader cache key. Restart the editor, export again and relink the template.
+Regenerate training profiles after a mode change. The optional [MLIR backend](development.md#compile-shader-stages-with-mlir) requires a source build.
 
 ## Integers and booleans
 

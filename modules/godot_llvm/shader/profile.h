@@ -8,6 +8,8 @@
 namespace shader_profile {
 struct Options {
 	int level;
+	int math;
+	bool enabled;
 	bool lto;
 	bool training;
 	String output;

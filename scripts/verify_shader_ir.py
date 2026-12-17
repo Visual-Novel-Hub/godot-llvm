@@ -178,8 +178,11 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
             settings.write("\n[godot_llvm]\nexport/strict=true\n")
     cmd = [editor, "--path", project, "--script", "test.gd", "--minimized",
            "--audio-driver", "Dummy", "--rendering-driver", driver, "--quit-after", "60"]
-    env = dict(os.environ, GODOT_LLVM_SHADER_IR=str(enabled), GODOT_LLVM_SHADER_TRACE="1",
+    env = dict(os.environ, GODOT_LLVM_SHADER_IR="on" if enabled else "off", GODOT_LLVM_SHADER_TRACE="1",
                GODOT_LLVM_SHADER_DUMP=str(dump), GODOT_LLVM_TEST_ENGINE=str(ENGINE))
+    if enabled and not strict and not options:
+        # Exercise the default editor launch separately from explicit on/off.
+        env.pop("GODOT_LLVM_SHADER_IR")
     if options:
         env.update(options)
     print(f"Running {log.relative_to(OUT)} with {'MLIR' if enabled else 'glslang'}, strict={strict}", flush=True)
@@ -210,7 +213,7 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
     ):
         expected = MLIR if enabled else GLSLANG
         if label not in stages or stages[label][0] != expected:
-            raise RuntimeError(f"Expected generator {expected} for {label}. Check GODOT_LLVM_SHADER_IR=1 and {log}")
+            raise RuntimeError(f"Expected generator {expected} for {label}. Check GODOT_LLVM_SHADER_IR=on and {log}")
     if driver == "metal" and any(marker not in text for marker in (
         "Integer dot values 144", "Invocation pixels 8192", "Narrow storage bytes 256",
     )):
@@ -253,20 +256,88 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
     return {**hashes, "GPU": gpu[0], "Atomic image": image[0]}, stages["fragment"][1]
 
 
+def check_math_modes(editor, driver, root):
+    for index, mode in enumerate(("strict", "balanced", "fast")):
+        project = shutil.copytree(ROOT / "tests/shader_ir", root / f"math-{mode}",
+                                  ignore=shutil.ignore_patterns(".godot"))
+        with (project / "project.godot").open("a") as settings:
+            settings.write("\n[godot_llvm]\nexport/strict=true\n")
+        env = dict(os.environ, GODOT_LLVM_SHADER_IR="on", GODOT_LLVM_SHADER_TRACE="1",
+                   GODOT_LLVM_OPT_LEVEL="2", GODOT_LLVM_LTO="0", GODOT_LLVM_PROFILE_GENERATE="0",
+                   GODOT_LLVM_PROFILE_USE="", GODOT_LLVM_FAST_MATH=mode, GODOT_LLVM_SHADER_DUMP="")
+        log = project / "run.log"
+        with log.open("wb") as stream:
+            subprocess.run([editor, "--path", project, "--script", "math_modes.gd", "--minimized",
+                            "--audio-driver", "Dummy", "--rendering-driver", driver, "--quit-after", "60"],
+                           env=env, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=600)
+        text = log.read_text()
+        if ("ERROR:" in text or " rejected " in text or " fallback " in text
+                or not re.search(rf"math={index} small=3 promoted=2 ", text)):
+            raise RuntimeError(f"Failed math mode or call promotion check, see {log}")
+        code = list(instructions((project / "math_modes.spv").read_bytes(), 0x10600))
+        precise = {a[0] for op, a in code if op == 71 and a[1] == 42}
+        arithmetic = {a[1] for op, a in code if op in (129, 133)}
+        fused = [a for op, a in code if op == 12 and a[3] == 50]
+        if (len(precise & arithmetic) < 2 or (arithmetic <= precise) != (mode == "strict")
+                or len(fused) != int(mode == "fast") or any(op == 17 and a[0] == 9 for op, a in code)):
+            raise RuntimeError(f"Unexpected contraction or Float16 requirement, see {log}")
+        half = list(instructions((project / "math_half.spv").read_bytes(), 0x10600))
+        types = {a[0] for op, a in half if op == 22 and a[1] == 16}
+        half_ops = [op for op, a in half if op in (129, 133) and a[0] in types]
+        if len(half_ops) != (3 if mode == "fast" else 1):
+            raise RuntimeError(f"Unexpected half arithmetic {half_ops}, see {log}")
+        data = (project / "matrix_lifetime.spv").read_bytes()
+        matrix = list(instructions(data, 0x10600))
+        types = {a[0] for op, a in matrix if op == 24}  # OpTypeMatrix
+        locals_ = {a[1] for op, a in matrix if op == 59 and a[2] == 7}
+        loads = [i for i, (op, a) in enumerate(matrix)
+                 if op == 61 and a[0] in types and a[2] not in locals_]
+        branch = next((i for i, (op, _) in enumerate(matrix) if op == 250), -1)
+        if len(loads) != 2 or not loads[0] < branch < loads[1]:
+            raise RuntimeError(f"Matrix load shared across a branch, see {log}")
+        if any(op == 82 and a[0] in types for op, a in matrix):
+            raise RuntimeError(f"Partial update copied an entire matrix, see {log}")
+        # This fixture has no forward declarations. After ID compaction the
+        # header bound is exactly one plus the number of result-producing ops.
+        no_result = {5, 6, 14, 15, 16, 17, 56, 62, 71, 72, 247, 249, 250, 253}
+        if struct.unpack_from("<I", data, 12)[0] != 1 + sum(op not in no_result for op, _ in matrix):
+            raise RuntimeError(f"SPIR-V IDs are not compact, see {log}")
+        lanes = list(instructions((project / "live_lanes.spv").read_bytes(), 0x10600))
+        extracts = {a[1] for op, a in lanes if op == 81}
+        vectors = [a[2:4] for op, a in lanes if op == 80]
+        if len(extracts) != 2 or len(vectors) != 2 or any(set(pair) != extracts for pair in vectors):
+            raise RuntimeError(f"Expected both branches to reuse extracted lanes, see {log}")
+        uniform = list(instructions((project / "uniform_lifetime.spv").read_bytes(), 0x10600))
+        floats = {a[0] for op, a in uniform if op == 22}
+        wide = {a[0] for op, a in uniform if op == 23 and a[1] in floats and a[2] == 4}
+        scalar_loads = [a for op, a in uniform if op == 61 and a[0] in floats]
+        vector_loads = [i for i, (op, a) in enumerate(uniform) if op == 61 and a[0] in wide]
+        if (len(scalar_loads) != 1 or len(vector_loads) != 2
+                or not any(op == 62 for op, _ in uniform[vector_loads[0]:vector_loads[1]])):
+            raise RuntimeError(f"Expected adjacent scalar reuse and separate vec4 loads, see {log}")
+        image = list(instructions((project / "image_lifetime.spv").read_bytes(), 0x10600))
+        reads = {a[1] for op, a in image if op == 98}  # OpImageRead
+        if (len(reads) != 1 or not any(op == 79 and a[2] in reads and a[4:] == (0, 1) for op, a in image)
+                or any(op == 81 and a[2] in reads for op, a in image)):
+            raise RuntimeError(f"Expected the RG shuffle to release the wide image result, see {log}")
+    print("Math modes preserved precise arithmetic and matched GPU results. FP16 remained feature-gated.")
+
+
 def check_optimizations(editor, driver, root, reference):
     profile = root / "training.prof"
     for level in range(4):
         dump = root / f"O{level}"
         dump.mkdir()
-        options = dict(GODOT_LLVM_OPT_LEVEL=str(level), GODOT_LLVM_LTO=str(int(level == 3)),
+        options = dict(GODOT_LLVM_OPT_LEVEL=str(level), GODOT_LLVM_LTO=("off", "thin", "off", "full")[level],
                        GODOT_LLVM_PROFILE_GENERATE=str(int(level == 2)), GODOT_LLVM_PROFILE_OUT=str(profile),
                        GODOT_LLVM_PROFILE_USE=str(profile) if level == 3 else "")
         results, _ = run(editor, driver, 1, dump, True, options=options)
         if results != reference:
             raise RuntimeError(f"O{level} changed GPU results, see {dump}")
         trace = (dump / "run.log").read_text()
-        if not re.search(rf"^godot-llvm passes \d+ O{level} ", trace, re.M):
-            raise RuntimeError(f"Missing O{level} trace, see {dump}")
+        lto = int(options["GODOT_LLVM_LTO"] != "off")
+        if not re.search(rf"^godot-llvm passes \d+ O{level} lto={lto} ", trace, re.M):
+            raise RuntimeError(f"Missing O{level} lto={lto} trace, see {dump}")
         if level == 2:
             rows = Path(f"{profile}.shaders").read_text().splitlines()
             if rows[0] != "godot-llvm/shader-binds/1" or not any(int(row.split()[1]) for row in rows[1:]):
@@ -328,6 +399,7 @@ if __name__ == "__main__":
         raise RuntimeError(f"Expected fewer fragment arithmetic instructions, got {before} -> {after}")
     if args.optimizations:
         check_optimizations(args.editor.resolve(), args.driver, dump, reference)
+        check_math_modes(args.editor.resolve(), args.driver, dump)
     print(f"Identical triangle and viewport pixels. Fragment arithmetic {before} -> {after}.")
     print("Both switch shaders contain OpSwitch and match 4096 CPU results.")
     print("Both paths match CPU results for DirectionalLightData and std140 to std430 structure copies.")

@@ -55,6 +55,8 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
       PYTHONUTF8: "1"
+      # These standalone ZIPs ship LLVM without MLIR or SPIRV-Tools.
+      GODOT_LLVM_SHADER_IR: "off"
     defaults:
       run:
         shell: bash

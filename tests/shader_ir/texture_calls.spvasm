@@ -1,0 +1,45 @@
+; The outer function receives one texture and passes a global texture
+; to another function. Both calls need their texture types rewritten.
+OpCapability Shader
+OpCapability ImageQuery
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %first DescriptorSet 0
+OpDecorate %first Binding 0
+OpDecorate %second DescriptorSet 0
+OpDecorate %second Binding 1
+%void = OpTypeVoid
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%ptr = OpTypePointer UniformConstant %image
+%first = OpVariable %ptr UniformConstant
+%second = OpVariable %ptr UniformConstant
+%output = OpTypePointer Output %int
+%out = OpVariable %output Output
+%entry_type = OpTypeFunction %void
+%query_type = OpTypeFunction %int %ptr
+%main = OpFunction %void None %entry_type
+%entry = OpLabel
+%result = OpFunctionCall %int %outer %first
+OpStore %out %result
+OpReturn
+OpFunctionEnd
+%outer = OpFunction %int None %query_type
+%a = OpFunctionParameter %ptr
+%outer_body = OpLabel
+%image_a = OpLoad %image %a
+%x = OpImageQueryLevels %int %image_a
+%y = OpFunctionCall %int %inner %second
+%sum = OpIAdd %int %x %y
+OpReturnValue %sum
+OpFunctionEnd
+%inner = OpFunction %int None %query_type
+%b = OpFunctionParameter %ptr
+%inner_body = OpLabel
+%image_b = OpLoad %image %b
+%levels = OpImageQueryLevels %int %image_b
+OpReturnValue %levels
+OpFunctionEnd

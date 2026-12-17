@@ -4,13 +4,66 @@ use std::fs;
 
 #[test]
 fn shared_optimization_levels() {
-    assert_eq!(parse_opt_level(""), 2);
+    assert_eq!(parse_opt_level(""), 3);
     for level in 0..=3 {
         assert_eq!(parse_opt_level(&level.to_string()), level);
         assert_eq!(parse_opt_level(&format!("O{level}")), level);
     }
     for invalid in ["4", "-1", "O", "fast"] {
         assert_eq!(parse_opt_level(invalid), -1);
+    }
+}
+
+#[test]
+fn lto_settings() {
+    for value in ["", "0", "off"] {
+        assert_eq!(Lto::parse(value), Lto::Off);
+    }
+    for value in ["1", "on", "full"] {
+        assert_eq!(Lto::parse(value), Lto::Full);
+    }
+    assert_eq!(Lto::parse("thin"), Lto::Thin);
+    assert_eq!(Lto::parse("other"), Lto::Invalid);
+}
+
+#[test]
+fn thin_lto_inlines_across_objects_without_exporting_a_second_definition() {
+    use inkwell::memory_buffer::MemoryBuffer;
+    let session = session(c"x86_64-unknown-linux-gnu", 1);
+    let e = unsafe { &*session.0 };
+    let machine = e.machine.as_ref().unwrap();
+    let mut project = lto::ThinProject::default();
+    let caller = path("thin-caller");
+    let callee = path("thin-callee");
+    for (file, ir) in [
+        (
+            &caller,
+            "declare i64 @leaf(i64)\ndefine i64 @caller() { %v = call i64 @leaf(i64 3)\nret i64 %v }",
+        ),
+        (
+            &callee,
+            "define i64 @leaf(i64 %v) { %r = add i64 %v, 4\nret i64 %r }",
+        ),
+    ] {
+        let c = Context::create();
+        let m = c
+            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+                ir.as_bytes(),
+                "test",
+            ))
+            .unwrap();
+        m.set_triple(&machine.get_triple());
+        m.set_data_layout(&machine.get_target_data().get_data_layout());
+        optimize(machine, &m, true, 3, e.fast_math, "thinlto-pre-link").unwrap();
+        project.add(&m, file.to_str().unwrap().into()).unwrap();
+    }
+    project.emit(machine, 3).unwrap();
+    for (file, owns_leaf) in [(caller, false), (callee, true)] {
+        let file = file.to_str().unwrap();
+        let object = fs::read(file).unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(object.windows(4).any(|s| s == b"leaf"), owns_leaf);
+        assert_eq!(object.windows(6).any(|s| s == b"caller"), !owns_leaf);
     }
 }
 
@@ -835,7 +888,7 @@ fn frame_scalar_chain_branches_without_materializing_the_result() {
     f.emit("line", &[7], None).unwrap();
     f.control("endif", 0).unwrap();
     f.finish().unwrap();
-    math::allow_contract(&f.module).unwrap();
+    math::apply_fast_math(&f.module, math::FastMath::Balanced).unwrap();
     f.module.verify().unwrap();
     let ir = f.module.print_to_string().to_string();
     for op in [
@@ -1814,4 +1867,92 @@ fn mutual_tail_steps_share_one_dispatch_loop() {
         !ir.contains("call i32 @first(") && !ir.contains("call i32 @second("),
         "{ir}"
     );
+}
+
+#[test]
+fn shared_math_mode_and_llvm_intrinsics() {
+    use math::FastMath::{self, Balanced, Fast, Strict};
+    assert_eq!(FastMath::parse(""), Some(Balanced));
+    assert_eq!(FastMath::parse("balanced"), Some(Balanced));
+    assert_eq!(FastMath::parse("strict"), Some(Strict));
+    assert_eq!(FastMath::parse("fast"), Some(Fast));
+    assert_eq!(FastMath::parse("1"), None);
+    for mode in [Strict, Balanced, Fast] {
+        let c = Context::create();
+        let m = c.create_module("math");
+        let b = c.create_builder();
+        let double = c.f64_type();
+        let f = m.add_function("test", double.fn_type(&[double.into()], false), None);
+        b.position_at_end(c.append_basic_block(f, "entry"));
+        let x = f.get_first_param().unwrap().into_float_value();
+        let math = math::Math::new(&c, &b, &m);
+        let mut y = x;
+        for op in ["sinh", "cosh", "tanh"] {
+            assert_eq!(
+                math::result(false, op, &[function::FLOAT]),
+                Some(function::FLOAT)
+            );
+            y = math.utility(op, &[y.into()]).unwrap().into_float_value();
+        }
+        let sum = b.build_float_add(x, y, "sum").unwrap();
+        let ratio = b.build_float_div(sum, x, "ratio").unwrap();
+        let small = b.build_float_trunc(x, c.f32_type(), "single").unwrap();
+        b.build_float_mul(small, small, "product").unwrap();
+        b.build_return(Some(&ratio)).unwrap();
+        math::apply_fast_math(&m, mode).unwrap();
+        m.verify().unwrap();
+        let ir = m.print_to_string().to_string();
+        for op in ["sinh", "cosh", "tanh"] {
+            assert!(ir.contains(&format!("@llvm.{op}.f64")), "{ir}");
+        }
+        assert_eq!(
+            ir.contains("call afn double @llvm.tanh"),
+            mode == Fast,
+            "{ir}"
+        );
+        assert_eq!(ir.contains("fdiv arcp"), mode == Fast, "{ir}");
+        assert_eq!(
+            ir.contains("fadd reassoc contract double"),
+            mode == Fast,
+            "{ir}"
+        );
+        assert_eq!(ir.contains("contract float"), mode != Strict, "{ir}");
+        assert!(!ir.contains("nnan") && !ir.contains("ninf"), "{ir}");
+    }
+}
+
+#[test]
+fn hyperbolic_intrinsics_emit_native_objects() {
+    for triple in [
+        c"aarch64-linux-android24",
+        c"x86_64-pc-windows-msvc",
+        c"arm64-apple-macosx13.0",
+        c"x86_64-unknown-linux-gnu",
+        c"wasm32-unknown-emscripten",
+    ] {
+        let owner = session(triple, 1);
+        let machine = unsafe { &*owner.0 }.machine.as_ref().unwrap();
+        let c = Context::create();
+        let m = module(&c, machine, "hyperbolic");
+        let b = c.create_builder();
+        let double = c.f64_type();
+        let math = math::Math::new(&c, &b, &m);
+        for name in ["sinh", "cosh", "tanh"] {
+            let f = m.add_function(
+                &format!("test_{name}"),
+                double.fn_type(&[double.into()], false),
+                None,
+            );
+            b.position_at_end(c.append_basic_block(f, "entry"));
+            let y = math.utility(name, &[f.get_first_param().unwrap()]).unwrap();
+            b.build_return(Some(&y)).unwrap();
+        }
+        math::apply_fast_math(&m, math::FastMath::Fast).unwrap();
+        m.verify().unwrap();
+        m.run_passes("default<O2>", machine, PassBuilderOptions::create())
+            .unwrap();
+        machine
+            .write_to_memory_buffer(&m, FileType::Object)
+            .unwrap();
+    }
 }

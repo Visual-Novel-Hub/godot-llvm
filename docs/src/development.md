@@ -34,7 +34,8 @@ The job prints the device name and saves the individual runs in the `metal-shade
 
 ## Compile shader stages with MLIR
 
-Build the editor with `GODOT_LLVM_SHADER_IR=1`. The switch retains its historical name.
+Editors with RenderingDevice build and run the MLIR backend by default.
+`GODOT_LLVM_SHADER_IR` accepts only `on` and `off`. Set it to `off` at build time to omit MLIR or at launch to compare with glslang in normal mode.
 Use the bundled glslang module, MLIR headers and shared library from the same LLVM 23.1
 installation as `llvm-config`, and SPIRV-Tools. The build looks for `spirv-opt` and
 `spirv-val` on `PATH` and then in `target/spirv-tools/bin`. Keep both tools at their
@@ -45,7 +46,7 @@ to use the command-line tools.
 On Apple Silicon, build with Metal and the optional WebGPU baker to check both targets.
 
 ```sh
-GODOT_LLVM_SHADER_IR=1 python3 scripts/build.py platform=macos arch=arm64 \
+python3 scripts/build.py platform=macos arch=arm64 \
   target=editor vulkan=no metal=yes webgpu=yes
 engine=$(python3 scripts/build.py --prepare | tail -1)
 editor="$engine/bin/godot.macos.editor.arm64"
@@ -99,8 +100,8 @@ Set `GODOT_LLVM_OPT_LEVEL` at editor launch. Higher levels include the preceding
 |---|---|
 | O0 | Import, verify, promote local storage to SSA, emit and validate the stage. |
 | O1 | Fold multiplication by a scalar one. |
-| O2 (default) | Share expressions and addresses, fold constant channels, hoist invariant arithmetic, tile small loops, simplify SPIR-V and remove dead code. |
-| O3 | Also inline shader helpers and remove dead functions. |
+| O2 | Share expressions and addresses, fold constant channels, hoist invariant arithmetic, tile small loops, simplify SPIR-V and remove dead code. |
+| O3 (default) | Also inline shader helpers and remove dead functions. |
 
 Fragment shaders can use `texture(sampler, uv, bias)`. The compiler preserves
 the bias as a SPIR-V image operand. It places each `OpSampledImage` in the
@@ -124,8 +125,32 @@ At O2 and O3 the compiler can move arithmetic out of a loop when the operands
 are invariant and it is safe to execute the operation even for zero iterations.
 This pass leaves memory reads, derivatives, samples and synchronization in place.
 
-At O2 and O3 the compiler drops unused loop arguments and delays pure arithmetic
-until its first use in the same block when the operands are already live there.
+At O2 and O3 the compiler drops unused loop arguments. Within a block it can
+delay pure arithmetic when the result is wider than the inputs kept alive by
+the delay. It can also advance a computation when it frees more components
+than it produces, after the last other use of each input counted as freed.
+It can recompute a cheap extraction, bitcast or negation at a distant second
+use if its inputs are still live. If all nested uses of a narrowed vector
+extract components already available in the outer block, the compiler reuses
+those components. This can release the original vector before a loop.
+
+A helper with one straight-line scalar or vector output can return it as an
+SSA value. An `inout` argument supplies the initial value if the body reads it
+before assignment. A small leaf helper may be inlined after checking its
+instruction count, temporary widths and number of call sites. Late cleanup
+stays within each block. Only fragment stages without partial stores to local
+matrices use late access-chain conversion. A component update can keep two
+full matrices live. In vertex and compute loops, extracting one component
+can keep a full vector live alongside its narrower shuffle.
+MLIR can reuse a read-only input, uniform or push constant load inside a
+block. A scalar load may span four intervening operations and a `vec4` load
+may span one. Constants and address calculations do not count. Calls and
+nested regions end reuse. The final SPIRV-Tools passes leave this decision
+to MLIR so wide values can be released before a distant second read.
+After dead code removal, SPIRV-Tools compacts result IDs before validation.
+This keeps ID deltas small for Godot's SMOL-V and Zstandard compression.
+The trace records these changes as `promoted`, `small`, `scheduled` and `remat`.
+See [math modes](math.md#math-modes) for optional `fused` and `half` rewrites.
 SPIRV-Tools can split function-local aggregates with up to 64 members. For
 example, inlining a function that reads one field of a large scene structure
 allows the optimizer to eliminate copies of the other fields. It also converts
@@ -133,6 +158,10 @@ eligible joins to `OpSelect` when both inputs are already available.
 
 Web stages with a loop `break` skip `--ssa-rewrite` and `--merge-blocks` because
 Tint can lose the scope of values at loop exits. Direct SSA remains enabled.
+When converting texture arguments, Tint visits callees first so that cloning
+a helper preserves its updated calls. A SPIR-V selection can also end in
+`OpUnreachable` after both branches return. The WGSL writer omits the
+synthetic zero return when every arm of the final `if` returns a value.
 Inspect the `.spirv.mlir` dump for source locations and the final `.spv` for
 `OpPhi` and `OpSelect`.
 
@@ -145,7 +174,8 @@ render passes separate. Eligible counted loops start at zero and run a multiple 
 four iterations up to 256. The backend fully unrolls four or eight iterations and
 groups longer loops in fours. It preserves the order of invocations and barriers.
 
-`GODOT_LLVM_LTO=1` enables inlining within each stage at O1 or higher.
+Both `GODOT_LLVM_LTO=thin` and `GODOT_LLVM_LTO=full` enable inlining within each stage at O1 or higher.
+Each stage is a single module, so both modes use the same shader passes.
 The SPIR-V optimizer preserves bindings and specialization constants.
 
 For profile-guided inlining, run a representative scene to normal exit, then start the editor again.
@@ -154,13 +184,13 @@ For profile-guided inlining, run a representative scene to normal exit, then sta
 profile="$PWD/target/game.prof"
 GODOT_LLVM_PROFILE_GENERATE=1 GODOT_LLVM_PROFILE_OUT="$profile" \
   "$editor" --path "$project"
-GODOT_LLVM_PROFILE_USE="$profile" GODOT_LLVM_OPT_LEVEL=3 GODOT_LLVM_LTO=1 \
+GODOT_LLVM_PROFILE_USE="$profile" GODOT_LLVM_OPT_LEVEL=3 GODOT_LLVM_LTO=full \
   "$editor" --path "$project"
 ```
 
 Training bypasses the shader cache. The editor records pipeline binding counts in
-`game.prof.shaders` under the SHA-256 of each pre-optimization MLIR module, including
-its target. Regenerate profiles when moving from the previous compiler. A positive
+`game.prof.shaders` under a SHA-256 key covering the shared math mode, target
+and pre-optimization MLIR module. Regenerate profiles when moving from the previous compiler. A positive
 count enables inlining at O1 or higher. Stages with zero bindings use at most O1
 and skip optional SPIR-V passes. Unmatched stages use the configured settings.
 These counts measure CPU pipeline bindings. Use GPU timestamps for execution time.

@@ -81,7 +81,7 @@ the packaged Vulkan groups with the hashes reported by the running renderer.
 It reports requests for versions absent from the APK separately.
 Pass `--require-complete` to fail on any miss or Vulkan pipeline creation
 error in the recorded workload.
-Use `--glslang` when checking a reference export made with `GODOT_LLVM_SHADER_IR=0`.
+Use `--glslang` when checking a reference export made with `GODOT_LLVM_SHADER_IR=off`.
 Start with fresh app data on a test device so the user cache cannot hide a missing version.
 
 Check the driver and renderer in the device log after installation.

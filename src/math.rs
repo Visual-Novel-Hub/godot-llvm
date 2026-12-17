@@ -64,7 +64,8 @@ pub fn result(method: bool, name: &str, tags: &[u32]) -> Option<u32> {
         ("is_nan" | "is_inf" | "is_finite", 1) => Some(BOOL),
         (
             "absf" | "signf" | "floorf" | "ceilf" | "roundf" | "deg_to_rad" | "rad_to_deg" | "sqrt"
-            | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "log",
+            | "sin" | "cos" | "tan" | "sinh" | "cosh" | "tanh" | "asin" | "acos" | "atan" | "exp"
+            | "log",
             1,
         )
         | ("minf" | "maxf" | "pow" | "fmod" | "atan2", 2)
@@ -388,7 +389,7 @@ impl<'a, 'c> Math<'a, 'c> {
             "floorf" => unary("llvm.floor")?.into(),
             "ceilf" => unary("llvm.ceil")?.into(),
             "roundf" => unary("llvm.round")?.into(),
-            "sqrt" | "sin" | "cos" | "tan" | "atan" | "log" | "exp" => {
+            "sqrt" | "sin" | "cos" | "tan" | "sinh" | "cosh" | "tanh" | "atan" | "log" | "exp" => {
                 unary(&format!("llvm.{name}"))?.into()
             }
             "asin" | "acos" => self
@@ -689,20 +690,86 @@ impl<'a, 'c> Math<'a, 'c> {
     }
 }
 
-// Keep separate rounding for GDScript floats (double). Even one ULP
-// before fposmod can change an animation by an entire period. The
-// single-precision vector path still permits contraction.
-pub fn allow_contract(module: &Module<'_>) -> Result<()> {
-    use inkwell::values::{FastMathFlags, InstructionOpcode as Op};
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(i32)]
+pub enum FastMath {
+    Strict,
+    Balanced,
+    Fast,
+}
+
+impl FastMath {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "strict" => Some(Self::Strict),
+            "" | "balanced" => Some(Self::Balanced),
+            "fast" => Some(Self::Fast),
+            _ => None,
+        }
+    }
+
+    pub fn configured() -> Option<Self> {
+        static MODE: std::sync::OnceLock<Option<FastMath>> = std::sync::OnceLock::new();
+        *MODE
+            .get_or_init(|| Self::parse(&std::env::var("GODOT_LLVM_FAST_MATH").unwrap_or_default()))
+    }
+}
+
+// Balanced keeps separate rounding for GDScript doubles. Even one ULP
+// before fposmod can change an animation by an entire period. Never promise
+// finite inputs: frame guards and is_nan/is_inf must keep working in fast mode.
+pub fn apply_fast_math(module: &Module<'_>, mode: FastMath) -> Result<()> {
+    use inkwell::values::{CallSiteValue, FastMathFlags as Flags, InstructionOpcode as Op};
+    if mode == FastMath::Strict {
+        return Ok(());
+    }
     for fun in module.get_functions() {
         for bb in fun.get_basic_blocks() {
             for ins in bb.get_instructions() {
-                if matches!(ins.get_opcode(), Op::FAdd | Op::FSub | Op::FMul)
-                    && ins.get_type() != module.get_context().f64_type().into()
-                {
-                    ins.set_fast_math_flags(FastMathFlags::AllowContract)
-                        .map_err(|_| fatal("cannot set contract flag"))?;
-                }
+                let flags = match ins.get_opcode() {
+                    Op::FAdd | Op::FSub | Op::FMul if mode == FastMath::Fast => {
+                        Flags::AllowContract | Flags::AllowReassoc
+                    }
+                    Op::FDiv if mode == FastMath::Fast => Flags::AllowReciprocal,
+                    Op::FAdd | Op::FSub | Op::FMul
+                        if ins.get_type() != module.get_context().f64_type().into() =>
+                    {
+                        Flags::AllowContract
+                    }
+                    Op::Call if mode == FastMath::Fast => {
+                        let Some(f) = CallSiteValue::try_from(ins)
+                            .ok()
+                            .and_then(|c| c.get_called_fn_value())
+                        else {
+                            continue;
+                        };
+                        let name = f.get_name().to_bytes();
+                        if !matches!(
+                            name,
+                            b"llvm.sin.f64"
+                                | b"llvm.cos.f64"
+                                | b"llvm.tan.f64"
+                                | b"llvm.sinh.f64"
+                                | b"llvm.cosh.f64"
+                                | b"llvm.tanh.f64"
+                                | b"llvm.asin.f64"
+                                | b"llvm.acos.f64"
+                                | b"llvm.atan.f64"
+                                | b"llvm.atan2.f64"
+                                | b"llvm.exp.f64"
+                                | b"llvm.log.f64"
+                                | b"llvm.pow.f64"
+                                | b"llvm.sqrt.f64"
+                                | b"llvm.sqrt.f32"
+                        ) {
+                            continue;
+                        }
+                        Flags::ApproxFunc
+                    }
+                    _ => continue,
+                };
+                ins.set_fast_math_flags(flags)
+                    .map_err(|_| fatal("cannot set math flags"))?;
             }
         }
     }

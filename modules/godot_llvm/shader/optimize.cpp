@@ -21,8 +21,7 @@ Mode shader_mode() {
 	if (bool(GLOBAL_GET(GodotLLVM::SETTING_STRICT))) {
 		return Mode::Strict;
 	}
-	const char *mode = std::getenv("GODOT_LLVM_SHADER_IR");
-	return mode && strcmp(mode, "0") == 0 ? Mode::Disabled : Mode::Normal;
+	return shader_profile::options().enabled ? Mode::Normal : Mode::Disabled;
 }
 
 bool write_words(const String &path, const std::vector<uint32_t> &words) {
@@ -45,13 +44,14 @@ struct Plan {
 
 bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &dump, Plan &plan) {
 	const auto &config = shader_profile::options();
+	stage.math = shader_ir::MathMode(config.math);
 	const bool profile = config.training || !config.digest.is_empty();
 	auto choose = [&](const std::string &before) {
 		if (!dump.is_empty()) {
 			dump_ir(dump + ".before.mlir", before);
 		}
 		if (profile) {
-			plan.key = String::utf8(before.c_str()).sha256_text();
+			plan.key = (itos(config.math) + ":" + String::utf8(before.c_str())).sha256_text();
 			auto found = config.binds.find(plan.key);
 			if (found != config.binds.end()) {
 				plan.binds = found->second;
@@ -103,7 +103,23 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 						 // After inlining and promotion, some branches only pick between
 						 // dominating values. Collapse these joins and clean up empty blocks.
 						 "--if-conversion", "--eliminate-dead-inserts", "--vector-dce", "--simplify-instructions",
-						 "--eliminate-dead-branches", "--eliminate-dead-code-aggressive", "--cfg-cleanup", "--merge-blocks" }) {
+						 "--eliminate-dead-branches", "--eliminate-dead-code-aggressive", "--cfg-cleanup", "--merge-blocks",
+						 // Keep the late promotion block-local. A second SSA rewrite
+						 // can carry whole vectors through fragment lighting loops.
+						 "--convert-local-access-chains", "--eliminate-local-single-block", "--eliminate-dead-code-aggressive",
+						 "--simplify-instructions", "--eliminate-dead-inserts", "--vector-dce", "--eliminate-dead-code-aggressive",
+						 // Fold extracts exposed by vector DCE. Leave load sharing to
+						 // MLIR so even block-local CSE cannot extend wide live ranges.
+						 "--simplify-instructions", "--eliminate-dead-code-aggressive",
+						 // Close ID gaps after DCE to improve SMOL-V delta encoding.
+						 "--compact-ids" }) {
+				// In vertex and compute loops a lane read can become an extract
+				// from a vec4 that now stays live alongside its narrower shuffle.
+				// A partial matrix store can similarly keep two matrices live.
+				if (strcmp(pass, "--convert-local-access-chains") == 0 &&
+						(stage.source.getStage() != EShLangFragment || stage.partial_matrix_store)) {
+					continue;
+				}
 				// Tint can lose the scope of a loop result at a break after
 				// promotion or CFG merging (e.g. SdfgiDebugShaderRD).
 				if (stage.version == glslang::EShTargetSpv_1_3 && stage.loop_break &&
@@ -145,7 +161,7 @@ bool godot_llvm_shader_cache_key(String &key) {
 	if (!config.error.is_empty()) {
 		return false;
 	}
-	key = vformat("[godot-llvm/mlir-12/%d/O%d/%d/%s]", int(mode), config.level, int(config.lto), config.digest);
+	key = vformat("[godot-llvm/mlir-18/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
 	// Training must visit each stage, but exported groups still need the
 	// identity of the compiler that produced their (unprofiled) bytecode.
 	return !config.training;
@@ -160,9 +176,9 @@ Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> 
 	if (!config.error.is_empty()) {
 		if (r_error) {
 			*r_error = "godot-llvm: " + config.error;
-		} else {
-			ERR_PRINT(config.error);
 		}
+		// Headless imports can store the shader error without printing it.
+		ERR_PRINT_ONCE(config.error);
 		return ERR_INVALID_PARAMETER;
 	}
 	Plan plan;
@@ -187,8 +203,9 @@ Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> 
 	const auto *trace = std::getenv("GODOT_LLVM_SHADER_TRACE");
 	if (trace && strcmp(trace, "1") == 0) {
 		const char *status = ok ? "direct" : (strict ? "rejected" : "fallback");
-		fprintf(stderr, "godot-llvm passes %u O%d lto=%d binds=%lld mlir fold=%u share=%u inline=%d backend=%s\n",
-				n, config.level, int(config.lto), (long long)plan.binds, stage.folded, stage.shared, int(plan.inline_functions), stage.backend);
+		fprintf(stderr, "godot-llvm passes %u O%d lto=%d binds=%lld mlir fold=%u share=%u inline=%d math=%d small=%u promoted=%u scheduled=%u remat=%u fused=%u half=%u backend=%s\n",
+				n, config.level, int(config.lto), (long long)plan.binds, stage.folded, stage.shared, int(plan.inline_functions), config.math,
+				stage.inlined, stage.promoted, stage.scheduled, stage.rematerialized, stage.fused, stage.narrowed, stage.backend);
 		fprintf(stderr, "godot-llvm shader %u %s %s %s\n", n, kind, status, ok ? stage.environment : stage.error.c_str());
 	}
 	if (ok) {

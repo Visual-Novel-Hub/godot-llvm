@@ -62,7 +62,7 @@ def main():
         game = DEST / mode
         log = execute("export-" + mode, [binary("editor"), "--headless", "--path", PROJECT,
                                         "--export-pack", PRESET, game.with_suffix(".pck")],
-                      GODOT_LLVM_LTO="1", GODOT_LLVM_PROFILE_GENERATE=str(int(training)),
+                      GODOT_LLVM_LTO="on" if training else "full", GODOT_LLVM_PROFILE_GENERATE=str(int(training)),
                       GODOT_LLVM_PROFILE_USE="" if training else str(profile))
         require("godot-llvm VM " not in log and "in 1 objects" in log, log[-1200:])
         files = (folder / "godot_llvm.objects").read_text().splitlines()[7:]

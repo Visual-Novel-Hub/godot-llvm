@@ -42,10 +42,20 @@ namespace shader_profile {
 Options::Options() {
 	auto *os = OS::get_singleton();
 	level = godot_llvm_opt_level();
-	lto = os->get_environment("GODOT_LLVM_LTO") == "1";
+	math = godot_llvm_fast_math();
+	const String shader_ir = os->has_environment("GODOT_LLVM_SHADER_IR") ? os->get_environment("GODOT_LLVM_SHADER_IR") : "on";
+	enabled = shader_ir != "off";
+	const auto mode = godot_llvm_lto();
+	lto = mode != AOT_LTO_OFF;
 	training = os->get_environment("GODOT_LLVM_PROFILE_GENERATE") == "1";
 	const String input = os->get_environment("GODOT_LLVM_PROFILE_USE");
-	if (level < 0) {
+	if (shader_ir != "on" && shader_ir != "off") {
+		error = "GODOT_LLVM_SHADER_IR must be on or off";
+	} else if (mode == AOT_LTO_INVALID) {
+		error = "GODOT_LLVM_LTO must be off, thin, full or on (0 and 1 are also accepted)";
+	} else if (math < 0) {
+		error = "GODOT_LLVM_FAST_MATH must be strict, balanced or fast";
+	} else if (level < 0) {
 		error = "GODOT_LLVM_OPT_LEVEL must be 0, 1, 2 or 3";
 	} else if (training && !input.is_empty()) {
 		error = "select either shader profile generation or use";

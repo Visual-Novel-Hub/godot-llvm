@@ -7,6 +7,8 @@
 #include <vector>
 
 namespace shader_ir {
+enum class MathMode { Strict, Balanced, Fast };
+
 struct Stage {
 	const glslang::TIntermediate &source;
 	const char *environment;
@@ -19,6 +21,10 @@ struct Stage {
 	int level = 0;
 	bool scalar_layout = false;
 	bool loop_break = false;
+	MathMode math = MathMode::Balanced;
+	bool has_float16 = false;
+	bool partial_matrix_store = false;
+	unsigned inlined = 0, promoted = 0, scheduled = 0, rematerialized = 0, fused = 0, narrowed = 0;
 
 	// The profile lookup happens after import, before any optional rewrite.
 	bool compile(std::vector<uint32_t> &words,

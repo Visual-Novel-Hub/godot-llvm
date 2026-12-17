@@ -78,7 +78,7 @@ Test custom shaders on every required browser and adapter.
 | Path | Selection | Result |
 |---|---|---|
 | Standard desktop or Android | Use the normal editor and target template. | Godot uses its graphics backend. Compatibility uses the OpenGL shader path. |
-| Experimental MLIR | Build the editor with `GODOT_LLVM_SHADER_IR=1`. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
+| Experimental MLIR | Enabled by default in source builds with RenderingDevice. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
 | WebGPU at startup | Use `scripts/export_web.py` with `--runtime`. | The Web template converts uncached stages to WGSL in the browser. |
 | WebGPU at export | Build the editor with `webgpu=yes`. Run the final export in a graphics session. | The baker stores WGSL in the pack. The browser can still compile missing variants. |
 | WebGL 2 only | Build the [manual template](web.md#manual-export) with `webgpu=no` and `opengl3=yes`. | The browser uses Compatibility. |
@@ -89,8 +89,7 @@ The browser creates the final GPU pipelines. Neither Web path runs MLIR in the b
 
 ### MLIR stages and limits
 
-The release ZIPs include LLVM for GDScript. The MLIR compiler and WebGPU baker
-are separate source build options. The editor selects the target from the export
+The release ZIPs include LLVM for GDScript. Build from source for MLIR or the WebGPU baker. The editor selects the target from the export
 destination even when the editor uses a different graphics API.
 
 | Destination | SPIR-V | Validation environment | Next step |
@@ -111,7 +110,7 @@ Using the Mobile renderer in a browser still selects the Web target.
 
 Normal mode can fall back to glslang if MLIR compilation fails. In an MLIR editor,
 [strict mode](settings.md#strict-mode) reports an error instead. It takes precedence
-over `GODOT_LLVM_SHADER_IR=0`, which selects glslang for comparison in normal mode.
+over `GODOT_LLVM_SHADER_IR=off`, which selects glslang for comparison in normal mode.
 The [compiler reference](development.md#compile-shader-stages-with-mlir) covers the build,
 [optimization levels, profiles and dumps](development.md#shader-optimization).
 

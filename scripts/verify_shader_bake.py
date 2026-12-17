@@ -223,6 +223,6 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true", help="Check MLIR profile training, use and reuse")
     args = parser.parse_args()
     if args.profile:
-        os.environ.update(GODOT_LLVM_SHADER_IR="1", GODOT_LLVM_SHADER_TRACE="1",
+        os.environ.update(GODOT_LLVM_SHADER_IR="on", GODOT_LLVM_SHADER_TRACE="1",
                           GODOT_LLVM_PROFILE_GENERATE="0", GODOT_LLVM_PROFILE_USE="")
     verify(args.editor.resolve(), args.driver, args.profile)

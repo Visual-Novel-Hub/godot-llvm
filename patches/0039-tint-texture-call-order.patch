@@ -1,0 +1,25 @@
+--- a/thirdparty/tint/src/tint/lang/spirv/reader/lower/texture.cc
++++ b/thirdparty/tint/src/tint/lang/spirv/reader/lower/texture.cc
+@@ -398,11 +398,17 @@
+                 let->Destroy();
+             }
+ 
+-            auto user_calls = user_calls_to_convert_.Vector();
+-            // Sort for deterministic output
+-            user_calls.Sort();
+-            for (auto& call : user_calls) {
+-                ConvertUserCall(call);
++            // A call can clone and destroy its target, including queued calls
++            // inside that function. Rewrite the callees first so each clone
++            // inherits the updated calls, independent of allocation order.
++            if (!user_calls_to_convert_.IsEmpty()) {
++                for (auto* fn : ir.DependencyOrderedFunctions()) {
++                    core::ir::Traverse(fn->Block(), [&](core::ir::UserCall* call) {
++                        if (user_calls_to_convert_.Contains(call)) {
++                            ConvertUserCall(call);
++                        }
++                    });
++                }
+             }
+             user_calls_to_convert_.Clear();
+         }

@@ -47,12 +47,12 @@ if env.editor_build:
     module.add_source_files(env.modules_sources, "editor/*.cpp")
     if env["godot_llvm_shader_ir"]:
         if not env["builtin_glslang"] or "glslang" not in env.module_list:
-            fail("GODOT_LLVM_SHADER_IR=1 requires the bundled glslang module")
+            fail("GODOT_LLVM_SHADER_IR=on requires the bundled glslang module")
         shader = module.Clone()
         validator = shutil.which("spirv-val") or shutil.which("spirv-val", path=str(root / "target/spirv-tools/bin"))
         optimizer = shutil.which("spirv-opt") or shutil.which("spirv-opt", path=str(root / "target/spirv-tools/bin"))
         if not validator or not optimizer:
-            fail("GODOT_LLVM_SHADER_IR=1 requires spirv-opt and spirv-val")
+            fail("GODOT_LLVM_SHADER_IR=on requires spirv-opt and spirv-val")
         libdir = Path(subprocess.check_output([config, "--libdir"], text=True).strip())
         mlir = libdir / {"windows": "MLIR.lib", "macos": "libMLIR.dylib"}.get(env["platform"], "libMLIR.so")
         if not mlir.is_file():

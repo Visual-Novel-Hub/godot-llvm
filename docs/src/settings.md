@@ -5,8 +5,8 @@
 | When | Setting | Effect |
 |---|---|---|
 | Editor build | `webgpu=yes` | Adds the [WebGPU shader baker](web.md#bake-shaders-in-the-editor). |
-| Editor build | `GODOT_LLVM_SHADER_IR=1` | Adds the [MLIR shader backend](gpu.md#mlir-stages-and-limits). |
-| Editor launch | `GODOT_LLVM_SHADER_IR=0` | Selects glslang in normal mode. Strict mode takes precedence. |
+| Editor build | `GODOT_LLVM_SHADER_IR` | Defaults to `on` for editors with RenderingDevice. Use `off` to omit the [MLIR shader backend](gpu.md#mlir-stages-and-limits). |
+| Editor launch | `GODOT_LLVM_SHADER_IR` | `on` (default) uses MLIR when built in. `off` selects glslang in normal mode. Strict mode takes precedence. |
 | Editor launch | `GODOT_LLVM_SHADER_TRACE=1`, `GODOT_LLVM_SHADER_DUMP` | Trace shader compilation and write [stage files](development.md#shader-optimization) to an existing directory. |
 | Web template build | `webgpu=yes`, `opengl3=yes` | Include WebGPU and WebGL 2. Both default to on for Web. |
 | Web export | `--webgpu-method mobile` or `--webgpu-method forward_plus` | Select a renderer for [one export](web.md#choose-the-webgpu-renderer-for-one-export). |
@@ -23,7 +23,7 @@ Keep the export command, generated directory and SCons target consistent.
 | SCons `target` | `template_release` | `template_debug` |
 | Custom template | `custom_template/release` | `custom_template/debug` |
 | Final package | `--export-release` | `--export-debug` |
-| LLVM passes | O2 | O0 with local simplifications |
+| LLVM passes | O3 | O0 with local simplifications |
 
 ## Project and preset
 
@@ -88,9 +88,9 @@ export/strict=true
 
 The exporter stops if any function needs the VM. Look for its name, line and reason in the export log. Both typed and frame-based native bodies are valid. The template disables runtime compilation with `GDScript.reload()`. The editor still uses the VM.
 
-An editor built with `GODOT_LLVM_SHADER_IR=1` also applies this setting to [shader compilation](development.md#shader-optimization).
+An editor built with `GODOT_LLVM_SHADER_IR=on` also applies this setting to [shader compilation](development.md#shader-optimization).
 In strict mode a failed shader stage returns a compilation error and no SPIR-V. The setting takes precedence over
-the diagnostic runtime override `GODOT_LLVM_SHADER_IR=0`. Editors built without the experimental backend
+the diagnostic runtime override `GODOT_LLVM_SHADER_IR=off`. Editors built without the experimental backend
 and export templates retain their usual shader compiler.
 
 ## Full bytecode
@@ -115,24 +115,79 @@ Use only the listed files. The directory can contain objects from earlier export
 
 ## Environment variables
 
+Set these variables in the process that uses them. For example, set the following values before exporting the pack. Keep them set while you
+[link the matching template](desktop.md) and export the final package.
+
+```sh
+export GODOT_LLVM_OPT_LEVEL=3
+export GODOT_LLVM_LTO=thin
+export GODOT_LLVM_FAST_MATH=balanced
+"$editor" --headless --path "$project" --export-pack "$preset" "$game.pck"
+```
+
+In PowerShell, use `$env:GODOT_LLVM_LTO = "thin"`. To restore a default, use
+`unset GODOT_LLVM_LTO` in Bash or Zsh, or `Remove-Item Env:GODOT_LLVM_LTO` in PowerShell.
+Restart the editor after changing its environment. Re-export and relink after changing script optimization settings.
+
+### Compiler and export
+
+| Variable | Default | When and how to use it |
+|---|---|---|
+| `GODOT_LLVM_SHADER_IR` | `on` | At editor build time, include the [MLIR backend](gpu.md#mlir-stages-and-limits) for RenderingDevice. At launch, use the compiled backend. Only `on` and `off` are valid. |
+| `GODOT_LLVM_OPT_LEVEL` | `3` | Select the LLVM pipeline and machine optimization level for release scripts and the [shader passes](development.md#shader-optimization) for MLIR. Accepts `0` through `3` or `O0` through `O3`. |
+| `GODOT_LLVM_LTO` | `off` | `thin` imports definitions from directly referenced scripts and keeps separate objects. `full` merges the project into one object. `on` means `full`. The aliases `0` and `1` still mean `off` and `full`. Both enabled modes permit inlining within a shader stage from O1. |
+| `GODOT_LLVM_FAST_MATH` | `balanced` | Choose `strict`, `balanced` or `fast` for release scripts and MLIR shaders. Check [rounding and precision](math.md#math-modes) before using `fast`. |
+| `GODOT_LLVM_FEATURES` | Preset | Set [CPU features](#cpu-features) or `native` for the export, template build and final packaging. |
+
+Debug script exports stay at O0 with LTO and optional fast-math flags disabled. Shader settings still apply.
+The `strict` math mode and the [strict export setting](#strict-mode) control different behavior.
+
+**Upgrading from 0.9**
+
+Replace `GODOT_LLVM_SHADER_IR=1` with `on` and `GODOT_LLVM_SHADER_IR=0` with `off`.
+An unset variable now enables MLIR. Set `GODOT_LLVM_OPT_LEVEL=2` to keep the previous optimization level.
+The numeric switches in the diagnostic and profiling tables below still use `1` to enable them.
+
+### Editor build and shader tools
+
+A default RenderingDevice editor build needs bundled glslang, MLIR and SPIRV-Tools.
+Set `GODOT_LLVM_SHADER_IR=off` **when building** to omit these MLIR dependencies.
+Launching that editor with `on` cannot add the missing compiler. The release ZIPs and OpenGL-only builds omit it too.
+In an MLIR editor, set `off` **at launch** to compare with glslang. Strict export mode takes precedence at launch.
+
+| Variable | Purpose |
+|---|---|
+| `LLVM_SYS_231_PREFIX` | Set the LLVM 23.1 root containing `bin/llvm-config` if it is outside the search path. |
+| `GODOT_LLVM_CLANG` | Give the absolute path to a separate `clang++` 23 for the frame bitcode. |
+| `JOBS` | Limit parallel build jobs in `scripts/verify.py`. |
+| `GODOT_LLVM_SHADER_TRACE=1` | Log passes, inlining, the target and the result for each uncached shader stage. |
+| `GODOT_LLVM_SHADER_DUMP` | Write [shader intermediates](development.md#shader-optimization) to an existing directory. |
+| `GODOT_LLVM_SHADER_WORKER=0` | On macOS, bypass the optional persistent optimizer worker and run the SPIRV-Tools executables directly. |
+| `GODOT_LLVM_WEB_TEMPLATE` | Supply the linked ZIP for the [final Web export](web.md#manual-export). `scripts/export_web.py` sets this automatically. |
+| `GODOT_LLVM_WEB_METHOD` | Select `mobile` or `forward_plus` for that WebGPU export when `GODOT_LLVM_WEB_TEMPLATE` is set. Prefer [`--webgpu-method`](web.md#choose-the-webgpu-renderer-for-one-export) to match the baker. |
+
+### Profiling
+
+Leave generation and use unset for an unprofiled build. Select only one at a time.
+[Script training](optimization.md#train-a-release-build) and [shader training](development.md#shader-optimization)
+use separate files. Give both the same base path, such as `$PWD/game.prof`.
+The shader compiler appends `.shaders` automatically. Regenerate profiles after changing math mode or compiler version.
+
+| Variable | When and how to use it |
+|---|---|
+| `GODOT_LLVM_PROFILE_GENERATE=1` | Instrument a release export for script training or launch an MLIR editor to count shader pipeline bindings. |
+| `GODOT_LLVM_PROFILE_OUT` | Set the output path on the training game or MLIR editor. Exit normally. Without a path, the game skips writing counters and the editor uses `user://godot-llvm.prof.shaders`. |
+| `GODOT_LLVM_PROFILE_USE` | Set the matching profile path for a fresh release export or MLIR editor launch. |
+| `GODOT_LLVM_PROFILE_BINARY=1` | Add [binary operator diagnostics](optimization.md#find-remaining-variant-operators) during release export. |
+| `GODOT_LLVM_BINARY_OUT` | Set the TSV output path on the instrumented game and exit normally. |
+
+### Diagnostics
+
 | Stage | Variable | Purpose |
 |---|---|---|
-| Editor build | `LLVM_SYS_231_PREFIX` | Directory with `bin/llvm-config` and LLVM 23.1 |
-| Editor build | `GODOT_LLVM_CLANG` | Absolute path to `clang++` 23 |
-| Test build | `JOBS` | Limits parallel jobs in `verify.py` |
-| Export and template build | `GODOT_LLVM_FEATURES` | Selects [CPU features](#cpu-features) or `native` |
-| Release export and MLIR shaders | `GODOT_LLVM_OPT_LEVEL` | Selects `0` through `3` or `O0` through `O3`. Defaults to `O2`. Debug script exports stay at `O0`. |
-| Release export and MLIR shaders | `GODOT_LLVM_LTO=1` | Merges script modules before optimization. Enables interprocedural passes within eligible shader stages. |
-| Release export | `GODOT_LLVM_PROFILE_GENERATE=1` | Adds training counters |
-| Training run | `GODOT_LLVM_PROFILE_OUT` | File for counters at normal exit |
-| Release export | `GODOT_LLVM_PROFILE_USE` | File with matching training data |
-| Release export | `GODOT_LLVM_PROFILE_BINARY=1` | Adds [binary operator diagnostics](optimization.md#find-remaining-variant-operators) |
-| Game | `GODOT_LLVM_BINARY_OUT` | TSV file for binary operator counts at normal exit |
-| Export | `GODOT_LLVM_REPORT_TYPES=1` | Shows [typed bodies and frames](frames.md#typed-field-access), the field count or reason for a frame, and [type inference counts](inference.md#read-the-export-report) |
-| Export | `GODOT_LLVM_VM_ONLY` | Forces one qualified method such as `res://features.gd::suspended` through fallback for diagnostics. Strict mode rejects the fallback. |
-| Game | `GODOT_LLVM_TRACE=1` | Prints native returns |
-| Game | `GODOT_LLVM_TRACE_BINDINGS=1` | Prints bindings and adds qualified names to return traces |
-| Game | `GODOT_LLVM_DISABLE=1` | Runs the same pack on the VM in a full-bytecode template |
-
-See [LTO and profiling](optimization.md) for script training and [shader optimization](development.md#shader-optimization)
-for the separate GPU profile that uses the same environment variables.
+| Export | `GODOT_LLVM_REPORT_TYPES=1` | Show [typed bodies and frames](frames.md#typed-field-access), field counts, reasons for a frame and [inference counts](inference.md#read-the-export-report). |
+| Export | `GODOT_LLVM_VM_ONLY` | Force one qualified method such as `res://features.gd::suspended` through fallback. Strict mode rejects the fallback. |
+| Game | `GODOT_LLVM_TRACE=1` | Print native returns. |
+| Game | `GODOT_LLVM_TRACE_BINDINGS=1` | Print bindings and add qualified names to return traces. |
+| Game | `GODOT_LLVM_TRACE_RECURSION=1` | Report frame reuses, saved continuations and peak simultaneous continuations per recursive group. |
+| Game | `GODOT_LLVM_DISABLE=1` | Run the same pack on the VM. Requires a [full-bytecode build](#full-bytecode). |

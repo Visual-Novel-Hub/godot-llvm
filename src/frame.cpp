@@ -1,4 +1,4 @@
-// Freestanding bitcode linked into release script objects before LLVM O2.
+// Freestanding bitcode linked into release script objects before LLVM optimization.
 // The template checks Variant size and offsets before providing these bases.
 // Only trivial inline payloads are ever modified. See payload.ll for raw copies.
 using Byte = unsigned char;

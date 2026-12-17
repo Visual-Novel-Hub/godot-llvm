@@ -1,0 +1,54 @@
+; Two returning arms leave a dead selection merge. A separate function
+; needs a real WGSL return for a reachable SPIR-V OpUnreachable.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out %in
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %in Location 0
+%void = OpTypeVoid
+%bool = OpTypeBool
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 3
+%one = OpConstant %float 1
+%ones = OpConstantComposite %vec %one %one %one
+%out_ptr = OpTypePointer Output %vec
+%in_ptr = OpTypePointer Input %float
+%out = OpVariable %out_ptr Output
+%in = OpVariable %in_ptr Input
+%entry_type = OpTypeFunction %void
+%select_type = OpTypeFunction %vec %bool
+%other_type = OpTypeFunction %float %bool
+%select = OpFunction %vec None %select_type
+%flag = OpFunctionParameter %bool
+%start = OpLabel
+OpSelectionMerge %end None
+OpBranchConditional %flag %a %b
+%a = OpLabel
+OpReturnValue %ones
+%b = OpLabel
+%opposite = OpFNegate %vec %ones
+OpReturnValue %opposite
+%end = OpLabel
+OpUnreachable
+OpFunctionEnd
+%other = OpFunction %float None %other_type
+%ok = OpFunctionParameter %bool
+%begin = OpLabel
+OpSelectionMerge %tail None
+OpBranchConditional %ok %success %tail
+%success = OpLabel
+OpReturnValue %one
+%tail = OpLabel
+OpUnreachable
+OpFunctionEnd
+%main = OpFunction %void None %entry_type
+%entry = OpLabel
+%x = OpLoad %float %in
+%cond = OpFOrdGreaterThan %bool %x %one
+%v = OpFunctionCall %vec %select %cond
+%f = OpFunctionCall %float %other %cond
+%value = OpVectorTimesScalar %vec %v %f
+OpStore %out %value
+OpReturn
+OpFunctionEnd
