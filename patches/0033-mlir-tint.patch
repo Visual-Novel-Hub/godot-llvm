@@ -1,0 +1,991 @@
+--- a/drivers/d3d12/rendering_shader_container_d3d12.cpp
++++ b/drivers/d3d12/rendering_shader_container_d3d12.cpp
+@@ -1011,15 +1011,11 @@
+ }
+ 
+ RenderingDeviceCommons::ShaderLanguageVersion RenderingShaderContainerFormatD3D12::get_shader_language_version() const {
+-	// NIR-DXIL is Vulkan 1.1-conformant.
+-	return SHADER_LANGUAGE_VULKAN_VERSION_1_1;
++	return SHADER_LANGUAGE_VULKAN_VERSION_1_3;
+ }
+ 
+ RenderingDeviceCommons::ShaderSpirvVersion RenderingShaderContainerFormatD3D12::get_shader_spirv_version(ShaderStage p_stage) const {
+-	// The SPIR-V part of Mesa supports 1.6, but:
+-	// - SPIRV-Reflect won't be able to parse the compute workgroup size.
+-	// - We want to play it safe with NIR-DXIL.
+-	return SHADER_SPIRV_VERSION_1_5;
++	return SHADER_SPIRV_VERSION_1_6;
+ }
+ 
+ RenderingShaderContainerFormatD3D12::RenderingShaderContainerFormatD3D12() {
+--- a/drivers/metal/rendering_shader_container_metal.cpp
++++ b/drivers/metal/rendering_shader_container_metal.cpp
+@@ -848,7 +848,7 @@
+ }
+ 
+ RenderingDeviceCommons::ShaderLanguageVersion RenderingShaderContainerFormatMetal::get_shader_language_version() const {
+-	return SHADER_LANGUAGE_VULKAN_VERSION_1_1;
++	return SHADER_LANGUAGE_VULKAN_VERSION_1_3;
+ }
+ 
+ RenderingDeviceCommons::ShaderSpirvVersion RenderingShaderContainerFormatMetal::get_shader_spirv_version(ShaderStage p_stage) const {
+--- a/drivers/vulkan/rendering_shader_container_vulkan.cpp
++++ b/drivers/vulkan/rendering_shader_container_vulkan.cpp
+@@ -97,15 +97,11 @@
+ }
+ 
+ RenderingDeviceCommons::ShaderLanguageVersion RenderingShaderContainerFormatVulkan::get_shader_language_version() const {
+-	return SHADER_LANGUAGE_VULKAN_VERSION_1_1;
++	return SHADER_LANGUAGE_VULKAN_VERSION_1_3;
+ }
+ 
+ RenderingDeviceCommons::ShaderSpirvVersion RenderingShaderContainerFormatVulkan::get_shader_spirv_version(ShaderStage p_stage) const {
+-	if (p_stage >= SHADER_STAGE_RAYGEN && p_stage <= SHADER_STAGE_INTERSECTION) {
+-		return SHADER_SPIRV_VERSION_1_4;
+-	} else {
+-		return SHADER_SPIRV_VERSION_1_3;
+-	}
++	return SHADER_SPIRV_VERSION_1_6;
+ }
+ 
+ void RenderingShaderContainerFormatVulkan::set_debug_info_enabled(bool p_debug_info_enabled) {
+--- a/drivers/webgpu/SCsub
++++ b/drivers/webgpu/SCsub
+@@ -12,7 +12,7 @@
+ env_webgpu = env.Clone()
+ 
+ spirv_tools_obj = []
+-spirv_cross_obj = []
++tint_obj = []
+ 
+ if env["platform"] == "web":
+     # =============================================================================
+@@ -250,45 +250,19 @@
+     env_spirv_tools.add_source_files(spirv_tools_obj, spirv_tools_sources)
+ 
+     # =============================================================================
+-    # Thirdparty: SPIRV-Cross WGSL backend (webgpu_notes/TASKS.md 2.35)
+-    # =============================================================================
+-    #
+-    # The same 7 translation units as wgsl_cli/build.sh. SPIRV_CROSS_NAMESPACE_OVERRIDE keeps the
+-    # symbols apart from thirdparty/spirv-cross (RenderingDevice's own copy, with its own spirv.hpp),
+-    # and the vendored directory goes first on the include path so "spirv.hpp" resolves to its
+-    # newer header.
+-    #
+-    # Exceptions: SPIRV-Cross reports an unsupported shader by throwing, and the rest of the engine is
+-    # -fno-exceptions. These TUs and the wrapper (which catches) are built with -fwasm-exceptions,
+-    # native wasm exception handling, which needs the same flag at link time (platform/web/detect.py).
+-    # The JS-based alternative (-fexceptions) wraps every call that may throw in a JS invoke_* trampoline.
+-    spirv_cross_dir = "#thirdparty/spirv-cross-wgsl/"
+-    env_spirv_cross = env_webgpu.Clone()
+-    env_spirv_cross.disable_warnings()
+-    env_spirv_cross.Prepend(CPPPATH=[spirv_cross_dir, spirv_cross_dir + "include/"])
+-    env_spirv_cross.Append(CPPDEFINES=[("SPIRV_CROSS_NAMESPACE_OVERRIDE", "spirv_cross_wgsl")])
+-    env_spirv_cross["CXXFLAGS"] = [f for f in env_spirv_cross["CXXFLAGS"] if f != "-fno-exceptions"]
+-    env_spirv_cross.Append(CXXFLAGS=["-fwasm-exceptions"])
+-    env_spirv_cross.add_source_files(
+-        spirv_cross_obj,
+-        [
+-            spirv_cross_dir + f + ".cpp"
+-            for f in (
+-                "spirv_cfg",
+-                "spirv_cross",
+-                "spirv_cross_parsed_ir",
+-                "spirv_cross_util",
+-                "spirv_glsl",
+-                "spirv_parser",
+-                "spirv_wgsl",
+-            )
+-        ]
+-        + ["#drivers/webgpu/spirv_cross_wrapper.cpp"],
++    # Keep Tint and SPIRV-Tools headers private to the converter.
++    tint_dir = "#thirdparty/tint/"
++    tint = env_spirv_tools.Clone()
++    tint.Prepend(CPPPATH=[tint_dir])
++    tint.Append(CPPDEFINES=["DAWN_HAVE_UTILS_BUILD_CONFIG", "NDEBUG", "TINT_BUILD_SPV_READER=1", "TINT_BUILD_WGSL_WRITER=1"])
++    tint.Append(CXXFLAGS=["-std=c++20"])
++    tint_sources = sorted(
++        os.path.join(root, name)
++        for root, _, names in os.walk(env.Dir(tint_dir).abspath)
++        for name in names if name.endswith(".cc")
+     )
+-
+-    # Driver sources only need SPIRV-Tools/Headers for spirv_preprocess; they
+-    # never include SPIRV-Cross headers directly (that goes through
+-    # spirv_cross_wrapper.h).
++    tint.add_source_files(tint_obj, tint_sources + ["#drivers/webgpu/tint_wrapper.cpp"])
++
+     env_webgpu.Prepend(
+         CPPPATH=[
+             spirv_tools_dir + "include/",
+@@ -303,9 +277,9 @@
+ if env["platform"] == "web":
+     # Full driver (WEBGPU_ENABLED, set by platform/web/detect.py): everything,
+     # including the Emscripten-dependent rendering_device_driver_webgpu.cpp /
+-    # rendering_context_driver_webgpu.cpp. Exclude spirv_cross_wrapper.cpp
+-    # from the glob — it's compiled above in the SPIRV-Cross environment
+-    # (exceptions on) instead. Also exclude wgsl_bake_subprocess.cpp — it's
++    # rendering_context_driver_webgpu.cpp. Exclude tint_wrapper.cpp
++    # from the glob — it's compiled above in the Tint environment
++    # instead. Also exclude wgsl_bake_subprocess.cpp — it's
+     # the native-editor-only baker helper below, and doesn't build for web
+     # (it shells out to a native wgsl_convert_cli process, meaningless inside
+     # the Emscripten sandbox).
+@@ -313,7 +287,8 @@
+     webgpu_sources = [
+         f
+         for f in webgpu_sources
+-        if "spirv_cross_wrapper" not in str(f)
++        if "tint_wrapper" not in str(f)
++        and "spirv_cross_wrapper" not in str(f)
+         and "wgsl_bake_subprocess" not in str(f)
+         and "spirv_opt_passes" not in str(f)
+     ]
+@@ -356,7 +331,7 @@
+             "spirv_opt_passes.h",
+             "spirv_binding_layout.h",
+             "spirv_to_wgsl.cpp",
+-            "spirv_cross_wrapper.cpp",
++            "tint_wrapper.cpp",
+             "wgsl_cli/main.cpp",
+         )
+     ]
+@@ -375,21 +350,21 @@
+     ]
+     env.Depends(precompiled, pipeline_sources + shader_sources)
+ 
+-    # Vendored SPIRV-Cross and SPIRV-Tools decide this table's contents just as
++    # Vendored Tint and SPIRV-Tools decide this table's contents just as
+     # much as the sources above do, but naming them as dependencies means naming
+     # thousands of files -- and the binary that actually does the work,
+     # bin/wgsl_convert_cli, is built by wgsl_cli/build.sh from inside the action,
+     # so SCons never sees it at all. Fingerprint the lot instead: size+mtime of
+     # every vendored/CLI source, the hash of the existing binary (so a
+     # hand-rebuilt or missing one re-bakes too) and glslangValidator's version
+-    # (it produces the SPIR-V this table is derived from). A SPIRV-Cross patch,
++    # (it produces the SPIR-V this table is derived from). A Tint patch,
+     # a spirv-tools bump or a glslang upgrade all move this Value and re-bake.
+     # build-linux.sh used to force the same guarantee by deleting the header on
+     # every run, which re-baked ~275 shader modules each time regardless.
+     def _pipeline_fingerprint():
+         parts = []
+         for d in (
+-            "#thirdparty/spirv-cross-wgsl",
++            "#thirdparty/tint",
+             "#thirdparty/spirv-tools",
+             "#thirdparty/spirv-headers",
+             "#drivers/webgpu/wgsl_cli",
+@@ -458,7 +433,7 @@
+         "#drivers/webgpu/wgsl_text_scan.cpp",
+         # Needed to bake recorded specialization-constant variants at export
+         # time (Task 13 Phase 2) -- pure SPIR-V byte patching + hashing, no
+-        # SPIRV-Tools/SPIRV-Cross dependency, so safe to add here unlike
++        # SPIRV-Tools/Tint dependency, so safe to add here unlike
+         # spirv_preprocess.cpp (see spirv_spec_constants.h's doc comment).
+         "#drivers/webgpu/spirv_spec_constants.cpp",
+     ]
+@@ -466,4 +441,4 @@
+ 
+ # Add thirdparty objects to the driver (empty lists on native "shader baker" builds).
+ env.drivers_sources += spirv_tools_obj
+-env.drivers_sources += spirv_cross_obj
++env.drivers_sources += tint_obj
+--- a/drivers/webgpu/rendering_shader_container_webgpu.h
++++ b/drivers/webgpu/rendering_shader_container_webgpu.h
+@@ -233,7 +233,7 @@
+ 	}
+ 
+ 	virtual ShaderLanguageVersion get_shader_language_version() const override {
+-		// Vulkan-flavour GLSL 1.1 — same as the Vulkan driver.
++		// WebGPU targets Vulkan 1.1 before Tint conversion.
+ 		return SHADER_LANGUAGE_VULKAN_VERSION_1_1;
+ 	}
+ 
+--- a/drivers/webgpu/spirv_opt_passes.cpp
++++ b/drivers/webgpu/spirv_opt_passes.cpp
+@@ -79,7 +79,7 @@
+ 	if (p_words.size() < 5 || !check_ir_preconditions(p_words.data(), p_words.size())) {
+ 		return nullptr;
+ 	}
+-	return BuildModule(SPV_ENV_VULKAN_1_3, [](spv_message_level_t, const char *, const spv_position_t &, const char *) {}, p_words.data(), p_words.size());
++	return BuildModule(SPV_ENV_VULKAN_1_1, [](spv_message_level_t, const char *, const spv_position_t &, const char *) {}, p_words.data(), p_words.size());
+ }
+ 
+ void emit(opt::IRContext *p_ctx, std::vector<uint32_t> &r_words) {
+@@ -178,6 +178,64 @@
+ 		p_ctx->KillInst(mode);
+ 	}
+ 	return !modes.empty();
++}
++
++// WebGPU rasterizes one-pixel points. Godot expands larger ones into
++// triangles before this step. Tint requires a literal 1.0 at the output.
++bool fixed_point_size(opt::IRContext *ctx) {
++	std::unordered_set<uint32_t> pointers;
++	auto *du = ctx->get_def_use_mgr();
++	for (auto &a : ctx->annotations()) {
++		if (a.opcode() == spv::Op::OpDecorate && a.GetSingleWordInOperand(1) == uint32_t(spv::Decoration::BuiltIn) &&
++				a.GetSingleWordInOperand(2) == uint32_t(spv::BuiltIn::PointSize)) {
++			pointers.insert(a.GetSingleWordInOperand(0));
++		}
++		if (a.opcode() != spv::Op::OpMemberDecorate || a.GetSingleWordInOperand(2) != uint32_t(spv::Decoration::BuiltIn) ||
++				a.GetSingleWordInOperand(3) != uint32_t(spv::BuiltIn::PointSize)) {
++			continue;
++		}
++		for (auto *access : instructions_with_opcode(ctx, { spv::Op::OpAccessChain, spv::Op::OpInBoundsAccessChain })) {
++			if (access->NumInOperands() != 2) {
++				continue;
++			}
++			auto *base = du->GetDef(access->GetSingleWordInOperand(0));
++			auto *index = du->GetDef(access->GetSingleWordInOperand(1));
++			if (base && index && index->opcode() == spv::Op::OpConstant &&
++					index->GetSingleWordInOperand(0) == a.GetSingleWordInOperand(1) &&
++					du->GetDef(base->type_id())->GetSingleWordInOperand(1) == a.GetSingleWordInOperand(0)) {
++				pointers.insert(access->result_id());
++			}
++		}
++	}
++	bool changed = false;
++	for (auto *store : instructions_with_opcode(ctx, { spv::Op::OpStore })) {
++		if (pointers.count(store->GetSingleWordInOperand(0))) {
++			store->SetInOperand(1, { ctx->get_constant_mgr()->GetFloatConstId(1.0f) });
++			ctx->UpdateDefUse(store);
++			changed = true;
++		}
++	}
++	return changed;
++}
++
++// Splitting a combined descriptor turns a load into OpSampledImage. Loads
++// can dominate several blocks, but the pair must be formed in the use block.
++bool localize_sampled_images(opt::IRContext *ctx) {
++	bool changed = false;
++	for (auto *pair : instructions_with_opcode(ctx, { spv::Op::OpSampledImage })) {
++		for (auto *user : users_of(ctx, pair->result_id())) {
++			if (is_debug_or_annotation(user->opcode()) || !user->NumInOperands() ||
++					user->GetSingleWordInOperand(0) != pair->result_id() || ctx->get_instr_block(user) == ctx->get_instr_block(pair)) {
++				continue;
++			}
++			opt::InstructionBuilder builder(ctx, user, PRESERVED);
++			auto *local = builder.AddSampledImage(pair->type_id(), pair->GetSingleWordInOperand(0), pair->GetSingleWordInOperand(1));
++			user->SetInOperand(0, { local->result_id() });
++			ctx->UpdateDefUse(user);
++			changed = true;
++		}
++	}
++	return changed;
+ }
+ 
+ bool replace_point_coord(opt::IRContext *p_ctx) {
+@@ -697,10 +755,55 @@
+ 
+ } // namespace
+ 
++bool combine_barriers(std::vector<uint32_t> &words) {
++	bool needed = false;
++	for_each_raw_instruction(words, [&](spv::Op op, const uint32_t *, uint32_t) {
++		needed = op == spv::Op::OpMemoryBarrier;
++		return !needed;
++	});
++	if (!needed) {
++		return false;
++	}
++	auto ctx = build(words);
++	if (!ctx) {
++		return false;
++	}
++	bool changed = false;
++	auto *cm = ctx->get_constant_mgr();
++	for (auto *fence : instructions_with_opcode(ctx.get(), { spv::Op::OpMemoryBarrier })) {
++		auto *sync = fence->NextNode();
++		if (!sync || sync->opcode() != spv::Op::OpControlBarrier) {
++			continue;
++		}
++		auto *semantics = cm->FindDeclaredConstant(fence->GetSingleWordInOperand(1));
++		auto *original = cm->FindDeclaredConstant(sync->GetSingleWordInOperand(2));
++		if (!semantics || !original) {
++			continue;
++		}
++		// WGSL storageBarrier, textureBarrier and workgroupBarrier all
++		// synchronize the workgroup. Let Tint reject unsupported semantics.
++		uint32_t flags = semantics->GetU32() | original->GetU32();
++		// GLSL groupMemoryBarrier also names OpenGL atomic counters.
++		// Vulkan has no AtomicCounter storage class.
++		flags &= ~uint32_t(spv::MemorySemanticsMask::AtomicCounterMemory);
++		sync->SetInOperand(2, { cm->GetUIntConstId(flags) });
++		ctx->UpdateDefUse(sync);
++		ctx->KillInst(fence);
++		changed = true;
++	}
++	if (changed) {
++		emit(ctx.get(), words);
++	}
++	return changed;
++}
++
+ bool lower_wgsl_unsupported_ops(std::vector<uint32_t> &r_words) {
+ 	bool needed = false;
+ 	for_each_raw_instruction(r_words, [&needed](spv::Op p_op, const uint32_t *p_inst, uint32_t p_wc) {
+-		needed = needed || p_op == spv::Op::OpIsNan || p_op == spv::Op::OpIsInf || p_op == spv::Op::OpImageQueryLod ||
++		needed = needed || p_op == spv::Op::OpSampledImage ||
++				(p_op == spv::Op::OpMemberDecorate && p_wc == 5 && p_inst[3] == uint32_t(spv::Decoration::BuiltIn) && p_inst[4] == uint32_t(spv::BuiltIn::PointSize)) ||
++				(p_op == spv::Op::OpDecorate && p_wc == 4 && p_inst[2] == uint32_t(spv::Decoration::BuiltIn) && p_inst[3] == uint32_t(spv::BuiltIn::PointSize)) ||
++				p_op == spv::Op::OpIsNan || p_op == spv::Op::OpIsInf || p_op == spv::Op::OpImageQueryLod ||
+ 				(p_op == spv::Op::OpExecutionMode && p_wc >= 3 && p_inst[2] == (uint32_t)spv::ExecutionMode::EarlyFragmentTests) ||
+ 				(p_op == spv::Op::OpDecorate && p_wc >= 4 && p_inst[2] == (uint32_t)spv::Decoration::BuiltIn && p_inst[3] == (uint32_t)spv::BuiltIn::PointCoord);
+ 		return !needed;
+@@ -713,6 +816,8 @@
+ 		return false;
+ 	}
+ 	bool changed = strip_early_fragment_tests(ctx.get());
++	changed = fixed_point_size(ctx.get()) || changed;
++	changed = localize_sampled_images(ctx.get()) || changed;
+ 	changed = replace_point_coord(ctx.get()) || changed;
+ 	changed = lower_nan_inf(ctx.get()) || changed;
+ 	changed = lower_query_lod(ctx.get()) || changed;
+@@ -991,7 +1096,7 @@
+ 		}
+ 		return false;
+ 	}
+-	SpirvTools tools(SPV_ENV_VULKAN_1_3);
++	SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ 	std::string first_error;
+ 	tools.SetMessageConsumer([&first_error](spv_message_level_t p_level, const char *, const spv_position_t &p_position, const char *p_message) {
+ 		if (first_error.empty() && p_level <= SPV_MSG_ERROR) {
+@@ -1140,7 +1245,7 @@
+ 		return false;
+ 	}
+ 	PreconditionScan scan;
+-	spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_3);
++	spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_1);
+ 	spv_diagnostic diagnostic = nullptr;
+ 	const spv_result_t result = spvBinaryParse(context, &scan, p_words, p_word_count, precondition_header, precondition_instruction, &diagnostic);
+ 	if (result != SPV_SUCCESS && scan.error.empty()) {
+--- a/drivers/webgpu/spirv_opt_passes.h
++++ b/drivers/webgpu/spirv_opt_passes.h
+@@ -46,10 +46,9 @@
+ // is left untouched.
+ namespace spirv_opt_passes {
+ 
+-// Rewrites constructs WGSL has no direct equivalent for into ones it does.
+-// Written for Tint, the converter before SPIRV-Cross, whose SPIR-V reader
+-// aborted on them (taking down the whole wasm instance); the pass still runs
+-// ahead of SPIRV-Cross and keeps its name:
++bool combine_barriers(std::vector<uint32_t> &r_words);
++
++// Prepare block-local sampled images, fixed point sizes and WGSL builtins for Tint.
+ //  - OpIsNan / OpIsInf (GLSL isnan()/isinf(), which Godot's shading language
+ //    exposes): compared on the float's bits, so a NaN is still found under
+ //    fast-math compilers that fold `x != x`.
+--- a/drivers/webgpu/spirv_preprocess.cpp
++++ b/drivers/webgpu/spirv_preprocess.cpp
+@@ -2821,66 +2821,6 @@
+ 	return out;
+ }
+ 
+-// ---- strip_memory_barrier ----
+-
+-Vector<uint8_t> strip_memory_barrier(const Vector<uint8_t> &p_bytes) {
+-	const int64_t len = p_bytes.size();
+-	const uint32_t total_words = (uint32_t)(len / 4);
+-
+-	if (total_words < 5) {
+-		return p_bytes;
+-	}
+-
+-	const uint8_t *data = p_bytes.ptr();
+-	static constexpr uint16_t OP_MEMORY_BARRIER = 225;
+-
+-	// Quick scan.
+-	bool found = false;
+-	uint32_t pos = 5;
+-	while (pos < total_words) {
+-		uint32_t w0 = read_word(data, len, pos);
+-		uint32_t wc = (w0 >> 16);
+-		uint16_t op = (uint16_t)(w0 & 0xFFFF);
+-		if (wc == 0 || pos + wc > total_words) {
+-			break;
+-		}
+-		if (op == OP_MEMORY_BARRIER) {
+-			found = true;
+-			break;
+-		}
+-		pos += wc;
+-	}
+-
+-	if (!found) {
+-		return p_bytes;
+-	}
+-
+-	// Strip OpMemoryBarrier by skipping it entirely.
+-	Vector<uint8_t> out;
+-	append_bytes(out, data, 0, 20);
+-
+-	pos = 5;
+-	while (pos < total_words) {
+-		uint32_t w0 = read_word(data, len, pos);
+-		uint32_t wc = (w0 >> 16);
+-		uint16_t op = (uint16_t)(w0 & 0xFFFF);
+-		if (wc == 0 || pos + wc > total_words) {
+-			break;
+-		}
+-
+-		if (op == OP_MEMORY_BARRIER) {
+-			// Skip — WGSL has no OpMemoryBarrier equivalent (see the header).
+-			pos += wc;
+-			continue;
+-		} else {
+-			append_bytes(out, data, pos * 4, wc * 4);
+-		}
+-		pos += wc;
+-	}
+-
+-	return out;
+-}
+-
+ // ---- strip_image_write_operands ----
+ 
+ Vector<uint8_t> strip_image_write_operands(const Vector<uint8_t> &p_bytes) {
+@@ -5138,16 +5078,7 @@
+ 	std::vector<uint32_t> words(word_count);
+ 	memcpy(words.data(), p_bytes.ptr(), (size_t)len);
+ 
+-	// SPV_ENV_VULKAN_1_3 (SPIR-V up to 1.5) rather than SPV_ENV_VULKAN_1_0
+-	// (SPIR-V up to 1.0-1.3 depending on extensions): Godot's *internal*
+-	// glslang integration (used at actual engine runtime) emits SPIR-V 1.4,
+-	// which SPV_ENV_VULKAN_1_0's validator rejects outright -- silently
+-	// falling back to unmodified, un-inlined input below and reintroducing
+-	// the exact Tint ConvertUserCall crash this pass was written to prevent (see
+-	// webgpu_notes/TASKS.md Task 8.2). This only went unnoticed during
+-	// development because glslangValidator's CLI defaults to an older SPIR-V
+-	// version than Godot's own compiler settings request.
+-	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
++	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_1);
+ 	optimizer.SetMessageConsumer([](spv_message_level_t, const char *, const spv_position_t &, const char *) {});
+ 	optimizer.RegisterPass(spvtools::CreateInlineOpaquePass());
+ 
+@@ -5395,7 +5326,7 @@
+ 		words = _filter_entry_point_interfaces(words, pre_storage_class, io_only);
+ 	}
+ 
+-	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
++	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_1);
+ 	optimizer.SetMessageConsumer([](spv_message_level_t, const char *, const spv_position_t &, const char *) {});
+ 	// The second argument is remove_outputs, not spec-constant preservation --
+ 	// that one is an optimizer *option*, set below. It was mislabelled here;
+@@ -5441,7 +5372,7 @@
+ 	std::vector<uint32_t> words(word_count);
+ 	memcpy(words.data(), p_bytes.ptr(), (size_t)len);
+ 
+-	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
++	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_1);
+ 	optimizer.SetMessageConsumer([](spv_message_level_t, const char *, const spv_position_t &, const char *) {});
+ 	optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+ 	// LocalSingleBlockLoadStoreElim on its own can leave a now-dead store (and
+@@ -5535,7 +5466,9 @@
+ 	spv = fix_depth2_images(spv).bytes;
+ 	spv = negate_position_y(spv);
+ 	spv = strip_unsupported_decorations(spv);
+-	spv = strip_memory_barrier(spv);
++	// Combine adjacent GLSL memory and execution barriers. A standalone
++	// fence cannot safely be promoted to a convergent workgroup barrier.
++	spv = run_opt_pass(spv, spirv_opt_passes::combine_barriers);
+ 	spv = strip_image_write_operands(spv);
+ 	spv = strip_image_fetch_read_flag_only_operands(spv);
+ 	spv = hoist_constant_local_arrays(spv);
+--- a/drivers/webgpu/spirv_preprocess.h
++++ b/drivers/webgpu/spirv_preprocess.h
+@@ -128,11 +128,6 @@
+ // doesn't change its output, only whether the module is accepted at all.
+ Vector<uint8_t> strip_unsupported_decorations(const Vector<uint8_t> &p_bytes);
+ 
+-// Replace OpMemoryBarrier with OpNop. Tint did not support
+-// OpMemoryBarrier (SPIR-V 225); WGSL has no direct equivalent.
+-// workgroupBarrier() (from OpControlBarrier) covers synchronization.
+-Vector<uint8_t> strip_memory_barrier(const Vector<uint8_t> &p_bytes);
+-
+ // Drop OpImageWrite's optional Image Operands word (and any operand words
+ // it introduces), rewriting it back to its bare 3-operand form (image,
+ // coord, texel). Tint's SPIR-V reader unconditionally asserted the Image
+--- a/drivers/webgpu/spirv_to_wgsl.cpp
++++ b/drivers/webgpu/spirv_to_wgsl.cpp
+@@ -34,7 +34,7 @@
+ #include "core/string/ustring.h"
+ #include "core/templates/vector.h"
+ #include "core/variant/variant.h"
+-#include "drivers/webgpu/spirv_cross_wrapper.h"
++#include "drivers/webgpu/tint_wrapper.h"
+ #include "drivers/webgpu/spirv_preprocess.h"
+ 
+ #include <cstring>
+@@ -64,13 +64,13 @@
+ 		return nullptr;
+ 	}
+ 
+-	// Convert to uint32_t words for SPIRV-Cross.
++	// Convert to uint32_t words for Tint.
+ 	int word_count = spv.size() / 4;
+ 	std::vector<uint32_t> spirv_words(word_count);
+ 	memcpy(spirv_words.data(), spv.ptr(), spv.size());
+ 
+ 	char *error_msg = nullptr;
+-	char *out = spirv_cross_wrapper_spirv_to_wgsl(spirv_words.data(), spirv_words.size(), &error_msg);
++	char *out = tint_spirv_to_wgsl(spirv_words.data(), spirv_words.size(), &error_msg);
+ 	if (!out) {
+ 		if (error_msg) {
+ 			// Truncate the error message: one can embed a SPIR-V disassembly,
+@@ -80,10 +80,10 @@
+ 			if (err_str.length() > 1500) {
+ 				err_str = err_str.left(1500) + "... [truncated]";
+ 			}
+-			ERR_PRINT(vformat("SPIRV-Cross SPIR-V→WGSL failed: %s", err_str));
++			ERR_PRINT(vformat("Tint SPIR-V→WGSL failed: %s", err_str));
+ 			free(error_msg);
+ 		} else {
+-			ERR_PRINT("SPIRV-Cross SPIR-V→WGSL failed (unknown error)");
++			ERR_PRINT("Tint SPIR-V→WGSL failed (unknown error)");
+ 		}
+ 		return nullptr;
+ 	}
+--- /dev/null
++++ b/drivers/webgpu/tint_wrapper.cpp
+@@ -0,0 +1,38 @@
++#include "tint_wrapper.h"
++
++#include "src/tint/lang/core/ir/module.h"
++#include "src/tint/lang/spirv/reader/reader.h"
++#include "src/tint/lang/wgsl/writer/writer.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static char *copy_text(const std::string &text) {
++	char *result = static_cast<char *>(malloc(text.size() + 1));
++	if (result) {
++		memcpy(result, text.c_str(), text.size() + 1);
++	}
++	return result;
++}
++
++char *tint_spirv_to_wgsl(const uint32_t *words, size_t count, char **error) {
++	auto fail = [error](const std::string &message) -> char * {
++		if (error) {
++			*error = copy_text("Tint: " + message);
++		}
++		return nullptr;
++	};
++	auto module = tint::spirv::reader::ReadIR(std::vector<uint32_t>(words, words + count));
++	if (module != tint::Success) {
++		return fail(module.Failure().reason);
++	}
++	tint::wgsl::writer::Options options;
++	options.allow_non_uniform_derivatives = true;
++	auto result = tint::wgsl::writer::WgslFromIR(module.Get(), options);
++	if (result != tint::Success) {
++		return fail(result.Failure().reason);
++	}
++	return copy_text(result.Get().wgsl);
++}
+--- /dev/null
++++ b/drivers/webgpu/tint_wrapper.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++// Input has already passed through spirv_preprocess::run_pipeline.
++// Both the result and an optional diagnostic are owned by the caller (free).
++char *tint_spirv_to_wgsl(const uint32_t *words, size_t count, char **error);
+--- a/drivers/webgpu/wgsl_bake_subprocess.cpp
++++ b/drivers/webgpu/wgsl_bake_subprocess.cpp
+@@ -239,7 +239,7 @@
+ 
+ // Per-tool subdirectory name: the hash of the wgsl_convert_cli binary itself.
+ // Every input to the conversion other than the SPIR-V (the preprocessing
+-// passes, vendored SPIRV-Cross, their build flags) is baked into that file, so hashing
++// passes, vendored Tint, their build flags) is baked into that file, so hashing
+ // it is the one check that catches all of them. Resolved once per process.
+ const String &converter_cache_key() {
+ 	static const String name = [] {
+@@ -484,13 +484,6 @@
+ // so these messages read exactly as before where one is not available.
+ static String _context_suffix(const String &p_context) {
+ 	return p_context.is_empty() ? String() : vformat(" [%s]", p_context);
+-}
+-
+-bool stage_conversion_failed(const Vector<uint8_t> &p_spirv) {
+-	const String key = _spirv_key(p_spirv.ptr(), p_spirv.size());
+-	MutexLock lock(session_mutex);
+-	const PrebakedStage *stage = session_results.getptr(key);
+-	return stage && stage->wgsl.is_empty();
+ }
+ 
+ String bake_wgsl_via_subprocess(const uint8_t *p_spv_ptr, int p_spv_size, bool *r_wgsl_impossible, const String &p_context) {
+--- a/drivers/webgpu/wgsl_bake_subprocess.h
++++ b/drivers/webgpu/wgsl_bake_subprocess.h
+@@ -64,8 +64,6 @@
+ 
+ namespace webgpu {
+ const String &converter_cache_key();
+-bool stage_conversion_failed(const Vector<uint8_t> &p_spirv);
+-
+ 
+ // Runs bin/wgsl_convert_cli (located next to the running editor executable)
+ // on p_spv_bytes and returns the resulting WGSL, or an empty string if the
+--- a/drivers/webgpu/wgsl_cli/build.sh
++++ b/drivers/webgpu/wgsl_cli/build.sh
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env bash
+ # Build wgsl_convert_cli — native host tool for build-time SPIR-V → WGSL conversion
+-# (our preprocessing passes, then SPIRV-Cross's WGSL backend, thirdparty/spirv-cross-wgsl).
++# (our preprocessing passes, then Tint, thirdparty/tint).
+ #
+ # Usage:
+ #   ./drivers/webgpu/wgsl_cli/build.sh          # Build with auto-detected parallelism
+@@ -20,7 +20,7 @@
+ SPIRV_TOOLS_DIR="thirdparty/spirv-tools"
+ SPIRV_HEADERS_DIR="thirdparty/spirv-headers"
+ SHIM_DIR="drivers/webgpu/wgsl_cli"
+-SPIRV_CROSS_DIR="thirdparty/spirv-cross-wgsl"
++TINT_DIR="thirdparty/tint"
+ 
+ # JOBS=<n> caps parallel compiles (several worktrees building at once share the cores and memory).
+ JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+@@ -67,7 +67,7 @@
+     rm -rf "$BUILD_DIR"
+ fi
+ 
+-mkdir -p "$BUILD_DIR/spirv_tools" "$BUILD_DIR/spirv_cross" "$CLI_DIR"
++mkdir -p "$BUILD_DIR/spirv_tools" "$BUILD_DIR/tint" "$CLI_DIR"
+ 
+ # Common flags.
+ WARNINGS="-w"  # Suppress warnings from thirdparty code.
+@@ -93,15 +93,7 @@
+     -I"$SPIRV_HEADERS_DIR/include/spirv/unified1/"
+ )
+ 
+-# SPIRV-Cross: its own spirv.hpp (newer than thirdparty/spirv-headers'), its own namespace, so a macOS editor that also links drivers/metal's
+-# copy (thirdparty/spirv-cross) gets no duplicate symbols; and exceptions, which
+-# are how SPIRV-Cross reports an unsupported shader (drivers/metal/SCsub does the same).
+-SPIRV_CROSS_FLAGS=(
+-    -I"$SPIRV_CROSS_DIR"
+-    -I"$SPIRV_CROSS_DIR/include"
+-    -DSPIRV_CROSS_NAMESPACE_OVERRIDE=spirv_cross_wgsl
+-    -fexceptions
+-)
++TINT_FLAGS=(-I"$TINT_DIR" -DDAWN_HAVE_UTILS_BUILD_CONFIG -DNDEBUG -DTINT_BUILD_SPV_READER=1 -DTINT_BUILD_WGSL_WRITER=1 -fno-rtti -fno-exceptions)
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+ # Compile function: skip if .o is newer than source.
+@@ -150,28 +142,20 @@
+ echo "  ${#SPIRV_TOOLS_OBJS[@]} objects"
+ 
+ # ─────────────────────────────────────────────────────────────────────────────
+-# 2. Compile SPIRV-Cross (WGSL backend)
+-# ─────────────────────────────────────────────────────────────────────────────
+-SPIRV_CROSS_OBJS=()
+-# compile_one only compares an object with its .cpp. A SPIRV-Cross header edit (a local patch adding a member)
+-# left objects with two class layouts in one link, which crashes at run time (free(): invalid pointer), so any
+-# header newer than the stamp throws away everything compiled against them.
+-SPIRV_CROSS_STAMP="$BUILD_DIR/spirv_cross/.headers"
+-if [[ ! -f "$SPIRV_CROSS_STAMP" ]] || [[ -n "$(find "$SPIRV_CROSS_DIR" drivers/webgpu/spirv_cross_wrapper.h \( -name '*.hpp' -o -name '*.h' \) -newer "$SPIRV_CROSS_STAMP" -print -quit)" ]]; then
+-    find "$BUILD_DIR/spirv_cross" "$CLI_DIR" -name '*.o' -delete
+-    touch "$SPIRV_CROSS_STAMP"
+-fi
+-echo "[2/4] Compiling SPIRV-Cross (WGSL backend)..."
+-for name in spirv_cfg spirv_cross spirv_cross_parsed_ir spirv_cross_util spirv_glsl spirv_parser spirv_wgsl; do
+-    obj="$BUILD_DIR/spirv_cross/$name.o"
+-    SPIRV_CROSS_OBJS+=("$obj")
+-    compile_one "$SPIRV_CROSS_DIR/$name.cpp" "$obj" "c++17" "${SPIRV_CROSS_FLAGS[@]}" &
+-done
++# 2. Build the same Tint reader and writer as the Web template.
++echo "[2/4] Compiling Tint..."
++TINT_OBJS=()
++while IFS= read -r src; do
++    obj="$BUILD_DIR/tint/${src#$TINT_DIR/}.o"
++    TINT_OBJS+=("$obj")
++    compile_one "$src" "$obj" "c++20" "${TINT_FLAGS[@]}" "${SPIRV_TOOLS_INCLUDES[@]}" &
++    if (( $(jobs -r | wc -l) >= JOBS )); then
++        wait -n 2>/dev/null || wait
++    fi
++done < <(find "$TINT_DIR/src" -name '*.cc' | sort)
+ wait
+-echo "  ${#SPIRV_CROSS_OBJS[@]} objects"
+-
+-# ─────────────────────────────────────────────────────────────────────────────
+-# 3. Compile CLI sources (spirv_preprocess.cpp + spirv_cross_wrapper.cpp + main.cpp)
++
++# 3. Compile CLI sources (spirv_preprocess.cpp + tint_wrapper.cpp + main.cpp)
+ # ─────────────────────────────────────────────────────────────────────────────
+ echo "[3/4] Compiling CLI sources..."
+ 
+@@ -198,19 +182,10 @@
+     "c++17" \
+     -I"$SHIM_DIR" &
+ 
+-CROSS_FLAGS=(-I"drivers/webgpu/" "${SPIRV_CROSS_FLAGS[@]}")
+-compile_one "drivers/webgpu/spirv_cross_wrapper.cpp" \
+-    "$CLI_DIR/spirv_cross_wrapper.o" \
+-    "c++17" \
+-    "${CROSS_FLAGS[@]}" &
+-
+-# main.cpp — compiled with the shim, SPIRV-Tools and SPIRV-Cross includes.
++compile_one "drivers/webgpu/tint_wrapper.cpp" \
++    "$CLI_DIR/tint_wrapper.o" "c++20" "${TINT_FLAGS[@]}" "${SPIRV_TOOLS_INCLUDES[@]}" &
+ compile_one "drivers/webgpu/wgsl_cli/main.cpp" \
+-    "$CLI_DIR/main.o" \
+-    "c++17" \
+-    -I"$SHIM_DIR" \
+-    -I"drivers/webgpu/" \
+-    "${SPIRV_TOOLS_INCLUDES[@]}" "${CROSS_FLAGS[@]}" &
++    "$CLI_DIR/main.o" "c++17" -I"$SHIM_DIR" -I"drivers/webgpu/" "${SPIRV_TOOLS_INCLUDES[@]}" &
+ 
+ wait
+ 
+@@ -219,10 +194,11 @@
+ # ─────────────────────────────────────────────────────────────────────────────
+ echo "[4/4] Linking wgsl_convert_cli..."
+ 
+-# Filter to only .o files that were successfully compiled.
+-LINK_OBJS=("$CLI_DIR/main.o" "$CLI_DIR/spirv_preprocess.o" "$CLI_DIR/spirv_opt_passes.o" "$CLI_DIR/spirv_lite_reflect.o" "$CLI_DIR/spirv_cross_wrapper.o")
+-for obj in "${SPIRV_TOOLS_OBJS[@]}" "${SPIRV_CROSS_OBJS[@]}"; do
+-    [[ -f "$obj" ]] && LINK_OBJS+=("$obj")
++# Fail if a background compilation produced no object.
++LINK_OBJS=("$CLI_DIR/main.o" "$CLI_DIR/spirv_preprocess.o" "$CLI_DIR/spirv_opt_passes.o" "$CLI_DIR/spirv_lite_reflect.o" "$CLI_DIR/tint_wrapper.o")
++for obj in "${SPIRV_TOOLS_OBJS[@]}" "${TINT_OBJS[@]}"; do
++    [[ -f "$obj" ]] || { echo "Missing converter object: $obj" >&2; exit 1; }
++    LINK_OBJS+=("$obj")
+ done
+ 
+ echo "  Linking ${#LINK_OBJS[@]} objects..."
+--- a/drivers/webgpu/wgsl_cli/main.cpp
++++ b/drivers/webgpu/wgsl_cli/main.cpp
+@@ -31,7 +31,7 @@
+ // wgsl_convert_cli — Standalone SPIR-V → WGSL converter for build-time precompilation.
+ //
+ // Runs the same preprocessing passes as the Godot WebGPU runtime driver
+-// (spirv_preprocess::run_pipeline()), then converts to WGSL with SPIRV-Cross's
++// (spirv_preprocess::run_pipeline()), then converts to WGSL with Tint's
+ // WGSL backend. Produces output identical to what the engine
+ // generates at runtime, enabling precompilation of ubershader and specialized
+ // shader variants at build time.
+@@ -40,7 +40,7 @@
+ //   wgsl_convert_cli <file.spv>                       # single file → WGSL to stdout
+ //   wgsl_convert_cli --batch <file1.spv> <file2.spv>  # batch → JSON to stdout
+ 
+-#include "../spirv_cross_wrapper.h"
++#include "../tint_wrapper.h"
+ #include "../spirv_lite_reflect.h"
+ #include "../spirv_preprocess.h"
+ 
+@@ -121,7 +121,7 @@
+ // example whether it can lower specialization constants that spec_constants_overridable() freezes).
+ static bool g_skip_pipeline = false;
+ 
+-// Run the full SPIR-V preprocessing pipeline + SPIRV-Cross conversion.
++// Run the full SPIR-V preprocessing pipeline + Tint conversion.
+ // Returns WGSL string on success, empty string on failure (error written to r_error).
+ static std::string convert_spirv_to_wgsl(const std::vector<uint8_t> &p_spv_bytes, std::string &r_error) {
+ 	if (p_spv_bytes.size() < 20 || (p_spv_bytes.size() % 4) != 0) {
+@@ -164,12 +164,12 @@
+ 		}
+ 	}
+ 
+-	// Convert to uint32_t words for SPIRV-Cross.
++	// Convert to uint32_t words for Tint.
+ 	size_t word_count = (size_t)spv.size() / 4;
+ 	const uint32_t *words = reinterpret_cast<const uint32_t *>(spv.ptr());
+ 
+ 	char *error_msg = nullptr;
+-	char *wgsl = spirv_cross_wrapper_spirv_to_wgsl(words, word_count, &error_msg);
++	char *wgsl = tint_spirv_to_wgsl(words, word_count, &error_msg);
+ 	if (!wgsl) {
+ 		r_error = error_msg ? error_msg : "WGSL conversion failed (unknown error)";
+ 		free(error_msg);
+@@ -248,7 +248,7 @@
+ 
+ // Convert a single file in a child process. A pass or the converter can
+ // abort() or crash on SPIR-V it does not handle (an assert in SPIRV-Tools, a
+-// SPIRV-Cross path that does not throw); process isolation prevents one bad
++// Tint path that does not throw); process isolation prevents one bad
+ // shader from killing the entire batch. POSIX forks; Windows has no fork(),
+ // so it re-runs this executable in --isolated-child mode instead (see
+ // run_isolated_child()).
+--- a/drivers/webgpu/wgsl_precompile.py
++++ b/drivers/webgpu/wgsl_precompile.py
+@@ -6,12 +6,12 @@
+ 2. Enumerates all enabled variant defines for each shader class
+ 3. Assembles complete GLSL (raw source + defines + driver defines)
+ 4. Compiles each variant via glslangValidator → SPIR-V
+-5. Converts each SPIR-V via SPIRV-Cross (native CLI tool, wgsl_convert_cli) → WGSL
++5. Converts each SPIR-V via Tint (native CLI tool, wgsl_convert_cli) → WGSL
+ 6. Computes MurmurHash3 hash of each SPIR-V (same algorithm as C++ runtime)
+ 7. Generates wgsl_precompiled.gen.h with an embedded hash→WGSL lookup table
+ 
+ At runtime, _spv_to_wgsl_cached() checks the precompiled table before
+-converting at runtime (SPIRV-Cross, compiled into the engine). This eliminates runtime
++converting at runtime (Tint, compiled into the engine). This eliminates runtime
+ SPIR-V → WGSL conversion for ubershaders on every page load.
+ """
+ 
+@@ -1123,7 +1123,7 @@
+     _INCLUDE_ROOT = os.path.abspath(repo_root)
+ 
+     # Find the wgsl_convert_cli binary (built by build.sh → bin/wgsl_convert_cli).
+-    # WGSL_CONVERT_CLI selects another converter build (A/B runs, a patched SPIRV-Cross).
++    # WGSL_CONVERT_CLI selects another converter build (A/B runs, a patched Tint).
+     wgsl_cli = os.environ.get("WGSL_CONVERT_CLI") or os.path.join(
+         repo_root, "bin", "wgsl_convert_cli" + (".exe" if os.name == "nt" else "")
+     )
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -1298,7 +1298,8 @@
+ 	const LocalVector<int> &variants = group_to_variant_map[p_group];
+ 	StringBuilder hash_build;
+ 
+-	hash_build.append("[base_hash]");
++	// Include the target policy even when the optional MLIR key is empty.
++	hash_build.append("[spirv1.6-web1.3-tint5dab2ad][base_hash]");
+ 	hash_build.append(base_sha256);
+ 	hash_build.append(p_compiler_key);
+ 	hash_build.append("[general_defines]");
+@@ -1687,7 +1688,7 @@
+ 		}
+ 
+ #if defined(MODULE_GLSLANG_ENABLED) && defined(TOOLS_ENABLED)
+-		if (p_target) {
++		if (p_target && !p_webgpu) {
+ 			// A Vulkan export must use the destination's per-stage SPIR-V
+ 			// ceiling even when the editor itself is running on Metal.
+ 			const auto type = RD::ShaderStage(i);
+@@ -1696,8 +1697,8 @@
+ #endif
+ #ifdef WEBGPU_SHADER_BAKER_ENABLED
+ 		if (p_webgpu) {
+-			// Use a consistent LLVM target regardless of the editor's graphics API.
+-			stage.spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(p_stage_sources[i]), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RD::SHADER_SPIRV_VERSION_1_6, &error, true);
++			// Use a consistent Web target regardless of the editor's graphics API.
++			stage.spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(p_stage_sources[i]), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RD::SHADER_SPIRV_VERSION_1_3, &error, true);
+ 		} else
+ #endif
+ 		{
+@@ -1711,7 +1712,7 @@
+ 		const bool need_dump_override = dump_spirv && RD::get_singleton()->get_device_driver()->get_shader_container_format().get_shader_spirv_version(RD::ShaderStage(i)) != RD::SHADER_SPIRV_VERSION_1_3;
+ 		if (need_dump_override && !stage.spirv.is_empty()) {
+ 			String dump_error;
+-			stage.dump_override_spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(p_stage_sources[i]), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RD::SHADER_SPIRV_VERSION_1_3, &dump_error);
++			stage.dump_override_spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(p_stage_sources[i]), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RD::SHADER_SPIRV_VERSION_1_3, &dump_error, true);
+ 			if (stage.dump_override_spirv.is_empty()) {
+ 				WARN_PRINT(vformat("GODOT_DUMP_SPIRV: failed to recompile '%s' stage %d at SPIR-V 1.3 for dump: %s", p_shader_name, i, dump_error));
+ 			}
+--- a/servers/rendering/rendering_device_binds.cpp
++++ b/servers/rendering/rendering_device_binds.cpp
+@@ -37,7 +37,10 @@
+ 
+ #include "servers/rendering/shader_include_db.h"
+ 
+-Error RDShaderFile::parse_versions_from_text(const String &p_text, const String p_defines, OpenIncludeFunction p_include_func, void *p_include_func_userdata) {
++Error RDShaderFile::parse_versions_from_text(const String &p_text, const String p_defines, OpenIncludeFunction p_include_func, void *p_include_func_userdata, bool p_webgpu) {
++#ifdef WEB_ENABLED
++	p_webgpu = true;
++#endif
+ 	Vector<String> lines = p_text.split("\n");
+ 
+ 	bool reading_versions = false;
+@@ -198,11 +201,9 @@
+ 				code = code.replace("VERSION_DEFINES", E.value);
+ 				String error;
+ #ifdef MODULE_GLSLANG_ENABLED
+-				RD::ShaderSpirvVersion spirv_version = RD::SHADER_SPIRV_VERSION_1_3;
+-				if (i >= RD::SHADER_STAGE_RAYGEN && i <= RD::SHADER_STAGE_INTERSECTION) {
+-					spirv_version = RD::SHADER_SPIRV_VERSION_1_4;
+-				}
+-				Vector<uint8_t> spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(code), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, spirv_version, &error);
++				Vector<uint8_t> spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(code),
++						p_webgpu ? RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1 : RD::SHADER_LANGUAGE_VULKAN_VERSION_1_3,
++						p_webgpu ? RD::SHADER_SPIRV_VERSION_1_3 : RD::SHADER_SPIRV_VERSION_1_6, &error, p_webgpu);
+ 				bytecode->set_stage_bytecode(RD::ShaderStage(i), spirv);
+ #else
+ 				error = "Shader compilation is not supported because glslang was not enabled.";
+--- a/servers/rendering/rendering_device_binds.h
++++ b/servers/rendering/rendering_device_binds.h
+@@ -431,7 +431,7 @@
+ 	}
+ 
+ 	typedef String (*OpenIncludeFunction)(const String &, void *userdata);
+-	Error parse_versions_from_text(const String &p_text, const String p_defines = String(), OpenIncludeFunction p_include_func = nullptr, void *p_include_func_userdata = nullptr);
++	Error parse_versions_from_text(const String &p_text, const String p_defines = String(), OpenIncludeFunction p_include_func = nullptr, void *p_include_func_userdata = nullptr, bool p_webgpu = false);
+ 
+ protected:
+ 	Dictionary _get_versions() const {
+--- a/editor/export/shader_baker/shader_baker_export_plugin.cpp
++++ b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+@@ -578,7 +578,7 @@
+ 
+ 	String shader_cache_user_dir = ShaderRD::get_shader_cache_user_dir();
+ #ifdef MODULE_GLSLANG_ENABLED
+-	// Export templates do not link the editor's LLVM shader compiler.
++	// Export templates do not link the editor's MLIR shader compiler.
+ 	// Ship its exact key, including optimization and profile settings.
+ 	if (!tasks_cancelled) {
+ 		String compiler_key;
+@@ -1270,23 +1270,6 @@
+ 		return;
+ 	}
+ 	CompiledWorkItem &compiled = compiled_work_items[p_index];
+-#ifdef WEBGPU_SHADER_BAKER_ENABLED
+-	if (shader_container_driver == "webgpu") {
+-		// If a valid LLVM module cannot be expressed as WGSL, retry just
+-		// this stage with the Web runtime's glslang target. Keep the
+-		// original in strict mode, where this retry is rejected.
+-		for (RD::ShaderStageSPIRVData &stage : compiled.spirv_data) {
+-			if (!webgpu::stage_conversion_failed(stage.spirv)) {
+-				continue;
+-			}
+-			String error;
+-			Vector<uint8_t> retry = compile_glslang_shader(stage.shader_stage, ShaderIncludeDB::parse_include_files(compiled.item.stage_sources[stage.shader_stage]), RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RD::SHADER_SPIRV_VERSION_1_3, &error);
+-			if (!retry.is_empty()) {
+-				stage.spirv = retry;
+-			}
+-		}
+-	}
+-#endif
+ 	_build_container(compiled.item, compiled.spirv_data);
+ }
+ 
+--- a/editor/import/resource_importer_shader_file.cpp
++++ b/editor/import/resource_importer_shader_file.cpp
+@@ -110,8 +110,18 @@
+ 		}
+ 	}
+ 
+-	ResourceSaver::save(shader_file, p_save_path + ".res");
+-
++	// Imports run on the editor host. Select the target when the exported
++	// pack resolves platform features, including Web on a mobile browser.
++	for (const String &feature : { String("pc"), String("mobile"), String("web") }) {
++		if (feature == "web") {
++			shader_file.instantiate();
++			// Preserve per-stage compile diagnostics on the Web resource.
++			shader_file->parse_versions_from_text(file_txt, "", _include_function, &base_path, true);
++		}
++		err = ResourceSaver::save(shader_file, p_save_path + "." + feature + ".res");
++		ERR_FAIL_COND_V(err != OK, err);
++		r_platform_variants->push_back(feature);
++	}
+ 	return OK;
+ #else
+ 	ERR_FAIL_V_MSG(ERR_CANT_OPEN, "RenderingDevice not available.");
+--- a/editor/import/resource_importer_shader_file.h
++++ b/editor/import/resource_importer_shader_file.h
+@@ -36,6 +36,7 @@
+ 	GDCLASS(ResourceImporterShaderFile, ResourceImporter);
+ 
+ public:
++	virtual int get_format_version() const override { return 1; }
+ 	virtual String get_importer_name() const override;
+ 	virtual String get_visible_name() const override;
+ 	virtual void get_recognized_extensions(List<String> *p_extensions) const override;

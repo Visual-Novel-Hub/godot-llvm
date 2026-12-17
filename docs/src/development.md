@@ -9,7 +9,7 @@ Run the commands from the repository root with the [host tools](build-from-sourc
 | `cargo fmt --all -- --check` | Rust formatting |
 | `cargo test --locked --offline` | LLVM IR, frame behavior and object emission |
 | `cargo clippy --locked --offline --all-targets -- -D warnings` | Rust diagnostics |
-| `python3 scripts/verify_shader_ir.py "$editor" --driver metal --strict --subgroups --optimizations` | Metal rendering and compute readback with glslang and LLVM |
+| `python3 scripts/verify_shader_ir.py "$editor" --driver metal --strict --subgroups --optimizations` | Metal rendering and compute readback with glslang and MLIR |
 | `python3 scripts/verify.py` | Debug and release games on Apple Silicon or Linux x86-64, stale packs, Android ELF and WebAssembly objects |
 | `python3 scripts/verify_feedback.py` | Two PGO exports, LTO linking and execution on the same hosts |
 | `python3 scripts/verify_pathfinding.py` | Recursive BFS and DFS in 2D and 3D scenes, AOT and VM routes, physics and timings |
@@ -27,244 +27,122 @@ The [feedback test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/s
 The **Rust** workflow runs formatting, tests and Clippy independently on every push and pull request.
 
 The [GPU shaders workflow](https://github.com/Visual-Novel-Hub/godot-llvm/actions/workflows/gpu.yml)
-builds an LLVM-enabled editor on macOS for every push and pull request.
+builds an MLIR-enabled editor on macOS for every push and pull request.
 It requires a Metal device running Forward+. The test compares rendered pixels and compute results,
-checks SPIR-V 1.6 and strict rejection, and exercises subgroups, O0 through O3, LTO and shader PGO.
+checks SPIR-V 1.6 and strict compilation, and exercises subgroups, O0 through O3, LTO and shader PGO.
 The job prints the device name and saves the individual runs in the `metal-shader-logs` artifact.
 
-## Compile shader stages with LLVM
+## Compile shader stages with MLIR
 
-Set `GODOT_LLVM_SHADER_IR=1` when building an editor to enable the experimental shader compiler.
-The default build and export templates use the existing shader path.
-The experiment needs bundled glslang, LLVM 23.1 with the SPIRV target and `llc`, and SPIRV-Tools' `spirv-opt` and `spirv-val`.
-The build looks for SPIRV-Tools on `PATH` and then in `target/spirv-tools/bin`.
-Keep the executables at their build-time paths. They are also the recovery path for an
-unavailable shader worker.
+Build the editor with `GODOT_LLVM_SHADER_IR=1`. The switch retains its historical name.
+Use the bundled glslang module, MLIR headers and shared library from the same LLVM 23.1
+installation as `llvm-config`, and SPIRV-Tools. The build looks for `spirv-opt` and
+`spirv-val` on `PATH` and then in `target/spirv-tools/bin`. Keep both tools at their
+build-time paths. When the corresponding libraries support the optimizer C API on
+macOS, a persistent worker can run the same passes. Set `GODOT_LLVM_SHADER_WORKER=0`
+to use the command-line tools.
 
-Run this example on Apple Silicon with Metal and a GPU.
+On Apple Silicon, build with Metal and the optional WebGPU baker to check both targets.
 
 ```sh
-GODOT_LLVM_SHADER_IR=1 python3 scripts/build.py platform=macos arch=arm64 target=editor vulkan=no metal=yes
+GODOT_LLVM_SHADER_IR=1 python3 scripts/build.py platform=macos arch=arm64 \
+  target=editor vulkan=no metal=yes webgpu=yes
 engine=$(python3 scripts/build.py --prepare | tail -1)
 editor="$engine/bin/godot.macos.editor.arm64"
-python3 scripts/verify_shader_ir.py "$editor"
+python3 scripts/verify_shader_targets.py "$editor" --tint "$engine/bin/wgsl_convert_cli"
+python3 scripts/verify_shader_ir.py "$editor" --driver metal --strict --subgroups --optimizations
 ```
 
-After linking GLSL, glslang hands its `TIntermediate` tree to the LLVM frontend.
-Each supported vertex, fragment or compute stage becomes a whole LLVM module.
-For SPIR-V 1.6, as requested by Godot's Metal renderer, the target triple is
-`spirv1.6-unknown-vulkan1.3`. Both versions matter. With LLVM 23.1.7 the unversioned
-`spirv-unknown-vulkan1.3` still emits SPIR-V 1.4. The compiler checks the version in the
-binary header after `llc` and again after `spirv-opt` when optimization runs.
-Vulkan 1.3 is the SPIR-V tool environment. The rendering driver still runs on Metal.
+The first test imports compute shaders headlessly. It checks the MLIR generator ID
+and SPIR-V version for each target, follows a gather through an atomic image update,
+and translates the workgroup, matrix and loop examples to WGSL with Tint.
+The binding test uses `spirv-as` from SPIRV-Tools to check that an array ID can
+share its numeric value with a GLSL instruction without changing the WGSL.
+The second test needs a graphics session.
+It compares GPU readbacks with glslang and CPU results, checks matrix and resource layouts,
+shared memory, barriers and atomics, and inspects the MLIR and SPIR-V for each stage.
+Omit `--subgroups` on devices without the required operations.
 
-The renderer selects the maximum SPIR-V version. When baking Vulkan shaders, the
-editor uses the export destination's request even if it runs on Metal.
+The editor imports glslang's linked `TIntermediate` into an MLIR module per stage.
+The `shader` dialect uses SSA operands for expressions and regions for control flow,
+including short-circuit evaluation. Matrices carry column and row dimensions. Texture reads,
+stores, workgroup memory and synchronization remain distinct during graph rewrites.
+The importer keeps linked GLSL types, decorations and source locations with the stage.
+MLIR verifies the graph before and after optimization. The backend uses SCF and
+MemRef alongside SPIR-V operations while constructing shader functions. It lowers
+these functions to a `spirv.module` with explicit bindings, block layouts, entry
+points and execution modes.
+It sets the Vulkan target environment and pins the module version to the
+[destination](gpu.md#mlir-stages-and-limits). Inferring the minimum required version
+with `spirv-update-vce` can produce a lower version than the requested target.
 
-| Renderer request | LLVM 23.1.7 target | Final validation environment |
-|---|---|---|
-| 1.6 (Metal) | `spirv1.6-unknown-vulkan1.3` | `vulkan1.3` |
-| 1.5 (D3D12) | `spirv1.5-unknown-vulkan1.2` | `vulkan1.2` |
-| 1.4 | `spirv-unknown-vulkan1.2` | `vulkan1.2` |
-| 1.3 (Vulkan) | `spirv1.5-unknown-vulkan1.2` | `vulkan1.1` |
+The editor verifies the SPIR-V dialect and serializes it directly in memory. It uses
+`mlir::spirv::serialize` for standard modules. For missing LLVM 23.1 instructions
+or operand combinations it uses a private extension of the same serializer in
+`vendor/mlir-spirv-23.1.7`. The [LLVM 23.1.7 sources](https://github.com/llvm/llvm-project/tree/llvmorg-23.1.7/mlir/lib/Target/SPIRV/Serialization)
+use Apache 2.0 with LLVM exceptions. The extension adds image and subgroup operations,
+handles exits across structured regions and keeps block decorations on interface types.
+Both paths allocate IDs during serialization. The editor checks the version,
+runs any selected SPIRV-Tools passes and validates the result with `spirv-val`.
 
-Godot 4.8's Vulkan shader container requests SPIR-V 1.3 for ordinary raster and compute
-stages. LLVM 23 uses SPIR-V 1.5 as an intermediate to support subpass inputs.
-After optimization the compiler restricts entry point interfaces to inputs and outputs,
-expands scalar conditions for vector selects and preserves signed storage image types.
-For a logical copy of a fixed array it extracts elements using the source type and
-reconstructs the destination array. This also handles nested arrays whose block
-and local types differ at several levels due to `ArrayStride`. It validates the result with
-`spirv-val --target-env vulkan1.1`. The device can run a newer Vulkan version.
-Requests below 1.3 use glslang or return a diagnostic in strict mode.
-Godot skips re-spirv for LLVM modules because its second optimization can drop
-definitions still referenced by the shader. Vulkan handles specialization constants.
-
-The frontend runs scalar replacement of aggregates (SROA) without enabling fast math.
-For simple layouts it can use InstCombine, SimplifyCFG and EarlyCSE. For nested buffer layouts
-it preserves the typed access chains that Vulkan needs, including field zero at offset zero.
-The frontend uses returns, loop continuations and shared exits to decide when to run StructurizeCFG.
-Stages with texture gathers skip SimplifyCFG. A function with a single switch and no other
-conditional branches can keep its `OpSwitch`. Before running StructurizeCFG on a function
-that mixes a switch with other branches, the compiler lowers the switch to binary branches.
-This avoids undefined branch conditions in LLVM 23. The compiler checks the conditions again
-before sending the module to `llc`.
-
-At O2 and O3, the compiler can keep helpers separate in loops with descriptor access
-and in shaders that perform texture gathers.
-If all callers pass the same descriptor, the compiler binds it inside the helper and removes
-the unused parameter. This avoids duplicating a complete texture filter at every call site.
-Varying descriptors still require inlining. A helper called once with a structure by value
-can be inlined so that unused fields disappear before instruction selection.
-The compiler keeps separate merge targets for early `continue` statements and preserves the
-loop increment. When both arms of a selection return a value, a local phi node can join them.
-The compiler can select between short, pure expressions without speculating writes, texture
-samples or dynamic array accesses.
-For a short-circuit expression with a pure right operand, it can emit `OpLogicalAnd` or
-`OpLogicalOr`. LLVM `freeze` keeps a skipped operand from propagating poison into the result.
-An expression with a side effect, such as an increment, still runs only on its original path.
-
-At O3 a separate LLVM IR pass handles fragment filters that search along multiple directions.
-For example, FXAA can stop on one side of an edge while continuing on the other.
-On the stopped side, the shader keeps both the last coordinate and the filtered texel.
-If the initial sample and every loop update use the same expression, reading the unchanged
-coordinate at the same explicit LOD gives the cached value. The pass checks both incoming
-edges of the loop, including the condition that preserves each coordinate.
-It can then issue two independent reads in one block and drop the branches around the reads.
-This trades extra reads on stopped lanes for less divergent control flow.
-
-The pass requires at least two matching reads in one structured loop. It excludes implicit
-LOD, storage images, storage buffers, volatile access and side effects in either arm.
-The compiler can inline small scalar math helpers and rotate the filter loop.
-It preserves typed access paths when the filter loads a nested push constant.
-Look for `cached samples` in the pass trace. This optimization works with LTO disabled.
-
-The editor emits bitcode for the [LLVM SPIR-V target](https://llvm.org/docs/SPIRVUsage.html)
-and keeps textual IR for diagnostic dumps. Code generation runs in a separate process at
-the equivalent of `llc -O0 -filetype=obj`. A fatal error in this target can terminate that
-process while the editor continues running.
-
-On macOS, the editor build also produces `bin/godot-llvm-shader.macos.editor.<arch>`.
-The editor starts up to eight of these processes on demand and sends them bitcode over
-local sockets. Requests use the next available process and a fresh LLVM context.
-An installation with the C optimizer
-API and both SPIRV-Tools dynamic libraries alongside the tools can also run the optimizer
-and validator in these processes. The build checks their install names with `otool`.
-If they are missing or still contain package placeholders, only LLVM runs in the workers.
-If a worker exits, the editor runs the corresponding command-line tool on the original
-input. Set `GODOT_LLVM_SHADER_WORKER=0` to use only the
-command-line tools, or `GODOT_LLVM_SHADER_WORKER=llc` to reuse processes for LLVM alone.
-Other hosts use the command-line tools.
-
-With `GODOT_LLVM_SHADER_TRACE=1`, each successful startup prints `godot-llvm worker ready`.
-On macOS, `verify_shader_ir.py --optimizations` checks worker startup and compares O2
-SPIR-V binaries and GPU results with the command-line tools. Setting
-`GODOT_LLVM_SHADER_WORKER=0` skips this comparison.
-
-Within one editor process, shader workers can reuse successful results from `llc`, `spirv-opt` and
-`spirv-val`. The cache key includes the tool path, arguments, target version and exact input bytes.
-Validation applies to the final binary for the requested Vulkan environment. A changed binary or
-target needs its own validation. The cache holds up to 4,096 entries with at most 32 KiB of output
-per entry. Restart the editor after replacing a tool in place.
-
-The generated binary can need additional processing before Vulkan validation.
-
-- For GLSL builtins that the LLVM 23 Vulkan target labels with the OpenCL instruction set,
-  the frontend corrects the import for the operations requested by that stage.
-  It also keeps the integer exponent returned by `frexp` signed for Metal.
-- For operations missing from the Vulkan target interface, LLVM optimizes typed calls.
-  The frontend resolves the remaining imports to core SPIR-V operations. For matrix instructions
-  it converts arrays of columns to `OpTypeMatrix` at the operation boundary. Function signatures
-  and buffer storage retain their original layout.
-- For a combined sampler such as `sampler2D`, the frontend supplies two LLVM handles at the same set and binding.
-  Only these bindings go through `spirv-opt --convert-to-sampled-image`. The editor removes the redundant sampler
-  declarations and keeps unused resources that Godot needs for reflection. A combined binding
-  with no remaining reads is declared directly as `spirv.SampledImage` with the image type parameters.
-  Separate bindings stay separate.
-- Constant indices reconstructed from byte offsets can introduce a requirement for 64-bit integers.
-  The optimizer uses 32-bit constants for access-chain indices that fit. Other uses stay intact.
-  After dead code elimination the editor drops unused integer capabilities, including ones from
-  descriptor names stored as byte strings.
-- The editor fixes signed texture offsets for Metal, selects the sample operand for multisample fetches,
-  and removes the extra block wrapper around storage buffers with a header and a runtime array.
-- LLVM 23 leaves `__spirv_ImageTexelPointer` as an import. For supported image atomics the editor resolves
-  that call to `OpImageTexelPointer` and sets image memory semantics on the atomic instructions.
-  Compare-exchange uses a typed call with memory side effects. This avoids an LLVM 23 pointer
-  legalization failure with `cmpxchg` and preserves the previous value on both outcomes.
-- The two scalar LLVM LOD intrinsics each compute a vector. When both use the same descriptors
-  and coordinates in one basic block, the optimizer can reuse a single `OpImageQueryLod`.
-- On Metal, subgroup results must stay in the block where the participating lanes executed the
-  instruction. The frontend adds `OpCopyObject` after optimization to prevent SPIRV-Cross from
-  moving a shuffle into a divergent conditional expression.
-
-At O2 and O3 the editor also runs selected SPIRV-Tools passes to simplify branches, remove
-redundant instructions, hoist loop invariants and eliminate dead vector components. The optimizer preserves bindings
-and specialization constants. The editor compares descriptor sets, bindings, combined sampler types and array lengths with the linked stage.
-The optimizer uses the intermediate target environment. For SPIR-V 1.6 the editor
-runs `spirv-val --target-env vulkan1.3` on the final binary before handing it to Godot.
-
-After the LLVM passes, the editor checks vertex and fragment functions for exits shared by
-several branches. If at least three branches enter a block and at least two are conditional,
-the editor can run StructurizeCFG on that function before calling `llc`. This handles nested
-selections that SimplifyCFG merged. Look for `shared exit` in the pass trace.
-
-If validation or the binding check fails, the frontend retries once from the original tree. It drops optional
-interprocedural passes or retries with the more conservative control-flow pipeline for loops.
-Other stages can retry with a different control-flow strategy. A failure in `llc` can
-also trigger this retry for a structured module or a module with interprocedural passes.
-
-The frontend derives LLVM types from glslang declarations. Constants, local variables, function arguments
-and buffer values share the same logical structure type within a module. A separate mapping records
-physical field indices for each declaration, packing convention and matrix order. It uses glslang's
-alignment and stride calculations for both reads and writes. A shader can copy a nested structure
-from a `std140` uniform array to a `std430` storage array and update an individual field by index.
-Supported blocks include push constants, fixed storage blocks and storage buffers
-with a trailing runtime array. Explicit 8-bit integers, 16-bit integers and half floats
-keep their byte widths, including a scalar after a three-component vector. The frontend
-distinguishes narrow storage from arithmetic. A padded array element or matrix column
-must fit in four physical lanes. Eight-bit storage needs SPIR-V 1.5 or later here.
-
-The frontend also handles branches, loops, switches, specialization constants, matrix operations,
-shared workgroup memory, barriers and selected subgroup reductions. It maps separate textures and samplers,
-fixed descriptor arrays and storage images with explicit formats to LLVM resource types.
-Supported operations include sampling with gradients or explicit LOD, depth comparisons, gathers,
-multisample fetches, image loads and stores, and queries for dimensions, mip levels, LOD and sample
-counts. Fragment shaders can read input attachments with `subpassLoad`, including
-an explicit sample for multisampling. The compiler also supports local 8-bit and 16-bit
-integers and explicit FP16 vectors and matrices. It keeps ordinary floats at full precision.
-Integer atomics cover add, min, max,
-AND, OR, XOR, exchange and compare-exchange on 32-bit shared and storage buffer values, and on
-single-sample `r32ui` 2D and 3D images without array layers. A directly bound image can share a
-descriptor across atomic and ordinary accesses. The compiler preserves `coherent` on storage
-images and treats reads and writes as memory operations. It also supports `volatile` on atomic images.
-On devices without the required storage image atomics, FSR 2 can use a `coherent`
-storage buffer for depth reconstruction. The compiler supports direct loads, stores
-and integer atomics on a single runtime array of 32-bit integers in such a buffer.
-
-Floating-point vector `dot` lowers to `OpDot` through `llvm.spv.fdot`. On SPIR-V 1.6
-the explicit GLSL integer dot builtins produce `OpSDot`, `OpUDot`, `OpSUDot` or their
-saturating accumulate variants. They accept 8-, 16- and 32-bit vector elements and
-packed 4×8 inputs with 32-bit results. Hardware acceleration depends on the device.
-Other native operations include
-`cross`, `reflect`, `refract`, `faceforward`, vector `distance`, `mix`, `step`, `smoothstep`,
-`fract`, `inversesqrt`, `min`, `max`, `clamp`, `mod`, `modf`, `frexp` and `ldexp`.
-At O2 and O3 the frontend can assemble vectors with `OpCompositeConstruct` and update a swizzle
-with `OpVectorShuffle`, including a write that reorders components of the same vector.
-Matrix products, outer products and transpose use core instructions. Determinant and inverse
-use GLSL.std.450. The frontend also handles normalized packing, bit-field extraction and insertion,
-fine and coarse derivatives, subgroup votes, ballots, shuffles, quad operations and reductions.
-A broadcast of the result of a subgroup reduction can use that result directly.
-
-For SPIR-V 1.6 the frontend emits `llvm.spv.discard` directly at the source branch.
-LLVM lowers it to `OpDemoteToHelperInvocation` and the lane continues as a helper.
-Explicit `demote` follows the same path. Reads of the helper flag are volatile
-so the shader can observe a change after demotion. `terminateInvocation` emits
-`OpTerminateInvocation` and ends the block.
-The older path isolates the terminating `OpKill` in a separate function so that LLVM
-can simplify the caller without removing the discard path.
+For example, `textureGather` consumes a loaded sampled image.
+`imageAtomicAdd` passes the storage image pointer directly to `spirv.ImageTexelPointer`.
+The atomic operation uses the resulting pointer in the `Image` storage class.
+The Web importer can validate this SPIR-V even when WGSL lacks the image atomic
+operation required to run it.
 
 ## Shader optimization
 
-The [strict project setting](settings.md#strict-mode) also controls the experimental shader backend.
-By default, unsupported stages, debug SPIR-V requests and compilation or validation failures use glslang's
-SPIR-V generator. Examples include arrays of combined descriptors and row-major matrices in blocks.
-With `godot_llvm/export/strict=true` the same cases produce an empty bytecode
-array and a stage-specific compile error. glslang still parses and links the GLSL source.
-In normal mode, set `GODOT_LLVM_SHADER_IR=0` to use glslang for the whole run.
-The renderer separates cached shaders by backend, strictness, optimization level, LTO and profile digest.
+Set `GODOT_LLVM_OPT_LEVEL` at editor launch. Higher levels include the preceding levels.
 
-Set `GODOT_LLVM_OPT_LEVEL` at editor launch. O0 keeps required lowering and control-flow cleanup.
-O1 adds dead code elimination. O2 enables InstCombine and EarlyCSE for compatible layouts.
-At O2 and O3, eligible fragment shaders that use sine and cosine can fully unroll loops of up to
-eight iterations. This lets LLVM evaluate the angles of a fixed sampling pattern at compile time.
-The `loop-unroll` trace indicates that LLVM considered the loop. Check the optimized IR or SPIR-V
-to see which operations remain. O3 also allows optional helper inlining. The SPIR-V target still
-runs at `llc -O0` because machine optimization
-can invalidate structured control flow. Required passes for resource access and early returns run at all levels.
+| Level | Work |
+|---|---|
+| O0 | Import, verify, promote local storage to SSA, emit and validate the stage. |
+| O1 | Fold multiplication by a scalar one. |
+| O2 (default) | Share expressions and addresses, fold constant channels, hoist invariant arithmetic, tile small loops, simplify SPIR-V and remove dead code. |
+| O3 | Also inline shader helpers and remove dead functions. |
 
-Each linked shader stage already occupies a single LLVM module. At O1 or higher, `GODOT_LLVM_LTO=1` runs
-interprocedural constant propagation and inlining within eligible stages. The compiler keeps stages separate.
-The LTO inliner skips loops, shared merges, multiple exits and specialization constants.
+The MLIR backend passes eligible input parameters and local values directly in
+static single assignment (SSA) form. A local swizzle assignment builds a new
+vector. Writes to shared memory and storage buffers update only the selected
+components.
+
+The compiler emits `scf.if` for structured branches and `scf.while` for
+pre-tested loops. At O2 and O3 it can use `scf.for` for a proven trip count.
+Regions with early exits, switches and post-tested loops retain explicit SPIR-V
+control flow. Pointers passed to functions remain addressable.
+
+At every level, eligible mutable locals use `memref.alloca`. SROA splits small
+arrays with constant indices. Then `mem2reg` turns loads and stores into SSA
+values, including branch results and loop arguments. The compiler maps these
+to SPIR-V block arguments and `OpPhi` without allocating temporary result slots.
+At O2 and O3 the compiler can move arithmetic out of a loop when the operands
+are invariant and it is safe to execute the operation even for zero iterations.
+This pass leaves memory reads, derivatives, samples and synchronization in place.
+
+At O2 and O3 the compiler drops unused loop arguments and delays pure arithmetic
+until its first use in the same block when the operands are already live there.
+SPIRV-Tools can split function-local aggregates with up to 64 members. For
+example, inlining a function that reads one field of a large scene structure
+allows the optimizer to eliminate copies of the other fields. It also converts
+eligible joins to `OpSelect` when both inputs are already available.
+
+Web stages with a loop `break` skip `--ssa-rewrite` and `--merge-blocks` because
+Tint can lose the scope of values at loop exits. Direct SSA remains enabled.
+Inspect the `.spirv.mlir` dump for source locations and the final `.spv` for
+`OpPhi` and `OpSelect`.
+
+At O2 the material graph comes from the generated shader. For example, two identical
+samples in one pure expression can share a result. Selecting the constant alpha in
+`vec4(texture(tex, uv).rgb, 1.0).a` can remove the sample. The compiler does not assume
+that bound texture data stays constant. It keeps graph sharing within an unconditional
+expression and excludes mutable storage reads, calls and synchronization. It keeps
+render passes separate. Eligible counted loops start at zero and run a multiple of
+four iterations up to 256. The backend fully unrolls four or eight iterations and
+groups longer loops in fours. It preserves the order of invocations and barriers.
+
+`GODOT_LLVM_LTO=1` enables inlining within each stage at O1 or higher.
+The SPIR-V optimizer preserves bindings and specialization constants.
 
 For profile-guided inlining, run a representative scene to normal exit, then start the editor again.
 
@@ -276,61 +154,61 @@ GODOT_LLVM_PROFILE_USE="$profile" GODOT_LLVM_OPT_LEVEL=3 GODOT_LLVM_LTO=1 \
   "$editor" --path "$project"
 ```
 
-Training bypasses the renderer shader cache. The editor records nonredundant render and compute pipeline
-bindings in `game.prof.shaders`, separate from the GDScript counters in `game.prof`. Both variables take the
-base path. The default training output is `user://godot-llvm.prof.shaders`. Each row associates a SHA-256
-hash of the input LLVM IR with a binding count. Matching stages use the count to set the inlining threshold.
-Stages with zero bindings skip optional interprocedural passes. New or changed stages keep the configured defaults.
-Bind counts measure pipeline use on the CPU.
-They do not measure GPU execution time or individual branches inside shaders.
+Training bypasses the shader cache. The editor records pipeline binding counts in
+`game.prof.shaders` under the SHA-256 of each pre-optimization MLIR module, including
+its target. Regenerate profiles when moving from the previous compiler. A positive
+count enables inlining at O1 or higher. Stages with zero bindings use at most O1
+and skip optional SPIR-V passes. Unmatched stages use the configured settings.
+These counts measure CPU pipeline bindings. Use GPU timestamps for execution time.
 
-Set `GODOT_LLVM_SHADER_TRACE=1` to log each stage and fallback reason.
-The pass trace shows the level, LTO setting, binding count (`-1` for no match) and LLVM pipeline.
-`direct structured` means the first attempt succeeded with the structured control-flow pipeline.
-The pipeline can restrict StructurizeCFG to functions with multiple exits.
-A `direct retry` stage succeeded on the second LLVM attempt. Only `fallback` uses glslang's SPIR-V generator.
-Point `GODOT_LLVM_SHADER_DUMP` at a fresh existing directory to inspect `N.before.ll`, `N.ll` and accepted `N.spv` files.
-The number matches the trace for that run. Cached shaders bypass compilation.
+Set `GODOT_LLVM_SHADER_TRACE=1` to see the level, bindings, fold and sharing counts,
+and the status of each uncached stage. A successful stage reports `direct vulkan1.3`
+or `direct vulkan1.1`. The pass log identifies the standard serializer with
+`backend=spirv` and the extended serializer with `backend=spirv-ext`.
+Point `GODOT_LLVM_SHADER_DUMP` at an existing empty directory. Each number matches
+a stage in the trace.
 
-The verification script disables shader caching in its test project, runs both paths on the same GPU
-and compares a triangle and a Godot canvas material pixel for pixel. It checks the target triple,
-SPIR-V version, generator IDs and discarded columns of the triangle. On Metal it also verifies
-demotion, termination, integer dot saturation, attachment indices and the byte layout of
-narrow storage. It checks `OpDot` and counts arithmetic instructions
-in the test fragment. It also checks for `OpSwitch` in the compute shader.
-It compares 4096 GPU results against a CPU implementation and exercises a deliberate glslang fallback.
-A compute shader checks native opcode selection and reads numeric results back from the GPU.
-Another shader reads nested structures, uses `DirectionalLightData` from the prepared Godot source tree,
-and checks SPIR-V array strides and GPU results for both packing conventions. It copies a structure with
-a 128-byte uniform stride into a storage array with a 96-byte stride and verifies the fields after readback.
-One check reads two different layers through a shared gather function. At O2 and O3 without a
-usage profile, the two calls should share a single `OpImageGather` instruction.
-A branch test checks native logical instructions and counts increments on conditional paths.
-A fragment test compares an edge search with a CPU reference and checks direct and nested
-push constants. It also checks that changing the retained coordinate, the initial value,
-the LOD mode or the ability to write images prevents the transformation.
-Further compute shaders test texture descriptor arrays, combined samplers, matrix inversion,
-workgroup synchronization and storage image reads and writes. The tests also check 16-bit integer
-and floating-point arithmetic, nested branches with multiple `continue` statements, atomic updates
-of buffers and both outcomes of compare-exchange. Both compilers must emit `OpImageTexelPointer`
-and the expected atomics for a 3D storage image. The test dispatches that shader and checks
-eight values when the device supports atomic operations on `R32_UINT`. Otherwise it reports
-`Atomic image SPIR-V only`. The buffer atomics and ordinary storage image readbacks remain mandatory.
-Pass `--strict` to test an isolated strict project. The row-major block must return a diagnostic with no bytecode,
-and every supported stage must use LLVM. Pass `--optimizations` to exercise all four levels,
-training, profile use with LTO and a separate O3 run without LTO or a profile.
-On a GPU with subgroup basic, vote, ballot, shuffle, relative shuffle, arithmetic and quad support,
-add `--subgroups` to validate these instructions and read back 64 results. For example, to check
-strict mode at O3 without LTO or a training profile, run
+| Dump | Contents |
+|---|---|
+| `N.before.mlir` | Imported shader graph |
+| `N.mlir` | Optimized graph, still using linked metadata from glslang |
+| `N.scf.mlir` | Structured control flow and eligible local storage before SROA |
+| `N.ssa.mlir` | Branch results and loop arguments after promotion and optional loop optimization |
+| `N.spirv.mlir` | Verified SPIR-V dialect before serialization |
+| `N.spv` | Validated binary after the selected passes |
+
+With `spirv-dis` on your path, compare the final binaries of two cold runs.
 
 ```sh
-GODOT_LLVM_OPT_LEVEL=3 GODOT_LLVM_LTO=0 GODOT_LLVM_PROFILE_GENERATE=0 GODOT_LLVM_PROFILE_USE= \
-  python3 scripts/verify_shader_ir.py "$editor" --strict --subgroups
+python3 scripts/measure_shader_pressure.py "$before" --csv before.csv
+python3 scripts/measure_shader_pressure.py "$after" --csv after.csv
 ```
 
-The total stage count includes engine variants and can differ between devices and builds.
-The GPU driver chooses the machine instructions for `OpSwitch`. This check measures neither GPU time nor native jump tables.
-Inspect `target/shader-ir-0.log`, `target/shader-ir-1.log` and the dump directory the script prints.
+Match stages by the SHA-256 of `N.before.mlir` in the `source` column, including
+duplicate counts. Thread scheduling can change stage numbers. The script computes
+live SSA values on each control-flow edge, including loop backedges. It counts
+32-bit words at block entry after the parallel phi assignments and after each
+ordinary instruction. `peak` is the maximum across the stage's functions.
+`live_word_steps` sums those counts without weighting them by execution frequency.
+
+The estimate counts every component of a live composite. It excludes pointers,
+opaque resources, constants and addressable storage. Drivers can split aggregates,
+pack values, schedule instructions and allocate registers differently. Use a
+device profiler to check physical registers and spills, and measure frame times
+on the target device.
+
+Inspect the final module with `spirv-dis N.spv`. The header identifies the LLVM MLIR
+SPIR-V serializer. For a desktop or mobile stage marked `backend=spirv`, you can
+also check the module before optional SPIRV-Tools passes.
+
+```sh
+mlir-translate --no-implicit-module --serialize-spirv N.spirv.mlir -o raw.spv
+spirv-val --target-env vulkan1.3 raw.spv
+spirv-dis raw.spv
+```
+
+For Web, use `--target-env vulkan1.1`. Stock `mlir-translate` cannot serialize
+the extra operations in `spirv-ext` dumps. Inspect the editor's `N.spv` for these stages.
 
 ## Run the pathfinding test
 

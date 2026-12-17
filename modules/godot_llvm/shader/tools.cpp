@@ -12,7 +12,9 @@
 #include <mutex>
 
 #ifdef MACOS_ENABLED
+#ifdef GODOT_LLVM_WORKER
 #include "../worker/protocol.h"
+#endif
 
 #include <crt_externs.h>
 #include <signal.h>
@@ -30,7 +32,7 @@ namespace shader_tools {
 namespace {
 using Digest = std::array<uint8_t, 32>;
 
-// Hash the exact tool input, after resource retention and legalization.
+// Hash the exact tool input, including target and optimization flags.
 // Two identical frontend modules can have different unused descriptors.
 bool fingerprint(const String &tool, const List<String> &args, const uint8_t *bytes, size_t size, unsigned version, Digest &key) {
 	CryptoCore::SHA256Context hash;
@@ -52,10 +54,13 @@ bool fingerprint(const String &tool, const List<String> &args, const uint8_t *by
 }
 
 #ifdef MACOS_ENABLED
+#ifdef GODOT_LLVM_WORKER
 bool trace_workers() {
 	const char *trace = std::getenv("GODOT_LLVM_SHADER_TRACE");
 	return trace && strcmp(trace, "1") == 0;
 }
+
+#endif
 
 // Avoid an extra shell for each backend step. Give the child a clean
 // signal mask even when the calling editor worker blocks signals.
@@ -81,6 +86,7 @@ bool spawn_tool(pid_t &child, char **argv, int fd, bool worker = false) {
 	return started;
 }
 
+#ifdef GODOT_LLVM_WORKER
 // On a fatal backend error, discard the connection and use the CLI for
 // diagnostics. Never retry a message on a partially read stream.
 struct Worker {
@@ -216,6 +222,7 @@ struct WorkerPool {
 	}
 };
 #endif
+#endif
 
 bool execute(const String &tool, const List<String> &args, String &log) {
 #ifdef MACOS_ENABLED
@@ -296,24 +303,14 @@ bool Tools::run(const String &tool, const List<String> &options, const uint8_t *
 }
 
 bool Tools::invoke(const String &tool, const List<String> &options, const uint8_t *bytes, size_t size, std::vector<uint32_t> *result) {
-#ifdef MACOS_ENABLED
-	// Only the -O0 emitter has a native LLVM equivalent in the helper.
-	// Use the original commands if a helper is absent or fails.
-	static const String mode = OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_WORKER");
-	static const bool enabled = mode != "0" && access(GODOT_LLVM_WORKER, X_OK) == 0;
-	bool supported = result && tool == GODOT_LLVM_LLC && options.size() == 2 &&
-			options.front()->get() == "-filetype=obj" && options.back()->get() == "-O0";
-	std::string flags;
-#ifdef GODOT_LLVM_WORKER_SPIRV
-	if (enabled && mode != "llc" && (tool == GODOT_LLVM_SPIRV_OPT || tool == GODOT_LLVM_SPIRV_VAL)) {
+#ifdef GODOT_LLVM_WORKER
+	static const bool enabled = OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_WORKER") != "0" && access(GODOT_LLVM_WORKER, X_OK) == 0;
+	if (enabled) {
+		std::string flags;
 		for (const String &option : options) {
 			flags += option.utf8().get_data();
 			flags += '\0';
 		}
-		supported = !flags.empty();
-	}
-#endif
-	if (enabled && supported) {
 		// Bound memory independently of the size of Godot's thread pool.
 		static WorkerPool pool;
 		// spirv-opt's input aliases *result. Keep it intact for the CLI if

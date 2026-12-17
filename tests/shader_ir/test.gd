@@ -60,10 +60,8 @@ func inspect_stage(label: String, data: PackedByteArray):
 		push_error("No SPIR-V for " + label)
 		return
 	var words := data.to_int32_array()
-	if RenderingServer.get_current_rendering_driver_name() == "metal" and words[1] != 0x10600:
-		push_error("Expected SPIR-V 1.6 on Metal for " + label)
-	if RenderingServer.get_current_rendering_driver_name() == "vulkan" and words[1] != 0x10300:
-		push_error("Expected SPIR-V 1.3 on Vulkan for " + label)
+	if words[1] != 0x10600:
+		push_error("Expected native SPIR-V 1.6 for " + label)
 	var pos := 5
 	var arithmetic := 0
 	var switches := 0
@@ -141,14 +139,14 @@ func inspect_stage(label: String, data: PackedByteArray):
 		print("Logical pair ", opcodes.has(166) and opcodes.has(167))
 	if label == "circular_filter":
 		print("Circular filter loop ", opcodes.has(246)) # OpLoopMerge
-	if label == "volatile_atomics" and words[2] >> 16 == 43 and not volatile_binding:
+	if label == "volatile_atomics" and not volatile_binding:
 		push_error("Lost volatile storage buffer decoration")
 	if label == "coherent_depth" and (coherent_bindings != 1 or volatile_binding or not opcodes.has(239)):
 		push_error("Expected one coherent buffer with OpAtomicUMax")
 	if label == "invocations":
 		if not opcodes.has(5380) or not opcodes.has(4416) or opcodes.has(252):
 			push_error("Missing demotion or termination")
-		if words[2] >> 16 == 43 and volatile_loads < 2:
+		if not volatile_binding and volatile_loads < 2:
 			push_error("HelperInvocation must be re-read after demotion")
 	if label == "integer_dots":
 		for op in range(4450, 4456): # Signed, unsigned and mixed, with and without saturation.
@@ -160,7 +158,7 @@ func inspect_stage(label: String, data: PackedByteArray):
 	if label in ["subpass", "subpass_ms"]:
 		if attachment != 3 or not opcodes.has(98) or read_sample != (label == "subpass_ms"):
 			push_error("Wrong input attachment or sample in " + label)
-		if words[2] >> 16 == 43 and not opcodes.has(27):
+		if not opcodes.has(27):
 			push_error("Lost unused combined sampler")
 	if label in ["narrow_storage", "storage_only"]:
 		if not capabilities.has(4433) or not capabilities.has(4448):
@@ -1470,7 +1468,29 @@ void main() {
 """
 	code = rd.shader_compile_spirv_from_source(source, false)
 	inspect_stage("queries", code.bytecode_fragment)
-	# Row-major block matrices require the glslang fallback.
+	source.source_fragment = """
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
+layout(set = 0, binding = 0) uniform sampler2D graph_tex;
+void main() {
+    color = texture(graph_tex, uv) * texture(graph_tex, uv);
+}
+"""
+	code = rd.shader_compile_spirv_from_source(source, false)
+	inspect_stage("material_graph", code.bytecode_fragment)
+	source.source_fragment = """
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
+layout(set = 0, binding = 0) uniform sampler2D alpha_tex;
+void main() {
+    color = vec4(vec4(texture(alpha_tex, uv).rgb, 1.0).a);
+}
+"""
+	code = rd.shader_compile_spirv_from_source(source, false)
+	inspect_stage("constant_channel", code.bytecode_fragment)
+	# Row-major matrices now use the same path in strict and normal mode.
 	source.source_fragment = """
 #version 450
 layout(location = 0) out vec4 color;
@@ -1478,13 +1498,202 @@ layout(set = 0, binding = 0, std140, row_major) uniform Data { mat4 transform; }
 void main() { color = data.transform[1]; }
 """
 	code = rd.shader_compile_spirv_from_source(source, false)
-	if ProjectSettings.get_setting("godot_llvm/export/strict", false):
-		if not code.bytecode_fragment.is_empty() or not code.compile_error_fragment.contains("godot-llvm strict: pixel shader rejected (block layout Data)"):
-			push_error("Expected a strict rejection of the row-major block, got " + code.compile_error_fragment)
-		else:
-			print("Strict rejection ", code.compile_error_fragment)
-	else:
-		inspect_stage("fallback", code.bytecode_fragment)
+	inspect_stage("row_major", code.bytecode_fragment)
+
+func check_tiled_compute(rd: RenderingDevice):
+	var source := RDShaderSource.new()
+	source.source_compute = """
+#version 450
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0, std430) buffer Results { int values[]; } result;
+shared int tiled_values[8];
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int sum = 0;
+    for (int i = 0; i < 16; ++i) {
+        sum += i * lane;
+    }
+    tiled_values[lane] = sum;
+    memoryBarrierShared();
+    barrier();
+    result.values[lane] = tiled_values[7 - lane];
+}
+"""
+	var values := single_buffer(rd, source, "tiled_compute", 8).to_int32_array()
+	if values != PackedInt32Array([840, 720, 600, 480, 360, 240, 120, 0]):
+		push_error("Incorrect tiled workgroup values %s" % [values])
+
+func check_ssa(rd: RenderingDevice):
+	var shader := RDShaderSource.new()
+	shader.source_compute = """
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Data { uvec4 data[]; } d;
+shared uvec4 tmp[64];
+void update(in uint a, inout uint b, out uint c) {
+    a += 11u;
+    b += a;
+    c = b + a;
+}
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uvec4 v = uvec4(i, i + 7u, 22u, 33u);
+    v.xy = v.yx;
+    uint n = 0u;
+    bool a = i % 2u == 0u && (++n == 1u);
+    bool b = i % 2u == 0u || (++n == 1u);
+    uint k = 0u;
+    for (uint j = 0u; j < i % 5u; j++) k += 2u;
+    uint x = v.x;
+    uint y;
+    update(i, x, y);
+    tmp[i] = uvec4(0u, 0u, 777u, 888u);
+    tmp[i].xy = v.xy;
+    barrier();
+    d.data[i] = tmp[i];
+    d.data[i].zw = uvec2(x + y + k, n + uint(a) + uint(b) + i);
+}
+"""
+	var data := single_buffer(rd, shader, "runtime_ssa", 256).to_int32_array()
+	for i in 64:
+		var expected := PackedInt32Array([i + 7, i, 5 * i + 47 + 2 * (i % 5), i + 2 + int(i % 2 == 0)])
+		if data.slice(4 * i, 4 * i + 4) != expected:
+			push_error("Incorrect SSA values in lane %d" % i)
+			return
+	print("SSA lanes 64")
+	shader.source_compute = """
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Data { uvec4 data[]; } scf_values;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint base = i + 3u;
+    uint sum = i;
+    for (int j = 0; j < 7; ++j) sum += base * base;
+    uint a[2];
+    a[0] = sum;
+    a[1] = i;
+    uint checks = 0u;
+    for (uint j = 0u; j < i % 5u && ++checks < 4u; ++j) {
+        if (j % 2u == 0u) a[0] += j + 1u;
+        else a[0] *= 2u;
+        a[1] += a[0];
+    }
+    uvec4 v = uvec4(sum, a[0], a[1], checks);
+    v[i % 4u] += 17u;
+    scf_values.data[i] = v;
+}
+"""
+	data = single_buffer(rd, shader, "scf_values", 256).to_int32_array()
+	for i in 64:
+		var total := i + 7 * (i + 3) * (i + 3)
+		var x := total
+		var y := i
+		for j in mini(i % 5, 3):
+			x = x + j + 1 if j % 2 == 0 else x * 2
+			y += x
+		var expected := PackedInt32Array([total, x, y, i % 5])
+		expected[i % 4] += 17
+		if data.slice(4 * i, 4 * i + 4) != expected:
+			push_error("Incorrect SCF values in lane %d" % i)
+			return
+	print("SCF lanes 64")
+	shader.source_compute = """
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer Data { bvec4 flags; ivec4 values; } d;
+void main() {
+    d.flags = greaterThan(d.values, ivec4(0));
+    d.flags.yz = d.flags.zy;
+    d.values = mix(ivec4(2), ivec4(3), d.flags);
+}
+"""
+	var initial := PackedInt32Array([0, 0, 0, 0, 7, -9, 3, 0]).to_byte_array()
+	var result := single_buffer(rd, shader, "bool_layout", 8, initial).to_int32_array()
+	if result != PackedInt32Array([1, 1, 0, 0, 3, 3, 2, 2]):
+		push_error("Incorrect physical boolean vector %s" % [result])
+
+func check_lowering(rd: RenderingDevice):
+	# Compile-only. These features can require optional device capabilities.
+	var fields := ""
+	for i in 32:
+		fields += "uint field%d; " % i
+	var probes := {
+		"large_input": """
+struct Scene { %s vec4 unused[32]; };
+layout(set=0, binding=0, std140) uniform Uniforms { Scene scene; } large_input;
+layout(set=0, binding=1, std430) buffer Data { uint value; } result;
+uint read_field(Scene scene) { return scene.field31; }
+void main() { result.value = read_field(large_input.scene); }""" % fields,
+		"ssa_choice": """
+layout(set=0, binding=0, std430) buffer Data { uint a; uint b; uint c; } ssa_choice;
+void main() {
+    uint a = ssa_choice.a;
+    uint b = ssa_choice.b;
+    uint x;
+    if (ssa_choice.c == 0u) x = a; else x = b;
+    ssa_choice.c = x;
+}""",
+		"ssa_values": """
+layout(set=0, binding=0, std430) buffer Data {vec4 a; vec4 b;} ssa_values;
+void main() {
+    vec4 v = ssa_values.a;
+    v.xy = v.yx;
+    precise float z = v.x * v.y + v.z;
+    ssa_values.a.w = z + (v + ssa_values.b)[int(ssa_values.b.x)];
+}""",
+		"ssa_merge": """
+layout(set=0, binding=0, std430) buffer Data {vec4 a;} ssa_merge;
+void main() {
+    float x = ssa_merge.a.x;
+    if (ssa_merge.a.y > 0.0) x += ssa_merge.a.z; else x *= 2.0;
+    for (int j = 0; j < int(ssa_merge.a.z); ++j) x = 2.0 * x + 1.0;
+    ssa_merge.a.w = x;
+}""",
+		"ssa_medium": """
+layout(set=0, binding=0, std430) buffer Data {float x;} ssa_medium;
+void main() { mediump float z = ssa_medium.x * 2.0; ssa_medium.x = z; }""",
+		"scalar_block": """
+#extension GL_EXT_scalar_block_layout : require
+layout(set=0, binding=0, scalar) buffer Data {vec3 a; vec3 b;} scalar_block;
+void main() { scalar_block.a.x = scalar_block.b.z; }""",
+		"specialized": """
+layout(local_size_x_id=5) in;
+layout(constant_id=2) const int n = 4;
+layout(set=0, binding=0, std430) buffer Data {uint a[n];} specialized;
+void main() { specialized.a[0] = gl_WorkGroupSize.x; }""",
+		"indexed_shadow": """
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set=0, binding=0) uniform sampler2DShadow indexed_shadow[4];
+layout(set=0, binding=1, std430) buffer Data {float v;} d;
+void main() { d.v = textureLod(indexed_shadow[nonuniformEXT(gl_GlobalInvocationID.x % 4)], vec3(0), 0); }""",
+		"atomic_ms": """
+layout(set=0, binding=0, r32ui) uniform uimage2DMS atomic_ms;
+void main() { imageAtomicAdd(atomic_ms, ivec2(0), 1, 2u); }""",
+		"scoped_atomic": """
+#extension GL_KHR_memory_scope_semantics : require
+layout(set=0, binding=0, std430) buffer Data {uint a;} scoped_atomic;
+shared uint counter;
+void main() {
+    atomicStore(counter, 1u, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsRelease);
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    uint v = atomicLoad(counter, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquire);
+    atomicAdd(scoped_atomic.a, v, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+    memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+}""",
+		"wide_int": """
+#extension GL_ARB_gpu_shader_int64 : require
+layout(set=0, binding=0, std430) buffer Data {int64_t a; uint64_t b;} wide_int;
+void main() { wide_int.a /= 3l; wide_int.b /= 3ul; }""",
+	}
+	for label in probes:
+		var shader := RDShaderSource.new()
+		shader.source_compute = "#version 450\nlayout(local_size_x=1) in;\n" + probes[label]
+		var code := rd.shader_compile_spirv_from_source(shader, false)
+		if code.compile_error_compute:
+			push_error(code.compile_error_compute)
+			return
+		inspect_stage(label, code.bytecode_compute)
 
 func _initialize():
 	var rd := RenderingServer.create_local_rendering_device()
@@ -1500,6 +1709,9 @@ func _initialize():
 	check_cached_samples(rd)
 	dispatch(rd)
 	check_native_ops(rd)
+	check_tiled_compute(rd)
+	check_ssa(rd)
+	check_lowering(rd)
 	if RenderingServer.get_current_rendering_driver_name() == "metal":
 		check_invocations(rd)
 		check_integer_dots(rd)

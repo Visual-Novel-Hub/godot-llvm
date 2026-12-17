@@ -5,7 +5,7 @@
 | When | Setting | Effect |
 |---|---|---|
 | Editor build | `webgpu=yes` | Adds the [WebGPU shader baker](web.md#bake-shaders-in-the-editor). |
-| Editor build | `GODOT_LLVM_SHADER_IR=1` | Adds the [LLVM shader backend](gpu.md#llvm-stages-and-limits). |
+| Editor build | `GODOT_LLVM_SHADER_IR=1` | Adds the [MLIR shader backend](gpu.md#mlir-stages-and-limits). |
 | Editor launch | `GODOT_LLVM_SHADER_IR=0` | Selects glslang in normal mode. Strict mode takes precedence. |
 | Editor launch | `GODOT_LLVM_SHADER_TRACE=1`, `GODOT_LLVM_SHADER_DUMP` | Trace shader compilation and write [stage files](development.md#shader-optimization) to an existing directory. |
 | Web template build | `webgpu=yes`, `opengl3=yes` | Include WebGPU and WebGL 2. Both default to on for Web. |
@@ -121,8 +121,8 @@ Use only the listed files. The directory can contain objects from earlier export
 | Editor build | `GODOT_LLVM_CLANG` | Absolute path to `clang++` 23 |
 | Test build | `JOBS` | Limits parallel jobs in `verify.py` |
 | Export and template build | `GODOT_LLVM_FEATURES` | Selects [CPU features](#cpu-features) or `native` |
-| Release export and LLVM shaders | `GODOT_LLVM_OPT_LEVEL` | Selects `0` through `3` or `O0` through `O3`. Defaults to `O2`. Debug script exports stay at `O0`. |
-| Release export and LLVM shaders | `GODOT_LLVM_LTO=1` | Merges script modules before optimization. Enables interprocedural passes within eligible shader stages. |
+| Release export and MLIR shaders | `GODOT_LLVM_OPT_LEVEL` | Selects `0` through `3` or `O0` through `O3`. Defaults to `O2`. Debug script exports stay at `O0`. |
+| Release export and MLIR shaders | `GODOT_LLVM_LTO=1` | Merges script modules before optimization. Enables interprocedural passes within eligible shader stages. |
 | Release export | `GODOT_LLVM_PROFILE_GENERATE=1` | Adds training counters |
 | Training run | `GODOT_LLVM_PROFILE_OUT` | File for counters at normal exit |
 | Release export | `GODOT_LLVM_PROFILE_USE` | File with matching training data |

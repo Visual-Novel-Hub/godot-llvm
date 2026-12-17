@@ -15,7 +15,7 @@ def verify(apk, log, *, require_complete=False, glslang=False):
             raise RuntimeError("No Vulkan shader cache in APK")
         marker = root + "vulkan.compiler"
         key = archive.read(marker).decode() if marker in archive.namelist() else ""
-        if (glslang and key) or (not glslang and not key.startswith("[godot-llvm/")):
+        if (glslang and key) or (not glslang and not key.startswith("[godot-llvm/mlir-")):
             raise RuntimeError(f"Unexpected shader compiler key {key!r}")
 
     text = log.read_text(errors="replace")
@@ -49,6 +49,6 @@ if __name__ == "__main__":
     parser.add_argument("apk", type=Path)
     parser.add_argument("log", type=Path, help="adb logcat for one cold launch with --verbose")
     parser.add_argument("--require-complete", action="store_true", help="Fail on any logged shader cache miss")
-    parser.add_argument("--glslang", action="store_true", help="Check a glslang reference APK without an LLVM key")
+    parser.add_argument("--glslang", action="store_true", help="Check a glslang reference APK without an MLIR key")
     args = parser.parse_args()
     verify(args.apk, args.log, require_complete=args.require_complete, glslang=args.glslang)

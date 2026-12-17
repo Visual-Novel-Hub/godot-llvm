@@ -1,6 +1,6 @@
 ---
 name: godot-llvm
-description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, GPU drivers, LLVM shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
+description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
 ---
 
 # Build a Godot game with godot-llvm
@@ -65,20 +65,20 @@ Compatibility lacks RenderingDevice compute. Report any missing effect or comput
 
 ### Compile GPU shaders
 
-Treat GDScript AOT, LLVM shader compilation and WGSL baking as separate options.
+Treat GDScript AOT, MLIR shader compilation and WGSL baking as separate options.
 Release editors include LLVM for GDScript. They omit the optional shader compiler and baker.
 
-1. For LLVM shaders, follow the [compiler recipe](../../../docs/src/development.md#compile-shader-stages-with-llvm).
-2. Check bundled glslang, LLVM 23.1 with the SPIRV target, `llc`, `spirv-opt` and `spirv-val`.
+1. For MLIR shaders, follow the [compiler recipe](../../../docs/src/development.md#compile-shader-stages-with-mlir).
+2. Check bundled glslang, LLVM 23.1 with MLIR headers and shared library, `spirv-opt` and `spirv-val`.
 3. Set `GODOT_LLVM_SHADER_IR=1` for the editor build.
 4. Set `GODOT_LLVM_SHADER_TRACE=1` before launch to inspect uncached stages.
-5. Check the [target version](../../../docs/src/gpu.md#llvm-stages-and-limits) and any fallback or rejection.
+5. Check the [target version](../../../docs/src/gpu.md#mlir-stages-and-limits) and any fallback or rejection.
 
-Ordinary Vulkan stages use SPIR-V 1.3 after lowering and Vulkan 1.1 validation.
+Desktop and mobile use SPIR-V 1.6 with Vulkan 1.3. WebGPU uses SPIR-V 1.3 with Vulkan 1.1 and Tint.
 Normal mode permits glslang fallback. Strict mode rejects unsupported stages.
 Use `GODOT_LLVM_SHADER_IR=0` for a glslang comparison in normal mode only.
 Keep strict mode when the user requires it.
-On Metal, run the [GPU tests](../../../docs/src/development.md#compile-shader-stages-with-llvm) with a graphics session.
+On Metal, run the [GPU tests](../../../docs/src/development.md#compile-shader-stages-with-mlir) with a graphics session.
 Report shader profile counts separately from GPU timings.
 
 ## Prepare the game and template

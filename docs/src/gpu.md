@@ -78,41 +78,46 @@ Test custom shaders on every required browser and adapter.
 | Path | Selection | Result |
 |---|---|---|
 | Standard desktop or Android | Use the normal editor and target template. | Godot uses its graphics backend. Compatibility uses the OpenGL shader path. |
-| Experimental LLVM | Build the editor with `GODOT_LLVM_SHADER_IR=1`. | LLVM compiles eligible vertex, fragment and compute stages to SPIR-V. |
+| Experimental MLIR | Build the editor with `GODOT_LLVM_SHADER_IR=1`. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
 | WebGPU at startup | Use `scripts/export_web.py` with `--runtime`. | The Web template converts uncached stages to WGSL in the browser. |
 | WebGPU at export | Build the editor with `webgpu=yes`. Run the final export in a graphics session. | The baker stores WGSL in the pack. The browser can still compile missing variants. |
 | WebGL 2 only | Build the [manual template](web.md#manual-export) with `webgpu=no` and `opengl3=yes`. | The browser uses Compatibility. |
 
 SPIR-V is an intermediate shader format. WGSL is the shading language that the browser accepts for WebGPU.
-The converter adapts SPIR-V resources and operations before Ludicon SPIRV-Cross emits WGSL.
-The browser creates the final GPU pipelines. Neither Web path runs LLVM in the browser.
+The converter adapts SPIR-V resources and operations before Tint emits WGSL.
+The browser creates the final GPU pipelines. Neither Web path runs MLIR in the browser.
 
-### LLVM stages and limits
+### MLIR stages and limits
 
-The release ZIPs include LLVM for GDScript. They omit the experimental shader compiler and the WebGPU baker.
-These two source options work independently. For example, build with `webgpu=yes` alone to bake WGSL with glslang.
+The release ZIPs include LLVM for GDScript. The MLIR compiler and WebGPU baker
+are separate source build options. The editor selects the target from the export
+destination even when the editor uses a different graphics API.
 
-The experimental editor uses bundled glslang to parse and link GLSL.
-LLVM processes each eligible stage. The editor checks the SPIR-V version, checks the binary with `spirv-val` and compares resource bindings.
-The target depends on the stage request.
+| Destination | SPIR-V | Validation environment | Next step |
+|---|---|---|---|
+| Desktop and mobile RenderingDevice | 1.6 | Vulkan 1.3 | Native driver backend, including Metal and Direct3D 12 |
+| WebGPU | 1.3 | Vulkan 1.1 | WebGPU resource adaptation and Tint conversion to WGSL |
+| OpenGL, OpenGL ES and WebGL 2 | — | — | Compatibility renderer |
 
-| Request | Behavior in this revision |
-|---|---|
-| Metal | The LLVM target emits SPIR-V 1.6. The Metal test compares pixels and compute results. |
-| Direct3D 12 | The LLVM target supports the 1.5 request. Test the actual driver before distribution. |
-| Native Vulkan | The compiler lowers ordinary raster and compute stages to SPIR-V 1.3 and validates them for Vulkan 1.1. |
-| WebGPU baker | The baker requests 1.6. The LLVM path rejects integer or float types with widths other than 32 bits. |
-| OpenGL, OpenGL ES and WebGL 2 | Compatibility bypasses the LLVM SPIR-V path. |
+The editor reads the linked GLSL tree from glslang. It optimizes the shader graph,
+builds the MLIR SPIR-V dialect and serializes the module directly. The WebGPU
+resource pass uses the SPIRV-Tools operand grammar to remap binding IDs while
+preserving literals such as GLSL instruction numbers.
 
-Normal mode lets glslang generate SPIR-V for unsupported stages.
-In an editor with the experiment, [strict mode](settings.md#strict-mode) can turn a fallback into an export error.
-It takes precedence over `GODOT_LLVM_SHADER_IR=0`.
-Use the [compiler reference](development.md#compile-shader-stages-with-llvm) for prerequisites, supported operations and target triples.
-See [shader optimization](development.md#shader-optimization) for O0 through O3, LTO, profile data, traces and dumps.
+Imported `.glsl` resources carry separate PC, mobile and Web variants. Reimport
+the project and rebuild its export templates when changing compiler versions.
+Check Vulkan 1.3 and SPIR-V 1.6 support on native Vulkan devices.
+Using the Mobile renderer in a browser still selects the Web target.
+
+Normal mode can fall back to glslang if MLIR compilation fails. In an MLIR editor,
+[strict mode](settings.md#strict-mode) reports an error instead. It takes precedence
+over `GODOT_LLVM_SHADER_IR=0`, which selects glslang for comparison in normal mode.
+The [compiler reference](development.md#compile-shader-stages-with-mlir) covers the build,
+[optimization levels, profiles and dumps](development.md#shader-optimization).
 
 ## Check the game
 
-Use the [Metal test](development.md#compile-shader-stages-with-llvm) for the LLVM path.
+Use the [Metal test](development.md#compile-shader-stages-with-mlir) for the MLIR path.
 Use the [Web test](web.md#shader-conversion) for browser rendering and startup fallback.
 These tests cover different paths. Neither test establishes support on every platform.
 

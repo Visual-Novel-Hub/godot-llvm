@@ -49,26 +49,21 @@ if env.editor_build:
         if not env["builtin_glslang"] or "glslang" not in env.module_list:
             fail("GODOT_LLVM_SHADER_IR=1 requires the bundled glslang module")
         shader = module.Clone()
-        bindir = Path(subprocess.check_output([config, "--bindir"], text=True).strip())
-        llc = shutil.which("llc", path=str(bindir))
         validator = shutil.which("spirv-val") or shutil.which("spirv-val", path=str(root / "target/spirv-tools/bin"))
         optimizer = shutil.which("spirv-opt") or shutil.which("spirv-opt", path=str(root / "target/spirv-tools/bin"))
-        targets = subprocess.check_output([config, "--targets-built"], text=True).split()
-        if "SPIRV" not in targets:
-            fail("GODOT_LLVM_SHADER_IR=1 requires an LLVM build with the SPIRV target")
-        if not llc or not validator or not optimizer:
-            fail("GODOT_LLVM_SHADER_IR=1 requires llc, spirv-opt and spirv-val")
-        shader.Append(CPPDEFINES=[("GODOT_LLVM_LLC", '\\"' + Path(llc).as_posix() + '\\"'),
-                                  ("GODOT_LLVM_SPIRV_OPT", '\\"' + Path(optimizer).resolve().as_posix() + '\\"'),
-                                  ("GODOT_LLVM_SPIRV_VAL", '\\"' + Path(validator).resolve().as_posix() + '\\"')])
+        if not validator or not optimizer:
+            fail("GODOT_LLVM_SHADER_IR=1 requires spirv-opt and spirv-val")
+        libdir = Path(subprocess.check_output([config, "--libdir"], text=True).strip())
+        mlir = libdir / {"windows": "MLIR.lib", "macos": "libMLIR.dylib"}.get(env["platform"], "libMLIR.so")
+        if not mlir.is_file():
+            fail(f"Shader compilation requires the MLIR shared library at {mlir}")
+        env.Append(LIBS=[env.File(str(mlir))])
+        shader.Append(CPPDEFINES=[
+            ("GODOT_LLVM_SPIRV_OPT", '\\"' + Path(optimizer).resolve().as_posix() + '\\"'),
+            ("GODOT_LLVM_SPIRV_VAL", '\\"' + Path(validator).resolve().as_posix() + '\\"')])
         include = subprocess.check_output([config, "--includedir"], text=True).strip()
         shader.Prepend(CPPPATH=["#thirdparty/glslang", "#thirdparty/spirv-headers/include/spirv/unified1", include])
         if env["platform"] == "macos":
-            # A native helper uses the editor's LLVM installation but no Godot objects.
-            worker = env.Clone(LIBS=[], LIBPATH=[], FRAMEWORKS=[])
-            worker.MergeFlags(flags, unique=False)
-            worker.Prepend(CPPPATH=[include])
-            worker.Append(LINKFLAGS=["-Wl,-dead_strip_dylibs"])
             # Only use libraries installed alongside both CLI tools. A bin-only
             # distribution still supports the same passes via the executables.
             tools = Path(optimizer).resolve().parents[1]
@@ -77,7 +72,7 @@ if env.editor_build:
 
             def usable_dylib(lib):
                 # Unrelocated packages can have valid executables but placeholder
-                # install names. Keep the LLVM helper independent in that case.
+                # install names. Use the standalone tools in that case.
                 if not lib.is_file() or not shutil.which("otool"):
                     return False
                 ids = subprocess.run(["otool", "-D", "-X", str(lib)], capture_output=True, text=True)
@@ -88,13 +83,17 @@ if env.editor_build:
 
             if (Path(validator).resolve().parent == tools / "bin" and api.is_file()
                     and "spvOptimizerRun(" in api.read_text() and all(usable_dylib(lib) for lib in libs)):
+                worker = env.Clone(LIBS=[], LIBPATH=[], FRAMEWORKS=[])
                 worker.Prepend(CPPPATH=[str(tools / "include")])
                 worker.Append(LIBS=[worker.File(str(lib)) for lib in libs],
                               LINKFLAGS=["-Wl,-rpath," + str(tools / "lib")])
-                worker.Append(CPPDEFINES=["GODOT_LLVM_WORKER_SPIRV"])
-                shader.Append(CPPDEFINES=["GODOT_LLVM_WORKER_SPIRV"])
-            binary = worker.add_program("#bin/godot-llvm-shader", ["worker/main.cpp"])[0]
-            shader.Append(CPPDEFINES=[("GODOT_LLVM_WORKER", '\\"' + binary.abspath + '\\"')])
+                binary = worker.add_program("#bin/godot-llvm-shader", ["worker/main.cpp"])[0]
+                shader.Append(CPPDEFINES=[("GODOT_LLVM_WORKER", '\\"' + binary.abspath + '\\"')])
+        # Extend LLVM 23's serializer in a private namespace for missing image instructions.
+        serializer = root / "vendor/mlir-spirv-23.1.7"
+        shader.Prepend(CPPPATH=[str(serializer)])
+        for name in ("Serializer", "SerializeOps"):
+            env.modules_sources.extend(shader.Object("shader/mlir_" + name, str(serializer / (name + ".cpp"))))
         shader.add_source_files(env.modules_sources, "shader/*.cpp")
 elif generated:
     directory = Path(generated).resolve()

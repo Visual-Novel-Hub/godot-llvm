@@ -37,6 +37,28 @@ At startup the [loader](https://github.com/Visual-Novel-Hub/godot-llvm/blob/mast
 
 The default exporter captures VM instructions only for functions that require fallback. The full-bytecode exporter captures every function before static initializers can populate inline caches. The archive stores symbolic references to global slots, operators, built-in methods, accessors and constructors. The loader resolves these in the target engine before executing VM code. Strict templates omit the interpreter and the VM binding loader.
 
+## Shader compilation
+
+The [optional shader compiler](development.md#compile-shader-stages-with-mlir) runs in the editor.
+It chooses the environment for the exported game independently of the editor's graphics driver.
+
+```mermaid
+flowchart TD
+    A["GLSL · linked glslang IR"] --> B["MLIR · shader dialect"]
+    B --> C["Material graph and loop optimizations"]
+    C --> K["MLIR · spirv.module"]
+    K --> D["MLIR SPIR-V serializer"]
+    D --> E["SPIR-V 1.6 · Vulkan 1.3"]
+    D --> F["SPIR-V 1.3 · Vulkan 1.1"]
+    E --> G["Desktop and mobile drivers"]
+    F --> H["WebGPU resource adaptation"]
+    H --> I["Tint · WGSL"]
+    I --> J["WebGPU"]
+```
+
+The [WebGPU baker](web.md#shader-conversion) packages WGSL. The browser uses
+glslang and Tint for missing variants. Compatibility uses the OpenGL shader path.
+
 ## How a function becomes native
 
 ```mermaid

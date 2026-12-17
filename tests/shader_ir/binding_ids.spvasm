@@ -1,0 +1,30 @@
+; The array ID equals GLSL.std.450 Sin. Flattening the array must keep the literal.
+OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out %in
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %in Location 0
+OpDecorate %textures DescriptorSet 0
+OpDecorate %textures Binding 0
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%i32 = OpTypeInt 32 0
+%two = OpConstant %i32 2
+%image = OpTypeImage %f32 2D 0 0 0 1 Unknown
+%13 = OpTypeArray %image %two
+%array_ptr = OpTypePointer UniformConstant %13
+%textures = OpVariable %array_ptr UniformConstant
+%out_ptr = OpTypePointer Output %f32
+%in_ptr = OpTypePointer Input %f32
+%out = OpVariable %out_ptr Output
+%in = OpVariable %in_ptr Input
+%main = OpFunction %void None %function
+%entry = OpLabel
+%x = OpLoad %f32 %in
+%value = OpExtInst %f32 %glsl Sin %x
+OpStore %out %value
+OpReturn
+OpFunctionEnd

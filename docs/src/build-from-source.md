@@ -5,7 +5,7 @@ For a packaged desktop editor, [install from a release](install.md).
 
 See [GPU support](gpu.md) for target drivers and editor options.
 Use `webgpu=yes` on a desktop editor for the [WGSL baker](web.md#bake-shaders-in-the-editor).
-Use `GODOT_LLVM_SHADER_IR=1` for the [experimental shader compiler](development.md#compile-shader-stages-with-llvm).
+Use `GODOT_LLVM_SHADER_IR=1` for the [experimental shader compiler](development.md#compile-shader-stages-with-mlir).
 You can select either option or both.
 
 ## 1. Get the sources

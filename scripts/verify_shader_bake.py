@@ -27,8 +27,8 @@ def export(editor, driver, game, label, **options):
     if "ERROR:" in text or "BAKE_TEST export end 0" not in text:
         raise RuntimeError(f"Bake failed, see {log}")
     trace = text.split("BAKE_TEST export start", 1)[1].split("BAKE_TEST export end", 1)[0]
-    if "godot-llvm retry " in trace or re.search(r"godot-llvm shader .* (fallback|rejected)", trace):
-        raise RuntimeError(f"LLVM needed a second attempt or fallback during the bake, see {log}")
+    if re.search(r"godot-llvm shader .* (fallback|rejected)", trace):
+        raise RuntimeError(f"MLIR failed to compile a stage during the bake, see {log}")
     root = ".godot/shader_cache/"
     with zipfile.ZipFile(archive) as project:
         shaders = {name[len(root):]: project.read(name) for name in project.namelist()
@@ -42,18 +42,23 @@ def verify_profile(editor, driver, game, shaders):
                                GODOT_LLVM_PROFILE_OUT=str(profile))
     with zipfile.ZipFile(game.parent / "editor.zip") as original, zipfile.ZipFile(game.parent / "training.zip") as test:
         key = ".godot/shader_cache/vulkan.compiler"
+        if not original.read(key).startswith(b"[godot-llvm/mlir-"):
+            raise RuntimeError("The Android archive is missing the MLIR compiler key")
         if trained != shaders or test.read(key) != original.read(key):
             raise RuntimeError("Training changed the baked groups or compiler key")
+    trace = training.split("BAKE_TEST export start", 1)[1].split("BAKE_TEST export end", 1)[0]
+    if "direct vulkan1.3" not in trace or "direct vulkan1.1" in trace:
+        raise RuntimeError("Expected Vulkan 1.3 for every Android shader stage")
     if "Shader baker: reused" in training or not Path(str(profile) + ".shaders").stat().st_size:
         raise RuntimeError("Training must bypass reuse and record a profile")
     text, used = export(editor, driver, game, "profile", GODOT_LLVM_PROFILE_USE=str(profile))
     trace = text.split("BAKE_TEST export start", 1)[1].split("BAKE_TEST export end", 1)[0]
     if len(used) != len(shaders) or "binds=0 " not in trace:
-        raise RuntimeError("Expected first-attempt LLVM compilation of unbound variants during profile use")
+        raise RuntimeError("Expected MLIR compilation of unbound variants during profile use")
     text, warm = export(editor, driver, game, "profile-warm", GODOT_LLVM_PROFILE_USE=str(profile))
     if warm != used or f"reused {len(used)} Vulkan groups, compiled 0 variants." not in text:
         raise RuntimeError("Profiled export was not reusable")
-    print("Training preserved the groups. Profile use needed no retries or fallback.")
+    print("Training preserved the groups. Profile use needed no fallback.")
 
 
 def verify(editor, driver, profile=False):
@@ -149,7 +154,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("editor", type=Path)
     parser.add_argument("--driver", choices=["metal", "vulkan"], default="metal" if sys.platform == "darwin" else "vulkan")
-    parser.add_argument("--profile", action="store_true", help="Check LLVM profile training, use and reuse")
+    parser.add_argument("--profile", action="store_true", help="Check MLIR profile training, use and reuse")
     args = parser.parse_args()
     if args.profile:
         os.environ.update(GODOT_LLVM_SHADER_IR="1", GODOT_LLVM_SHADER_TRACE="1",

@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Check imported platform variants and their conversion to WGSL without a graphics session."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+from build import OUT, ROOT
+from verify_shader_ir import instructions
+
+SHADER = """#[compute]
+#version 450
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0, std430) buffer Data { vec4 values[]; } data;
+layout(set = 0, binding = 1) uniform sampler2D graph_tex;
+shared vec4 work[8];
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    vec2 uv = vec2(float(i) / 8.0, 0.5);
+    mat4 transform = mat4(data.values[0], data.values[1], data.values[2], data.values[3]);
+    work[i] = (transform * transform + transform * transform)
+            * (textureLod(graph_tex, uv, 0.0) + textureLod(graph_tex, uv, 0.0));
+    memoryBarrierShared();
+    barrier();
+    data.values[i + 4u] = work[7u - i];
+}
+"""
+
+# Consume the gathered value so dead code elimination cannot drop OpImageGather.
+IMAGES = """#[compute]
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D tex_sampler;
+layout(set = 0, binding = 1, r32i) uniform iimage2D storage_img;
+void main() {
+    vec4 r = textureGather(tex_sampler, vec2(0.5), 0);
+    imageAtomicAdd(storage_img, ivec2(4, 8), int(r.x) + 1);
+}
+"""
+
+LOOP = """#[compute]
+#version 450
+layout(local_size_x = 1) in;
+layout(set=0, binding=0, std430) buffer Data { uint n; uint value; } loop_data;
+void main() {
+    uint x = 1u;
+    for (uint j = 0u; j < loop_data.n; ++j) {
+        x = x * 3u + j;
+        if (x > loop_data.value) break;
+    }
+    loop_data.value = x;
+}
+"""
+
+STRUCTURED = """#[compute]
+#version 450
+layout(local_size_x = 1) in;
+layout(set=0, binding=0, std430) buffer Data { uint n; uint value; } scf_data;
+void main() {
+    uint x = scf_data.value;
+    uint checks = 0u;
+    for (uint j = 0u; j < scf_data.n && ++checks < 4u; ++j) {
+        if (j % 2u == 0u) x += j;
+        else x *= 2u;
+    }
+    scf_data.value = x + checks;
+}
+"""
+
+# Like the SDFGI debug shader, the inner loop exits early and the outer
+# loop consumes its hit flag before choosing between continue and break.
+NESTED_EXIT = """#[compute]
+#version 450
+layout(local_size_x = 1) in;
+layout(set=0, binding=0, std430) buffer Data { uint n; uint value; } nested_exit;
+void main() {
+    uint x = nested_exit.value;
+    for (uint i = 0u; i < nested_exit.n; ++i) {
+        uint j = 0u;
+        bool hit = false;
+        while (j < 8u) {
+            if (x + j == i) { hit = true; break; }
+            ++j;
+        }
+        if (!hit) { x += j; continue; }
+        x = i;
+        break;
+    }
+    nested_exit.value = x;
+}
+"""
+
+SPECIALIZED = """#[compute]
+#version 450
+layout(local_size_x_id = 5) in;
+layout(constant_id = 2) const int n = 4;
+layout(set=0, binding=0, std430) buffer Data {uint a[n];} spec_data;
+void main() { spec_data.a[0] = gl_WorkGroupSize.x; }
+"""
+
+
+def check_control_flow(root, cli):
+    seen = set()
+    for path in root.glob("*.spirv.mlir"):
+        module = path.read_text()
+        if not any(name in module for name in ("@loop_data", "@spec_data", "@scf_data", "@nested_exit")):
+            continue
+        binary = root / (path.name.split(".")[0] + ".spv")
+        data = binary.read_bytes()
+        version = struct.unpack_from("<I", data, 4)[0]
+        web = version == 0x10300
+        code = list(instructions(data, version))
+        if "@nested_exit" in module:
+            seen.add(("nested", version))
+            if sum(op == 246 for op, _ in code) != 2:
+                raise RuntimeError(f"Expected nested loops in {path}")
+        elif "@scf_data" in module:
+            seen.add(("scf", version))
+            ssa = binary.with_suffix(".ssa.mlir").read_text()
+            if ("scf.while" not in ssa or "scf.if" not in ssa or "spirv.Variable" in module
+                    or not any(op == 245 for op, _ in code)):
+                raise RuntimeError(f"Lost structured SSA in {path}")
+        elif "@loop_data" in module:
+            seen.add(("loop", version))
+            # The additional SSA pass is safe on native. Tint cannot always
+            # reconstruct values arriving from different loop exits.
+            if any(op == 245 for op, _ in code) == web:
+                raise RuntimeError(f"Incorrect loop promotion in {path}")
+        else:
+            seen.add(("spec", version))
+            specs = {args[2]: args[0] for op, args in code if op == 71 and args[1] == 1}
+            if not any(op == 28 and args[2] == specs.get(2) for op, args in code):
+                raise RuntimeError(f"Lost specialization of array length in {path}")
+            if web:
+                sizes = {args[0] for op, args in code if op == 71 and args[1:] == (11, 25)}
+                valid = any(op == 51 and args[1] in sizes and args[2] == specs.get(5) for op, args in code)
+            else:
+                valid = any(op == 331 and args[1] == 38 and args[2] == specs.get(5) for op, args in code)
+            if not valid:
+                raise RuntimeError(f"Lost specialization of workgroup size in {path}")
+        if web and cli and "@spec_data" not in module:
+            subprocess.run([cli, binary], stdout=subprocess.DEVNULL, check=True, timeout=30)
+    if seen != {(kind, version) for kind in ("loop", "spec", "scf", "nested") for version in (0x10300, 0x10600)}:
+        raise RuntimeError(f"Missing control flow or specialization variant: {seen}")
+
+
+READBACK = """extends SceneTree
+func _initialize():
+    var config := ConfigFile.new()
+    if config.load("res://check.glsl.import") != OK:
+        quit(1)
+        return
+    for target in ["pc", "mobile", "web"]:
+        var path = config.get_value("remap", "path." + target, "")
+        if path.is_empty():
+            quit(2)
+            return
+        var shader: RDShaderFile = load(path)
+        var file := FileAccess.open("res://" + target + ".spv", FileAccess.WRITE)
+        file.store_buffer(shader.get_spirv().bytecode_compute)
+        file.close()
+    quit()
+"""
+
+
+def check_binding_ids(cli, root):
+    # ID 13 and the literal for GLSL.std.450 Sin have the same value.
+    # A literal rewrite can still yield valid WGSL with a different function.
+    assembler = shutil.which("spirv-as") or shutil.which("spirv-as", path=str(OUT / "spirv-tools/bin"))
+    if not assembler:
+        raise RuntimeError("The Tint binding regression test requires spirv-as from SPIRV-Tools")
+    source = ROOT / "tests/shader_ir/binding_ids.spvasm"
+    binary = root / "bindings.spv"
+    subprocess.run([assembler, "--target-env", "vulkan1.1", "--preserve-numeric-ids", source, "-o", binary],
+                   check=True, timeout=30)
+    text = subprocess.check_output([cli, binary], text=True, timeout=30)
+    if "sin(" not in text:
+        raise RuntimeError(f"WebGPU binding remapping changed the GLSL instruction\n{text}")
+
+
+def check(editor, cli):
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        root = Path(directory)
+        (root / "project.godot").write_text("config_version=5\n[godot_llvm]\nexport/strict=true\n")
+        (root / "check.glsl").write_text(SHADER)
+        (root / "images.glsl").write_text(IMAGES)
+        (root / "loop.glsl").write_text(LOOP)
+        (root / "structured.glsl").write_text(STRUCTURED)
+        (root / "nested.glsl").write_text(NESTED_EXIT)
+        (root / "specialized.glsl").write_text(SPECIALIZED)
+        (root / "read.gd").write_text(READBACK)
+        env = dict(os.environ, GODOT_LLVM_SHADER_TRACE="1", GODOT_LLVM_SHADER_DUMP=directory,
+                   GODOT_LLVM_OPT_LEVEL="2", GODOT_LLVM_PROFILE_USE="", GODOT_LLVM_PROFILE_GENERATE="0")
+        cmd = [editor, "--headless", "--path", root]
+        result = subprocess.run([*cmd, "--import"], env=env, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, check=True, timeout=180)
+        for target in ("vulkan1.3", "vulkan1.1"):
+            if f"compute direct {target}" not in result.stdout:
+                raise RuntimeError(f"No MLIR stage for {target}\n{result.stdout[-3000:]}")
+        if " rejected " in result.stdout or " fallback " in result.stdout:
+            raise RuntimeError(result.stdout[-3000:])
+        check_control_flow(root, cli)
+        images = set()
+        for path in root.glob("*.spirv.mlir"):
+            module = path.read_text()
+            if "@storage_img" not in module:
+                continue
+            required = ("@tex_sampler bind(0, 0)", "@storage_img bind(0, 1)", "R32i", "spirv.ImageGather",
+                        "spirv.ImageTexelPointer", "spirv.AtomicIAdd <Device> <None>")
+            if not all(token in module for token in required):
+                raise RuntimeError(f"Invalid image operations in {path}")
+            binary = (root / (path.name.split(".")[0] + ".spv")).read_bytes()
+            version = struct.unpack_from("<I", binary, 4)[0]
+            operations = dict(instructions(binary, version))
+            # The pointer operand of OpAtomicIAdd must be the result of OpImageTexelPointer.
+            if not {60, 96, 234} <= operations.keys() or operations[234][2] != operations[60][1]:
+                raise RuntimeError("Expected gather and an atomic add through the image texel pointer")
+            images.add(version)
+        if images != {0x10600, 0x10300}:
+            raise RuntimeError(f"Missing native or Web image module\n{result.stdout[-3000:]}")
+        subprocess.run([*cmd, "--script", "read.gd"], check=True, timeout=30)
+        for target, version in (("pc", 0x10600), ("mobile", 0x10600), ("web", 0x10300)):
+            binary = (root / f"{target}.spv").read_bytes()
+            if struct.unpack_from("<II", binary) != (0x07230203, version):
+                raise RuntimeError(f"Incorrect target for {target}")
+            stage = next((f for f in root.glob("[0-9]*.spv") if f.read_bytes() == binary), None)
+            if stage is None:
+                raise RuntimeError(f"Unvalidated SPIR-V for {target}")
+            ops = [op for op, _ in instructions(binary, version)]
+            if ops.count(88) != 1 or 224 not in ops or 225 not in ops:
+                raise RuntimeError(f"Expected one explicit LOD sample and both barriers for {target}")
+            module = stage.with_suffix(".spirv.mlir").read_text()
+            vce = "v1.3" if target == "web" else "v1.6"
+            if f"#spirv.target_env<#spirv.vce<{vce}," not in module or "api=Vulkan" not in module:
+                raise RuntimeError(f"Incorrect MLIR target for {target}")
+            for op in ("MatrixTimesMatrix", "MatrixTimesVector", "ImageSampleExplicitLod",
+                       "ControlBarrier", "MemoryBarrier", "EntryPoint"):
+                if "spirv." + op not in module:
+                    raise RuntimeError(f"Missing spirv.{op} for {target}")
+            before = stage.with_suffix(".before.mlir").read_text()
+            after = stage.with_suffix(".mlir").read_text()
+            for op in ('"shader.matrix_mul"', '"shader.sample_texture_lod"'):
+                if before.count(op) != 2 or after.count(op) != 1:
+                    raise RuntimeError(f"Expected two uses of a shared {op} for {target}")
+        if cli:
+            check_binding_ids(cli, root)
+            wgsl = subprocess.check_output([cli, root / "web.spv"], text=True, timeout=30)
+            if not all(token in wgsl for token in ("@compute", "var<workgroup>", "workgroupBarrier()", "mat4x4")):
+                raise RuntimeError(f"Unexpected Tint output\n{wgsl}")
+            if wgsl.count("textureSampleLevel(") != 1:
+                raise RuntimeError("The material graph must sample the texture exactly once")
+            print("Tint preserved workgroup memory, synchronization, matrix math and one texture sample.")
+        print("Verified native and Web SPIR-V targets in the imported resources.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("editor", type=Path)
+    parser.add_argument("--tint", type=Path, help="path to the editor's wgsl_convert_cli")
+    args = parser.parse_args()
+    check(args.editor.resolve(), args.tint)

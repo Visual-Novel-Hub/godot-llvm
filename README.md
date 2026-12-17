@@ -7,7 +7,7 @@
 ## GPU support in 0.8.0
 
 Choose a renderer for your scene. The [GPU guide](docs/src/gpu.md) compares lighting, effects, compute shaders and device limits.
-GDScript AOT runs on the CPU. The optional [LLVM shader compiler](docs/src/development.md#compile-shader-stages-with-llvm) processes vertex, fragment and compute stages in the editor.
+GDScript AOT runs on the CPU. The optional [MLIR shader compiler](docs/src/development.md#compile-shader-stages-with-mlir) processes vertex, fragment and compute stages in the editor.
 
 | Target | Forward+ and Mobile | Compatibility |
 |---|---|---|
@@ -20,13 +20,13 @@ GDScript AOT runs on the CPU. The optional [LLVM shader compiler](docs/src/devel
 
 The [release editors](docs/src/install.md) use Metal on Apple Silicon and Vulkan on Windows for Forward+ and Mobile.
 Both support WebGPU export with shader conversion in the browser.
-Use a [source build](docs/src/build-from-source.md) for the WGSL baker or the experimental LLVM shader compiler.
+Use a [source build](docs/src/build-from-source.md) for the WGSL baker or the experimental MLIR shader compiler.
 
 ### Bake Vulkan shaders for Android
 
 Keep `.godot/exported` between exports to reuse unchanged Vulkan shader groups.
 For Forward+, the baker includes both FSR 1 precision groups so the device can select one at startup.
-The experimental compiler emits SPIR-V 1.3 for Vulkan and validates it for Vulkan 1.1.
+The compiler targets SPIR-V 1.6 and Vulkan 1.3 for desktop and mobile. WebGPU uses SPIR-V 1.3 and Vulkan 1.1 with Tint for WGSL conversion.
 The editor can bake these shaders on a Mac running Metal. Follow the [Android guide](docs/src/android.md#graphics-drivers) to package the cache and check it against the device log.
 
 ### Export a WebGPU game

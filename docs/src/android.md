@@ -13,8 +13,10 @@ Check `rendering/renderer/rendering_method.mobile` before export.
 Keep `vulkan=yes` for RenderingDevice and `opengl3=yes` for Compatibility.
 The desktop editor can use a different [graphics driver](gpu.md#platforms-and-drivers).
 
-To bake Vulkan shaders with the [experimental compiler](development.md#compile-shader-stages-with-llvm),
-enable `shader_baker/enabled` in the Android preset and export with a graphical editor.
+To bake Vulkan shaders with the [experimental compiler](development.md#compile-shader-stages-with-mlir),
+build the editor with `vulkan=yes`, enable `shader_baker/enabled` in the Android preset and export in a graphics session.
+On Apple Silicon, `metal=yes vulkan=yes use_volk=yes` allows a Metal editor to bake Vulkan shaders.
+Native Vulkan devices need Vulkan 1.3. Use Compatibility for older Android devices.
 Use a template built with the same patches. The exporter includes `vulkan.compiler`
 in the shader cache so the template can reproduce the editor's group hashes.
 For Forward+, the baker uses the preset's sky reflection settings for the scene,
@@ -38,7 +40,7 @@ A corrupt index must trigger a full bake and restore the original output.
 Editing a shader shared by a scene and a material or its include should
 replace just one group in this test.
 The next export should reuse every group, including the edited shader.
-Add `--profile` with an LLVM-enabled editor to verify training, compilation of
+Add `--profile` with an MLIR-enabled editor to verify training, compilation of
 unused variants with the resulting profile, and reuse on the next export.
 
 Keep the project's `.godot/exported` directory between exports to reuse baked

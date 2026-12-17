@@ -1,0 +1,219 @@
+--- a/drivers/webgpu/spirv_preprocess.cpp
++++ b/drivers/webgpu/spirv_preprocess.cpp
+@@ -4360,15 +4360,8 @@
+ // Tint did). We must fully eliminate these array
+ // types from SPIR-V and replace them with scalar element types.
+ //
+-// Strategy: build a map of array_type_id → element_type_id, then do a
+-// comprehensive ID replacement across all instructions. Every operand word
+-// that matches an array type ID gets replaced with the element type ID.
+-// Then the OpTypeArray instruction itself is stripped (the ID is no longer
+-// referenced anywhere). OpAccessChain into handle array variables becomes
+-// a direct variable reference.
+-//
+-// Literal values in OpConstant/OpSpecConstant/OpSwitch are excluded from
+-// replacement to avoid false positives.
++// Replace IDs only at ID operands identified by the SPIRV-Tools grammar.
++// Literals such as GLSL.std.450 instruction numbers can equal a type ID.
+ 
+ Vector<uint8_t> flatten_binding_arrays(const Vector<uint8_t> &p_bytes) {
+ 	const uint8_t *data = p_bytes.ptr();
+@@ -4479,7 +4472,6 @@
+ 	// OpTypePointer instructions will point to the same (sc, base_type).
+ 	// Find these duplicates and remap them to a single canonical ID.
+ 	HashMap<uint32_t, uint32_t> ptr_remap; // duplicate_ptr_id → canonical_ptr_id
+-	HashSet<uint32_t> strip_ptr_ids; // duplicate OpTypePointer to remove
+ 	{
+ 		// Build effective (sc, base_type) for each pointer type after replacement.
+ 		// Key: (sc << 32 | effective_base_type) → first ptr_id seen (canonical).
+@@ -4497,7 +4489,6 @@
+ 			if (canonical) {
+ 				// This pointer type is a duplicate. Remap to canonical.
+ 				ptr_remap.insert(info.ptr_id, *canonical);
+-				strip_ptr_ids.insert(info.ptr_id);
+ 			} else {
+ 				sc_base_to_canonical.insert(key, info.ptr_id);
+ 			}
+@@ -4523,143 +4514,47 @@
+ 		pos += wc;
+ 	}
+ 
+-	// Pass 4: Rewrite the SPIR-V.
+-	// - Strip OpTypeArray/OpTypeRuntimeArray for handle types.
+-	// - Strip duplicate OpTypePointer (from pointer dedup).
+-	// - Strip OpAccessChain for handle array vars.
+-	// - In all other instructions, replace array type IDs with element type IDs,
+-	//   access chain results with the underlying variable ID,
+-	//   and duplicate pointer type IDs with canonical IDs.
+-	Vector<uint8_t> out;
+-	append_bytes(out, data, 0, 20); // Copy header.
+-
+-	pos = 5;
+-	while (pos < total_words) {
+-		uint32_t w0 = read_word(data, len, pos);
+-		uint32_t wc = (w0 >> 16);
+-		uint16_t op = (uint16_t)(w0 & 0xFFFF);
+-		if (wc == 0 || pos + wc > total_words) {
+-			break;
+-		}
+-
+-		// Strip OpTypeArray/OpTypeRuntimeArray for handle types.
+-		if ((op == OP_TYPE_ARRAY || op == OP_TYPE_RUNTIME_ARRAY) && wc >= 3) {
+-			uint32_t type_id = read_word(data, len, pos + 1);
+-			if (array_to_elem.has(type_id)) {
+-				pos += wc;
++	// Parse before removing any definitions so operand types remain available.
++	struct Rewrite {
++		const HashMap<uint32_t, uint32_t> &arrays;
++		const HashMap<uint32_t, uint32_t> &chains;
++		const HashMap<uint32_t, uint32_t> &pointers;
++		Vector<uint8_t> output;
++	};
++	Rewrite rewrite{ array_to_elem, ac_to_var, ptr_remap, {} };
++	append_bytes(rewrite.output, data, 0, 20);
++	auto instruction = [](void *p_data, const spv_parsed_instruction_t *p_inst) -> spv_result_t {
++		auto &state = *static_cast<Rewrite *>(p_data);
++		const uint32_t result = p_inst->result_id;
++		if (result && (state.arrays.has(result) || state.chains.has(result) || state.pointers.has(result))) {
++			return SPV_SUCCESS;
++		}
++
++		const int64_t start = state.output.size();
++		append_bytes(state.output, reinterpret_cast<const uint8_t *>(p_inst->words), 0, p_inst->num_words * 4);
++		for (uint16_t i = 0; i < p_inst->num_operands; i++) {
++			const auto &operand = p_inst->operands[i];
++			if (operand.type != SPV_OPERAND_TYPE_ID && operand.type != SPV_OPERAND_TYPE_TYPE_ID) {
+ 				continue;
+ 			}
+-		}
+-
+-		// Strip duplicate OpTypePointer instructions (pointer dedup).
+-		if (op == OP_TYPE_POINTER && wc >= 4) {
+-			uint32_t ptr_id = read_word(data, len, pos + 1);
+-			if (strip_ptr_ids.has(ptr_id)) {
+-				pos += wc;
+-				continue;
+-			}
+-		}
+-
+-		// Strip OpAccessChain/OpInBoundsAccessChain for handle array vars.
+-		if ((op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && wc >= 5) {
+-			uint32_t result_id = read_word(data, len, pos + 2);
+-			if (ac_to_var.has(result_id)) {
+-				pos += wc;
+-				continue;
+-			}
+-		}
+-
+-		// Determine which word positions hold literal values (not IDs)
+-		// and should be excluded from replacement.
+-		// OpConstant/OpSpecConstant: words 3+ are literal values.
+-		// OpConstantComposite/OpSpecConstantComposite: words 3+ are constituent IDs (DO replace).
+-		// OpSwitch: alternating case literals starting at word 3 (word 3=literal, 4=label, 5=literal...).
+-		// OpDecorate: word 1 is the target id (DO replace), word 2+ (the Decoration
+-		// enum and its decoration-specific params -- e.g. Offset/ArrayStride/
+-		// MatrixStride/Binding/DescriptorSet/SpecId/Location numbers) are literals.
+-		// OpMemberDecorate: word 1 is the struct type id (DO replace), word 2 (member
+-		// index) and word 3+ (decoration + params, same as OpDecorate) are literals.
+-		// Without these two, a literal value that happens to numerically equal some
+-		// unrelated array/access-chain/pointer-type id elsewhere in the module (e.g.
+-		// a struct member's Offset) gets silently overwritten with that id's mapped
+-		// replacement value -- corrupting the struct's layout. See
+-		// webgpu_notes/TASKS.md Task 8.10 for how this was found (a real,
+-		// reproduced-in-browser bug: DirectionalLightData's Offset for
+-		// shadow_transmittance_bias was replaced this way, inflating the whole
+-		// array's buffer-size requirement far beyond what was actually bound).
+-		bool has_literals = false;
+-		uint32_t literal_start = 0;
+-		bool switch_alternating = false;
+-
+-		if (op == OP_CONSTANT || op == OP_SPEC_CONSTANT) {
+-			has_literals = true;
+-			literal_start = 3;
+-		} else if (op == OP_DECORATE || op == OP_MEMBER_DECORATE) {
+-			has_literals = true;
+-			literal_start = 2;
+-		} else if (op == 251 /* OpSwitch */) {
+-			switch_alternating = true;
+-		}
+-
+-		// Check if this instruction has any word that needs replacement.
+-		bool needs_rewrite = false;
+-		for (uint32_t i = 1; i < wc; i++) {
+-			if (has_literals && i >= literal_start) {
+-				continue;
+-			}
+-			if (switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) {
+-				continue; // Case literal positions in OpSwitch.
+-			}
+-			uint32_t word = read_word(data, len, pos + i);
+-			if (array_to_elem.has(word) || ac_to_var.has(word) || ptr_remap.has(word)) {
+-				needs_rewrite = true;
+-				break;
+-			}
+-		}
+-
+-		if (needs_rewrite) {
+-			for (uint32_t i = 0; i < wc; i++) {
+-				uint32_t word = read_word(data, len, pos + i);
+-				if (i == 0) {
+-					push_word(out, word);
+-					continue;
+-				}
+-				if (has_literals && i >= literal_start) {
+-					push_word(out, word);
+-					continue;
+-				}
+-				if (switch_alternating && i >= 2 && ((i - 2) % 2 == 0)) {
+-					push_word(out, word);
+-					continue;
+-				}
+-				// Replace array type ID → element type ID.
+-				const uint32_t *elem = array_to_elem.getptr(word);
+-				if (elem) {
+-					push_word(out, *elem);
+-					continue;
+-				}
+-				// Replace access chain result → variable ID.
+-				const uint32_t *var = ac_to_var.getptr(word);
+-				if (var) {
+-					push_word(out, *var);
+-					continue;
+-				}
+-				// Replace duplicate pointer type ID → canonical ID.
+-				const uint32_t *canonical = ptr_remap.getptr(word);
+-				if (canonical) {
+-					push_word(out, *canonical);
+-					continue;
+-				}
+-				push_word(out, word);
+-			}
+-		} else {
+-			append_bytes(out, data, pos * 4, wc * 4);
+-		}
+-
+-		pos += wc;
+-	}
+-
+-	return out;
++			const uint32_t id = p_inst->words[operand.offset];
++			const uint32_t *replacement = state.arrays.getptr(id);
++			if (!replacement) {
++				replacement = state.chains.getptr(id);
++			}
++			if (!replacement) {
++				replacement = state.pointers.getptr(id);
++			}
++			if (replacement) {
++				memcpy(state.output.ptrw() + start + operand.offset * 4, replacement, sizeof(uint32_t));
++			}
++		}
++		return SPV_SUCCESS;
++	};
++	spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_1);
++	const spv_result_t status = spvBinaryParse(context, &rewrite, reinterpret_cast<const uint32_t *>(data), total_words, nullptr, instruction, nullptr);
++	spvContextDestroy(context);
++	return status == SPV_SUCCESS ? rewrite.output : p_bytes;
+ }
+ 
+ // ---- infer_readonly_storage ----

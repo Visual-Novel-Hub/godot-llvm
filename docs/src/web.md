@@ -41,8 +41,8 @@ See [GPU support](gpu.md#renderer-features) before you change renderers.
 
 For baked WGSL, build the desktop editor with `webgpu=yes` and an active
 RenderingDevice backend. This also builds `wgsl_convert_cli` next to the editor
-using Bash and a C++17 compiler. To use the LLVM shader backend, install the
-[shader compiler prerequisites](development.md#compile-shader-stages-with-llvm).
+using Bash and a C++20 compiler. To use the MLIR shader backend, install the
+[shader compiler prerequisites](development.md#compile-shader-stages-with-mlir).
 This example targets Apple Silicon.
 
 ```sh
@@ -80,19 +80,17 @@ that rely on Forward+ effects such as SSAO or volumetric fog. Mobile omits these
 
 ### Shader conversion
 
-The baker uses glslang to generate SPIR-V by default.
-With the [optional LLVM backend](gpu.md#llvm-stages-and-limits), LLVM can generate SPIR-V for eligible stages.
-The converter adapts resources and operations for WebGPU.
-SPIRV-Cross then generates WGSL.
-The PCK includes the shader cache and its compiler key. In normal mode, stages
-requiring unsupported arithmetic or rejected by the converter can retry through
-glslang. Strict mode can reject such projects. Games using renderer-specific
-effects or custom RenderingDevice code need testing on their target adapters.
+The baker targets SPIR-V 1.3 and Vulkan 1.1. The [optional MLIR compiler](gpu.md#mlir-stages-and-limits)
+optimizes the linked shader before emission. Both the native baker and the Web template
+adapt descriptors, builtins and synchronization for WebGPU, then use Tint to write WGSL.
+The PCK includes the baked shader cache and its compiler key. Test custom shaders on
+the target adapter. Tint can reject native features such as 16-bit integers and image
+atomics. Pair shared-memory fences with a uniform workgroup barrier when required.
 
 For machines without a graphics session, use `--runtime`. This also works with
 an editor built without the baker. Headless export and presets with
 `shader_baker/enabled=false` leave conversion to the browser. The Web template uses
-glslang and SPIRV-Cross for uncached stages. LLVM itself runs only on the host.
+glslang and Tint for uncached stages. MLIR runs only on the host.
 
 To test both paths in Chrome with Node 22 or later, run
 `node scripts/verify_webgpu.mjs target/web-demo`. The test serves the sample, checks baked shaders and reads the final pixels.
@@ -224,8 +222,11 @@ For debug exports, change the [profile settings](settings.md#profiles) and use t
 The build verifies a source overlay in `vendor/godot-webgpu-aea82c7.tar.gz`.
 It contains the new driver files, the native converter sources and vendored
 dependencies from the [Godot WebGPU port](https://github.com/Ayia-Anna/godot/compare/1c4f1d9768e72354a9f2608d2cf708d095692914...aea82c7524a4e33c66395586802075954a837e38).
-The WGSL backend uses [Ludicon SPIRV-Cross](https://github.com/Ludicon/spirv-cross-wgsl/tree/1eefa795159ab2f4a46eeb31f02ca50dae614d9f)
-with the port's four patches. The preprocessing passes accept Vulkan 1.3
-SPIR-V. Patches 0017–0019 integrate the renderer, baker and Web platform into Godot 4.8.
+The build also verifies `vendor/tint-5dab2ad.tar.gz`, a source subset of
+[Dawn](https://dawn.googlesource.com/dawn/+/5dab2ad9bf63d48328f73f8c11b4d740ee57199e).
+`scripts/vendor_tint.py` packages the SPIR-V reader and WGSL writer from a configured
+Dawn Ninja build. The archive includes the upstream license and authors.
+Patch 0033 connects Tint to the host converter and browser runtime.
+Patches 0017–0019 integrate the renderer, baker and Web platform into Godot 4.8.
 Patches 0020–0024 cover audio shutdown, skeleton buffers, frame pacing, large viewports and renderer selection. See `thirdparty/README.md` and the adjacent
 license files in the prepared engine for the dependency versions and terms.
