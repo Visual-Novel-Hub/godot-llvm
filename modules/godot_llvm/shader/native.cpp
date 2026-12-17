@@ -20,6 +20,9 @@ static spv::Capability capability(Op op) {
 		return Capability::GroupNonUniformBallot;
 	}
 	switch (op) {
+		case Op::OpImageQuerySize:
+		case Op::OpImageQuerySamples:
+			return Capability::ImageQuery;
 		case Op::OpFwidthCoarse:
 		case Op::OpFwidthFine:
 			return Capability::DerivativeControl;
@@ -68,7 +71,10 @@ Value Stage::native(Op op, Type result, Args args) {
 			mark("convergent");
 		} else {
 			mark("willreturn");
-			mark("memory");
+			// Storage image operations can communicate across invocations.
+			if (op != Op::OpImageRead && op != Op::OpImageWrite) {
+				mark("memory");
+			}
 		}
 		if (capability(op) == spv::Capability::DotProduct) {
 			// The input capability depends on the overload, independently
@@ -204,6 +210,15 @@ bool Stage::legalize_native(Words &words) {
 		} else if ((op == Op::OpFunctionCall && n >= 4 && builtins.count(words[i + 3])) ||
 				(op == Op::OpExtInst && n == 6 && is_matrix_ext(i))) {
 			auto opcode = op == Op::OpExtInst ? op : builtins.at(words[i + 3]);
+			if (opcode == Op::OpImageWrite) {
+				// OpImageWrite has neither a result type nor a result ID.
+				if (n != 7) {
+					return false;
+				}
+				result.insert(result.end(), { (4u << 16) | unsigned(opcode), words[i + 4], words[i + 5], words[i + 6] });
+				i += n;
+				continue;
+			}
 			if (opcode == Op::OpTerminateInvocation) {
 				// Replace exactly the noreturn call and its mandatory terminator.
 				if (n != 4 || i + n >= words.size() || words[i + n] != ((1u << 16) | unsigned(Op::OpUnreachable))) {

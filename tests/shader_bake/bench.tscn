@@ -1,0 +1,7 @@
+[gd_scene format=3]
+
+[ext_resource type="ShaderMaterial" path="res://visible.tres" id="1"]
+[node name="Draw" type="ColorRect" unique_id=10001]
+material = ExtResource("1")
+offset_right = 200.0
+offset_bottom = 600.0

@@ -1,13 +1,14 @@
 #include "../settings.h"
 #include "profile.h"
 #include "stage.h"
+#include "tools.h"
 
 #include "core/config/project_settings.h"
 #include "core/io/file_access.h"
-#include "core/io/marshalls.h"
 #include "core/os/os.h"
 
 #include <llvm-c/Analysis.h>
+#include <llvm-c/BitWriter.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 
 #include <spirv.hpp11>
@@ -47,17 +48,6 @@ Mode shader_mode() {
 	}
 	const char *mode = std::getenv("GODOT_LLVM_SHADER_IR");
 	return mode && strcmp(mode, "0") == 0 ? Mode::Disabled : Mode::Normal;
-}
-
-bool run_tool(const String &tool, const List<String> &args, std::string &reason) {
-	int status = -1;
-	String output;
-	auto result = OS::get_singleton()->execute(tool, args, &output, &status, true);
-	if (result == OK && status == 0) {
-		return true;
-	}
-	reason = (tool.get_file() + " failed " + output.get_slice("\n", 0).left(200)).utf8().get_data();
-	return false;
 }
 
 bool write_words(const String &path, const std::vector<uint32_t> &words) {
@@ -205,6 +195,24 @@ LLVMErrorRef structure_function(LLVMValueRef fn, LLVMBuilderRef builder, LLVMPas
 	return LLVMRunPassesOnFunction(fn, switches ? "lower-switch,structurizecfg,dce" : "structurizecfg,dce", nullptr, options);
 }
 
+// SimplifyCFG can collapse nested selections onto the same exit. When
+// more than one conditional jumps there directly, LLVM 23 may emit a
+// branch through another selection's merge instead of its header.
+bool shared_selection_exit(LLVMValueRef fn) {
+	for (auto block = LLVMGetFirstBasicBlock(fn); block; block = LLVMGetNextBasicBlock(block)) {
+		unsigned unconditional = 0, conditional = 0;
+		for (auto use = LLVMGetFirstUse(LLVMBasicBlockAsValue(block)); use; use = LLVMGetNextUse(use)) {
+			auto user = LLVMGetUser(use);
+			unconditional += LLVMIsAUncondBrInst(user) != nullptr;
+			conditional += LLVMIsACondBrInst(user) != nullptr;
+		}
+		if (unconditional + conditional >= 3 && conditional >= 2) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // InstCombine rewrites constant GEPs as byte offsets. A filter may share a
 // block with arrays used only by other functions. Allow direct nonzero
 // fields of that block here, and keep typed paths to nested members intact.
@@ -313,6 +321,15 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 	}
 	plan.passes += "function(";
 	plan.passes += plan.separate ? (stage.nested_layout || stage.uses_gather ? "sroa,dce" : "sroa,early-cse,dce") : function_passes(stage, config.level);
+	// Circular sampling kernels often compute sin/cos from the tap index.
+	// Rotating the loop exposes the fixed trip count to LLVM. Only allow
+	// full unrolling of short loops, without peeling or runtime checks.
+	const bool unroll = stage.optimize_flow && plan.binds != 0 && !stage.structured && stage.has_loop &&
+			stage.source.getStage() == EShLangFragment && LLVMGetNamedFunction(stage.module, "llvm.sin.f32") &&
+			LLVMGetNamedFunction(stage.module, "llvm.cos.f32");
+	if (unroll) {
+		plan.passes += ",loop(loop-rotate),loop-unroll<O3;no-partial;no-runtime;no-peeling;no-upperbound;full-unroll-max=8>,dce";
+	}
 	plan.passes += ")";
 	auto error = LLVMRunPasses(stage.module, plan.passes.c_str(), nullptr, options);
 	if (!error && stage.structured) {
@@ -339,6 +356,15 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 			plan.passes += " simplifycfg";
 		}
 		plan.passes += " lower-switch when mixed, structurizecfg, dce]";
+	} else if (!error && !retry && !plan.separate &&
+			(stage.source.getStage() == EShLangVertex || stage.source.getStage() == EShLangFragment)) {
+		for (auto f = LLVMGetFirstFunction(stage.module); f && !error; f = LLVMGetNextFunction(f)) {
+			if (shared_selection_exit(f)) {
+				stage.structured = true;
+				error = structure_function(f, stage.b, options, false);
+				plan.passes += " [shared exit, structurizecfg, dce]";
+			}
+		}
 	}
 	if (!error && plan.separate && stage.structured && config.level == 3) {
 		auto filters = stage.fold_cached_samples();
@@ -379,55 +405,19 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 	}
 	LLVMDisposeMessage(message);
 
-	// Run the experimental target in its own process. Unsupported patterns can
-	// cause a fatal LLVM diagnostic, which must not terminate the Godot editor.
-	// The macOS temp path is initialized lazily by Godot. Serialize its
-	// first lookup before several shader workers start creating files.
-	static const auto temp_dir = OS::get_singleton()->get_temp_path();
-	if (temp_dir.is_empty()) {
-		stage.error = "temporary directory";
-		return false;
-	}
-	Error err;
-	static std::atomic_uint serial{ 0 };
-	String prefix = "godot-llvm-" + itos(serial++);
-	auto input = FileAccess::create_temp(FileAccess::WRITE, prefix, "ll", false, &err);
-	auto output = FileAccess::create_temp(FileAccess::READ, prefix, "spv", false, &err);
-	if (input.is_null() || output.is_null()) {
-		stage.error = "temporary file";
-		return false;
-	}
-	auto src = input->get_path_absolute(), dst = output->get_path_absolute();
-	input->close();
-	output->close();
-	if (LLVMPrintModuleToFile(stage.module, src.utf8().get_data(), &message)) {
-		stage.error = message;
-		LLVMDisposeMessage(message);
-		return false;
-	}
 	if (!dump.is_empty()) {
 		dump_ir(stage.module, dump + ".ll");
 	}
-	if (!run_tool(GODOT_LLVM_LLC, { "-filetype=obj", "-O0", src, "-o", dst }, stage.error)) {
-		invalid = stage.structured || plan.interprocedural || plan.separate;
-		return false;
-	}
+	// Keep the experimental backend out of process. Pass bitcode directly
+	// instead of printing and reparsing the entire module as text.
+	shader_tools::Tools tools(stage.error, stage.spv_target.version);
 	std::vector<uint32_t> words;
-	auto read_words = [&]() {
-		auto bytes = FileAccess::get_file_as_bytes(dst);
-		if (bytes.size() < 20 || bytes.size() % 4 || decode_uint32(bytes.ptr()) != 0x07230203) {
-			stage.error = "SPIR-V header";
-			return false;
-		}
-		if (decode_uint32(bytes.ptr() + 4) != stage.spv_target.version) {
-			stage.error = std::string("SPIR-V version mismatch for ") + stage.spv_target.triple;
-			return false;
-		}
-		words.resize(bytes.size() / 4);
-		memcpy(words.data(), bytes.ptr(), bytes.size());
-		return true;
-	};
-	if (!read_words()) {
+	auto bitcode = LLVMWriteBitcodeToMemoryBuffer(stage.module);
+	bool emitted = tools.run(GODOT_LLVM_LLC, { "-filetype=obj", "-O0" },
+			reinterpret_cast<const uint8_t *>(LLVMGetBufferStart(bitcode)), LLVMGetBufferSize(bitcode), &words);
+	LLVMDisposeMemoryBuffer(bitcode);
+	if (!emitted) {
+		invalid = stage.structured || plan.interprocedural || plan.separate || unroll;
 		return false;
 	}
 	if (!stage.glsl_ops.empty() && !stage.legalize_glsl(words)) {
@@ -450,7 +440,6 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 		stage.error = "SPIR-V image operand";
 		return false;
 	}
-	bool modified = !stage.native_ops.empty() || !stage.glsl_ops.empty() || stage.fix_image_operands || stage.runtime_header || stage.uses_image_atomics;
 	// Preserve the renderer's binding and specialization ABI. A second
 	// if-conversion sees diamonds exposed by merging empty branches.
 	const bool optimize = plan.separate || (!retry && config.level >= 2 && plan.binds != 0 && stage.combined.empty());
@@ -459,7 +448,6 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 			stage.error = "SPIR-V access chain";
 			return false;
 		}
-		modified = true;
 		List<String> args{ String("--target-env=") + stage.spv_target.environment, "--preserve-bindings", "--preserve-spec-constants" };
 		if (optimize) {
 			for (auto pass : { "--if-conversion", "--simplify-instructions", "--eliminate-dead-branches", "--merge-blocks",
@@ -490,23 +478,11 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 		} else if (!optimize) {
 			args.push_back("--eliminate-dead-code-aggressive");
 		}
-		args.push_back(dst);
-		args.push_back("-o");
-		args.push_back(dst);
-		if (modified && !write_words(dst, words)) {
-			stage.error = "SPIR-V temporary file";
-			return false;
-		}
-		if (!run_tool(GODOT_LLVM_SPIRV_OPT, args, stage.error)) {
+		if (!tools.run(GODOT_LLVM_SPIRV_OPT, args, reinterpret_cast<const uint8_t *>(words.data()), words.size() * sizeof(uint32_t), &words)) {
 			invalid = true;
 			return false;
 		}
-		if (!read_words()) {
-			return false;
-		}
-		modified = false;
 	}
-	auto before = words.size();
 	if (!stage.finalize_bindings(words)) {
 		invalid = true;
 		stage.error = "descriptor set mismatch";
@@ -516,10 +492,7 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 		stage.error = "SPIR-V capabilities";
 		return false;
 	}
-	modified |= !stage.storage_caps.empty() || !stage.volatile_buffers.empty();
 #ifdef METAL_ENABLED
-	modified |= words.size() != before;
-	before = words.size();
 	shader_ir::Stage::keep_subgroup_results(words);
 #endif
 	const char *environment = stage.spv_target.environment;
@@ -530,13 +503,8 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 			return false;
 		}
 		environment = "vulkan1.1";
-		modified = true;
 	}
-	if ((modified || words.size() != before) && !write_words(dst, words)) {
-		stage.error = "SPIR-V temporary file";
-		return false;
-	}
-	if (!run_tool(GODOT_LLVM_SPIRV_VAL, { "--target-env", environment, dst }, stage.error)) {
+	if (!tools.run(GODOT_LLVM_SPIRV_VAL, { "--target-env", environment }, reinterpret_cast<const uint8_t *>(words.data()), words.size() * sizeof(uint32_t))) {
 		invalid = true;
 		return false;
 	}
@@ -557,11 +525,13 @@ bool godot_llvm_shader_cache_key(String &key) {
 		return true;
 	}
 	const auto &config = shader_profile::options();
-	if (config.training || !config.error.is_empty()) {
+	if (!config.error.is_empty()) {
 		return false;
 	}
-	key = vformat("[godot-llvm/9/%d/O%d/%d/%s]", int(mode), config.level, int(config.lto), config.digest);
-	return true;
+	key = vformat("[godot-llvm/11/%d/O%d/%d/%s]", int(mode), config.level, int(config.lto), config.digest);
+	// Training must visit each stage, but exported groups still need the
+	// identity of the compiler that produced their (unprofiled) bytecode.
+	return !config.training;
 }
 
 Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> &out, bool debug, String *r_error, bool webgpu) {

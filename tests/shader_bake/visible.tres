@@ -1,0 +1,8 @@
+[gd_resource type="ShaderMaterial" format=3]
+
+[ext_resource type="Shader" path="res://visible.gdshader" id="1"]
+[resource]
+shader = ExtResource("1")
+shader_parameter/left_color = Vector4(1, 0, 0, 1)
+shader_parameter/right_color = Vector4(0, 1, 0, 1)
+shader_parameter/edge = 0.375

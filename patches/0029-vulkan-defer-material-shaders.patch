@@ -1,0 +1,155 @@
+diff --git a/servers/rendering/renderer_rd/shader_rd.h b/servers/rendering/renderer_rd/shader_rd.h
+--- a/servers/rendering/renderer_rd/shader_rd.h
++++ b/servers/rendering/renderer_rd/shader_rd.h
+@@ -43,7 +43,23 @@
+ class StringBuilder;
+ 
+ class ShaderRD {
++#ifdef TOOLS_ENABLED
++	inline static thread_local bool defer_compilation = false;
++#endif
++
+ public:
++#ifdef TOOLS_ENABLED
++	// Only affect material loads on the current export thread.
++	class DeferCompilationScope {
++		const bool previous = defer_compilation;
++
++	public:
++		explicit DeferCompilationScope(bool p_defer) { defer_compilation = p_defer; }
++		~DeferCompilationScope() { defer_compilation = previous; }
++		static bool is_active() { return defer_compilation; }
++	};
++#endif
++
+ 	struct BakeTarget {
+ 		String driver;
+ 		CharString defines;
+diff --git a/servers/rendering/renderer_rd/shader_rd.cpp b/servers/rendering/renderer_rd/shader_rd.cpp
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -245,6 +245,13 @@
+ 	version.dirty = true;
+ 	version.valid = false;
+ 	version.initialize_needed = true;
++#ifdef TOOLS_ENABLED
++	if (defer_compilation && !p_embedded) {
++		// version_get_shader() and version_is_valid() compile dirty versions
++		// on demand if the editor actually draws with this material later.
++		version.initialize_needed = false;
++	}
++#endif
+ 	version.embedded = p_embedded;
+ 	version.variants.clear();
+ 	version.variant_data.clear();
+@@ -442,10 +449,8 @@
+ 	Version *version = version_owner.get_or_null(p_version);
+ 	ERR_FAIL_NULL_V(version, Vector<String>());
+ 
+-	if (version->dirty) {
+-		_initialize_version(version);
+-	}
+-
++	// Building sources uses only the code sections and defines. Initializing
++	// local variants here would clear dirty without compiling a host shader.
+ 	CompileData compile_data;
+ 	compile_data.version = version;
+ 	compile_data.target = p_target;
+@@ -1177,9 +1182,14 @@
+ 	// Compile all versions again to include the new group.
+ 	for (const RID &version_rid : version_owner.get_owned_list()) {
+ 		Version *version = version_owner.get_or_null(version_rid);
+-		version->mutex->lock();
++		MutexLock lock(*version->mutex);
++#ifdef TOOLS_ENABLED
++		// Dirty versions compile all enabled groups together on first use.
++		if (version->dirty && version->variants.is_empty()) {
++			continue;
++		}
++#endif
+ 		_compile_version_start(version, p_group);
+-		version->mutex->unlock();
+ 	}
+ }
+ 
+diff --git a/editor/export/editor_export_platform.cpp b/editor/export/editor_export_platform.cpp
+--- a/editor/export/editor_export_platform.cpp
++++ b/editor/export/editor_export_platform.cpp
+@@ -63,6 +63,7 @@
+ #include "scene/main/node.h"
+ #include "scene/resources/packed_scene.h"
+ #include "scene/resources/texture.h"
++#include "servers/rendering/renderer_rd/shader_rd.h"
+ 
+ class EditorExportSaveProxy {
+ 	HashSet<String> saved_paths;
+@@ -1447,6 +1448,12 @@
+ 		return err;
+ 	}
+ 
++	// Loading a scene can create materials before the baker sees them.
++	// Only compile their host variants if a local draw needs them.
++	const bool bake_vulkan = features.has("shader_baker") && RD::get_singleton() &&
++			p_preset->get_project_setting("rendering/rendering_device/driver") == "vulkan";
++	ShaderRD::DeferCompilationScope defer_materials(bake_vulkan);
++
+ 	HashMap<String, FileExportCache> export_cache;
+ 	String export_base_path = ProjectSettings::get_singleton()->get_project_data_path().path_join("exported/") + itos(custom_resources_hash);
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.h b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+@@ -91,6 +91,9 @@
+ 	};
+ 
+ 	struct MaterialData {
++#ifdef TOOLS_ENABLED
++		bool defer_uniform_set = false;
++#endif
+ 		Vector<RendererRD::TextureStorage::RenderTarget *> render_target_cache;
+ 		void update_uniform_buffer(const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, bool p_use_linear_color);
+ 		void update_textures(const HashMap<StringName, Variant> &p_parameters, const HashMap<StringName, HashMap<int, RID>> &p_default_textures, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, RID *p_textures, bool p_use_linear_color, bool p_3d_material);
+@@ -527,9 +530,16 @@
+ 		Material *material = material_owner.get_or_null(p_material);
+ 		if (!material || material->shader_type != p_shader_type) {
+ 			return nullptr;
+-		} else {
+-			return material->data;
+ 		}
++#ifdef TOOLS_ENABLED
++		// During a Vulkan bake a canvas material can be created only to
++		// serialize a scene. Upload its latest parameters on first draw.
++		if (p_shader_type == SHADER_TYPE_2D && material->data && material->data->defer_uniform_set) {
++			material->data->defer_uniform_set = false;
++			material->data->update_parameters(material->params, true, true);
++		}
++#endif
++		return material->data;
+ 	}
+ 
+ 	_FORCE_INLINE_ uint32_t num_materials() const {
+diff --git a/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp b/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp
+--- a/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp
+@@ -1700,6 +1700,11 @@
+ }
+ 
+ bool RendererCanvasRenderRD::CanvasMaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
++#ifdef TOOLS_ENABLED
++	if (defer_uniform_set) {
++		return false;
++	}
++#endif
+ 	RendererCanvasRenderRD *canvas_singleton = static_cast<RendererCanvasRenderRD *>(RendererCanvasRender::singleton);
+ 	RID shader_to_update = canvas_singleton->shader.canvas_shader.version_get_shader(shader_data->version, 0);
+ 	MutexLock lock(canvas_singleton->shader.mutex);
+@@ -1715,6 +1720,9 @@
+ 
+ RendererRD::MaterialStorage::MaterialData *RendererCanvasRenderRD::_create_material_func(CanvasShaderData *p_shader) {
+ 	CanvasMaterialData *material_data = memnew(CanvasMaterialData);
++#ifdef TOOLS_ENABLED
++	material_data->defer_uniform_set = ShaderRD::DeferCompilationScope::is_active();
++#endif
+ 	material_data->shader_data = p_shader;
+ 	//update will happen later anyway so do nothing.
+ 	return material_data;

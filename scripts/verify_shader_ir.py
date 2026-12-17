@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare GPU results and SPIR-V from glslang and LLVM on the same device."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -50,6 +51,7 @@ def check_trace(text, dump, log, strict, driver):
     structured = 0
     retries = 0
     switch_checked = False
+    shared_exit_checked = False
     filters = set()
     plans = dict(re.findall(r"^godot-llvm passes (\d+) (.+)$", text, re.M))
     for index, kind, status, detail in stages:
@@ -87,6 +89,10 @@ def check_trace(text, dump, log, strict, driver):
                     raise RuntimeError(f"Unexpected InstCombine choice for {name} in stage {index}, see {log}")
                 if explicit_samples_by_block(binary) != [2, 2]:
                     raise RuntimeError(f"Expected two independent reads per block in stage {index}, see {dump}")
+        if kind == "pixel" and '@"shared_exit_curve(' in ir:
+            if detail == "retry":
+                raise RuntimeError(f"Nested selection required a second compilation in stage {index}, see {log}")
+            shared_exit_checked = True
         if kind == "pixel" and all(f"m_{name}(" in ir for name in ("ramp", "tint", "wave")):
             fragments += 1
         if kind == "compute" and '@"change(' in ir and "switch i32" in ir:
@@ -97,6 +103,8 @@ def check_trace(text, dump, log, strict, driver):
         raise RuntimeError(f"Missing filter shaders {FILTERS - filters}, see {log}")
     if not switch_checked:
         raise RuntimeError(f"No multi-return compute switch reached the LLVM target, see {log}")
+    if not shared_exit_checked:
+        raise RuntimeError(f"Missing nested selection test, see {log}")
     if not fragments:
         raise RuntimeError(f"No math.gdshader fragment reached the LLVM target, see {log}")
     if strict:
@@ -141,7 +149,11 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
     features = ("integer_dots", "invocations", "subpass", "subpass_ms", "storage_only", "narrow_storage") if driver == "metal" else ()
     if driver == "vulkan":
         features = ("subpass", "subpass_ms", "signed_images")
-    for label in ("vertex", "fragment", "compute", "native_ops", "structures", "textures", "sampling", "combined", "queries", "branches", "int16", "atomics", "volatile_atomics", "image_atomics", "fallback", *features, *FILTERS):
+    for label in (
+        "vertex", "fragment", "compute", "native_ops", "structures", "textures", "sampling", "combined",
+        "queries", "branches", "int16", "atomics", "volatile_atomics", "image_atomics", "mixed_images",
+        "coherent_depth", "local_arrays", "nested_arrays", "shared_exits", "circular_filter", "fallback", *features, *FILTERS,
+    ):
         if strict and label == "fallback":
             continue
         expected = LLVM if enabled and label != "fallback" else GLSLANG
@@ -165,6 +177,8 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
             raise RuntimeError(f"Expected one OpImageGather in a shared filter, see {log}")
         if enabled and "Logical pair true" not in text:
             raise RuntimeError(f"Expected OpLogicalOr and OpLogicalAnd for pure comparisons, see {log}")
+        if enabled and "Circular filter loop false" not in text:
+            raise RuntimeError(f"Expected a fully unrolled circular filter, see {log}")
     if "Atomic buffer values [-4, 3, -256, 42, 12, 9, 42, 32]" not in text:
         raise RuntimeError(f"Missing shared and storage buffer atomics, see {log}")
     image = re.findall(r"^Atomic image (.+)$", text, re.M)
@@ -205,6 +219,22 @@ def check_optimizations(editor, driver, root, reference):
             rows = Path(f"{profile}.shaders").read_text().splitlines()
             if rows[0] != "godot-llvm/shader-binds/1" or not any(int(row.split()[1]) for row in rows[1:]):
                 raise RuntimeError(f"No pipeline bindings recorded, see {dump}")
+            if sys.platform == "darwin" and os.environ.get("GODOT_LLVM_SHADER_WORKER") != "0":
+                if "godot-llvm worker ready" not in trace or "godot-llvm worker failed" in trace:
+                    raise RuntimeError(f"Cannot compare worker and CLI output after a worker failure or no startup, see {dump}")
+                # Stage numbers depend on thread scheduling. Compare the multiset
+                # of binaries, including scopes that pixel readback cannot check.
+                cli = root / "O2-cli"
+                cli.mkdir()
+                cli_options = dict(options, GODOT_LLVM_SHADER_WORKER="0", GODOT_LLVM_PROFILE_GENERATE="0")
+                cli_results, _ = run(editor, driver, 1, cli, True, options=cli_options)
+
+                def binaries(directory):
+                    return sorted(hashlib.sha256(path.read_bytes()).digest() for path in directory.glob("*.spv"))
+
+                if cli_results != results or binaries(cli) != binaries(dump):
+                    raise RuntimeError(f"Worker and command-line shader results differ, see {dump} and {cli}")
+                print("O2 SPIR-V and GPU results match the command-line tools.")
         if level == 3 and not re.search(r"O3 lto=1 binds=[1-9]\d* .*ipsccp,cgscc\(inline\)", trace):
             raise RuntimeError(f"No shader consumed the training profile with LTO, see {dump}")
         if level == 3 and re.search(r"binds=0 .*cgscc\(inline\)", trace):

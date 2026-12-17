@@ -303,8 +303,10 @@ bool Stage::flatten_storage_blocks(Words &words) {
 // import in the Vulkan environment. Resolve this one builtin and specialize
 // the pointer's storage class and the corresponding memory semantics.
 bool Stage::legalize_texel_pointer(Words &words) {
-	constexpr char name[] = "__spirv_ImageTexelPointer";
-	unsigned builtin = 0, integer = 0;
+	constexpr char name2d[] = "__spirv_ImageTexelPointer.2d";
+	constexpr char name3d[] = "__spirv_ImageTexelPointer.3d";
+	std::set<unsigned> builtins;
+	unsigned integer = 0;
 	std::unordered_map<unsigned, unsigned> images;
 	std::set<unsigned> pointers;
 	for (size_t i = 5; i < words.size();) {
@@ -314,10 +316,12 @@ bool Stage::legalize_texel_pointer(Words &words) {
 		}
 		auto op = Op(words[i] & 0xffff);
 		if (op == Op::OpDecorate && n >= 4 && words[i + 2] == unsigned(spv::Decoration::LinkageAttributes)) {
-			if ((n - 4) * 4 < sizeof(name) || memcmp(words.data() + i + 3, name, sizeof(name)) || words[i + n - 1] != unsigned(spv::LinkageType::Import)) {
+			auto *name = words.data() + i + 3;
+			if ((n - 4) * 4 < sizeof(name2d) || (memcmp(name, name2d, sizeof(name2d)) && memcmp(name, name3d, sizeof(name3d))) ||
+					words[i + n - 1] != unsigned(spv::LinkageType::Import)) {
 				return false;
 			}
-			builtin = words[i + 1];
+			builtins.insert(words[i + 1]);
 		} else if (op == Op::OpTypeInt && n == 4 && words[i + 2] == 32 && !words[i + 3]) {
 			integer = words[i + 1];
 		} else if (op == Op::OpLoad && n == 4) {
@@ -325,7 +329,7 @@ bool Stage::legalize_texel_pointer(Words &words) {
 		}
 		i += n;
 	}
-	if (!builtin || !integer) {
+	if (builtins.empty() || !integer) {
 		return false;
 	}
 	unsigned pointer = words[3]++, semantics = words[3]++;
@@ -341,14 +345,14 @@ bool Stage::legalize_texel_pointer(Words &words) {
 				result.insert(result.end(), { (4u << 16) | unsigned(Op::OpConstant), integer, semantics, image | unsigned(spv::MemorySemanticsMask::AcquireRelease) });
 				emitted = true;
 			}
-			declaration = words[i + 2] == builtin;
+			declaration = builtins.count(words[i + 2]);
 		}
 		if (declaration) {
 			if (op != Op::OpFunction && op != Op::OpFunctionParameter && op != Op::OpFunctionEnd) {
 				return false;
 			}
 			declaration = op != Op::OpFunctionEnd;
-		} else if (op == Op::OpFunctionCall && n == 7 && words[i + 3] == builtin) {
+		} else if (op == Op::OpFunctionCall && n == 7 && builtins.count(words[i + 3])) {
 			if (!images.count(words[i + 4])) {
 				return false;
 			}
@@ -358,7 +362,7 @@ bool Stage::legalize_texel_pointer(Words &words) {
 			words[i + 5] = semantics;
 			result.insert(result.end(), words.begin() + i, words.begin() + i + n);
 		} else if (!(op == Op::OpCapability && n == 2 && words[i + 1] == unsigned(spv::Capability::Linkage)) &&
-				!((op == Op::OpName || op == Op::OpDecorate) && n >= 2 && words[i + 1] == builtin)) {
+				!((op == Op::OpName || op == Op::OpDecorate) && n >= 2 && builtins.count(words[i + 1]))) {
 			result.insert(result.end(), words.begin() + i, words.begin() + i + n);
 		}
 		i += n;

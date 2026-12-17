@@ -102,7 +102,7 @@ Type Stage::image_type(const TType &t, bool atomic, bool combined_descriptor) {
 		return nullptr;
 	}
 	auto format = image_format(t.getQualifier().layoutFormat);
-	if (sampler.isImage() && (format == spv::ImageFormat::Unknown || (!atomic && (t.getQualifier().coherent || t.getQualifier().volatil)))) {
+	if (sampler.isImage() && (format == spv::ImageFormat::Unknown || (!atomic && t.getQualifier().volatil))) {
 		return nullptr;
 	}
 	spv::Dim dim;
@@ -134,6 +134,15 @@ Type Stage::image_type(const TType &t, bool atomic, bool combined_descriptor) {
 	return LLVMTargetExtTypeInContext(ctx, sampler.type == EbtInt ? "spirv.SignedImage" : "spirv.Image", &scalar, 1, fields, 6);
 }
 
+// A binding shared by image reads, writes and atomics must use the same
+// decorated variable as OpImageTexelPointer. LLVM resource intrinsics
+// require a binding handle, so use native image operations for this path.
+bool Stage::uses_image_variable(TIntermTyped *image) {
+	const auto &q = image->getQualifier();
+	return image->getAsSymbolNode() && q.storage == EvqUniform && image->getType().getSampler().isImage() &&
+			(q.coherent || q.layoutFormat == ElfR32ui);
+}
+
 Value Stage::image_query(TOperator op, TIntermTyped *image, unsigned width, TIntermTyped *level) {
 	Value tex = nullptr, smp = nullptr;
 	if (op == EOpImageQuerySize || op == EOpImageQuerySamples) {
@@ -144,9 +153,15 @@ Value Stage::image_query(TOperator op, TIntermTyped *image, unsigned width, TInt
 	if (!tex) {
 		return nullptr;
 	}
+	if (op == EOpImageQuerySamples && uses_image_variable(image)) {
+		return native(spv::Op::OpImageQuerySamples, i32, { tex });
+	}
 	if (!level && (op == EOpTextureQuerySize || op == EOpImageQuerySize)) {
 		if (width < 1 || width > 3) {
 			return reject("image dimensions");
+		}
+		if (op == EOpImageQuerySize && uses_image_variable(image)) {
+			return native(spv::Op::OpImageQuerySize, width == 1 ? i32 : LLVMVectorType(i32, width), { tex });
 		}
 		const char *names[] = { "llvm.spv.resource.getdimensions.x", "llvm.spv.resource.getdimensions.xy", "llvm.spv.resource.getdimensions.xyz" };
 		return intrinsic(names[width - 1], { tex });
@@ -229,6 +244,16 @@ Value Stage::image_access(TIntermAggregate *node) {
 	if (!tex || !coord) {
 		return nullptr;
 	}
+	if (uses_image_variable(image)) {
+		if (!store) {
+			return native(spv::Op::OpImageRead, type(node->getType()), { tex, coord });
+		}
+		auto value = expression(seq[2]->getAsTyped());
+		return value ? native(spv::Op::OpImageWrite, LLVMVoidTypeInContext(ctx), { tex, coord, value }) : nullptr;
+	}
+	if (image->getQualifier().coherent) {
+		return reject("indirect coherent image");
+	}
 	Type overloads[] = { LLVMPointerTypeInContext(ctx, 11), LLVMTypeOf(tex), LLVMTypeOf(coord) };
 	const char *name = "llvm.spv.resource.getpointer";
 	auto get = LLVMGetIntrinsicDeclaration(module, LLVMLookupIntrinsicID(name, strlen(name)), overloads, 3);
@@ -245,20 +270,24 @@ Value Stage::image_atomic(TIntermAggregate *node) {
 	auto &seq = node->getSequence();
 	bool compare = node->getOp() == EOpImageAtomicCompSwap;
 	auto *image = seq.size() == (compare ? 4u : 3u) ? seq[0]->getAsSymbolNode() : nullptr;
-	if (!image || image->isArray() || !image->getQualifier().volatil || image->getQualifier().layoutFormat != ElfR32ui ||
-			image->getType().getSampler().dim != Esd3D || image->getType().getSampler().type != EbtUint) {
+	if (!image || image->isArray() || image->getQualifier().layoutFormat != ElfR32ui) {
+		return reject("image atomic type");
+	}
+	const auto &sampler = image->getType().getSampler();
+	if (!sampler.isImage() || sampler.isArrayed() || sampler.isMultiSample() || sampler.type != EbtUint ||
+			(sampler.dim != Esd2D && sampler.dim != Esd3D)) {
 		return reject("image atomic type");
 	}
 	auto var = descriptor(image);
 	auto coord = expression(seq[1]->getAsTyped());
 	auto value = expression(seq[2]->getAsTyped());
 	auto replacement = compare ? expression(seq[3]->getAsTyped()) : nullptr;
-	if (!var || !coord || !value || LLVMTypeOf(coord) != LLVMVectorType(i32, 3) || LLVMTypeOf(value) != i32 ||
+	if (!var || !coord || !value || LLVMTypeOf(coord) != LLVMVectorType(i32, sampler.dim == Esd2D ? 2 : 3) || LLVMTypeOf(value) != i32 ||
 			(compare && (!replacement || LLVMTypeOf(replacement) != i32))) {
 		return reject("image atomic operands");
 	}
 	uses_image_atomics = true;
-	const char *name = "__spirv_ImageTexelPointer";
+	const char *name = sampler.dim == Esd2D ? "__spirv_ImageTexelPointer.2d" : "__spirv_ImageTexelPointer.3d";
 	auto callee = LLVMGetNamedFunction(module, name);
 	if (!callee) {
 		Type types[] = { LLVMGlobalGetValueType(var), LLVMTypeOf(coord), i32 };
@@ -312,9 +341,15 @@ Value Stage::descriptor(TIntermSymbol *symbol) {
 	if (q.hasAttachment()) {
 		decorations.push_back(decoration(spv::Decoration::InputAttachmentIndex, q.layoutAttachment));
 	}
-	if (q.volatil) {
-		auto tag = LLVMValueAsMetadata(number(unsigned(spv::Decoration::Volatile)));
+	auto mark = [&](spv::Decoration d) {
+		auto tag = LLVMValueAsMetadata(number(unsigned(d)));
 		decorations.push_back(LLVMMDNodeInContext2(ctx, &tag, 1));
+	};
+	if (q.volatil) {
+		mark(spv::Decoration::Volatile);
+	}
+	if (q.coherent || q.volatil) {
+		mark(spv::Decoration::Coherent);
 	}
 	const char key[] = "spirv.Decorations";
 	LLVMGlobalSetMetadata(var, LLVMGetMDKindIDInContext(ctx, key, sizeof(key) - 1), LLVMMDNodeInContext2(ctx, decorations.data(), decorations.size()));

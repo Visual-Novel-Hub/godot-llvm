@@ -294,6 +294,11 @@ Value Stage::address(TIntermTyped *node, bool *atomic_volatile) {
 		if (!t) {
 			return reject("local type");
 		}
+		// InstCombine rewrites local array GEPs as byte offsets. LLVM 23's
+		// SPIR-V pointer legalizer cannot recover the vector element type.
+		if (symbol->isArray() && symbol->isVector()) {
+			nested_layout = true;
+		}
 		auto var = temporary(t, symbol->getName().c_str());
 		locals[symbol->getId()] = var;
 		return var;
@@ -363,6 +368,21 @@ Value Stage::address(TIntermTyped *node, bool *atomic_volatile) {
 					}
 					return ptr ? LLVMBuildGEP2(b, type(root->getType()), ptr, indices.data(), indices.size(), "") : nullptr;
 				}
+			}
+			// A split GEP for member zero can lose the struct index in SROA.
+			// Keep both indices together for local arrays inside structures.
+			auto *member = l->getAsBinaryNode();
+			if (member && member->getOp() == EOpIndexDirectStruct && member->getLeft()->getBasicType() == EbtStruct) {
+				auto *field = member->getRight()->getAsConstantUnion();
+				auto ty = type(member->getLeft()->getType());
+				auto ptr = address(member->getLeft());
+				auto lane = expression(binary->getRight());
+				if (!field || !ty || !ptr || !lane || LLVMTypeOf(lane) != i32) {
+					return reject("structure array index");
+				}
+				nested_layout = true;
+				Value indices[] = { number(0), number(field->getConstArray()[0].getIConst()), lane };
+				return LLVMBuildGEP2(b, ty, ptr, indices, 3, "");
 			}
 			if (l->getType().isUnsizedArray()) {
 				return reject("unmapped runtime array");

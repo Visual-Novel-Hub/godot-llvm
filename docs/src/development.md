@@ -38,7 +38,8 @@ Set `GODOT_LLVM_SHADER_IR=1` when building an editor to enable the experimental 
 The default build and export templates use the existing shader path.
 The experiment needs bundled glslang, LLVM 23.1 with the SPIRV target and `llc`, and SPIRV-Tools' `spirv-opt` and `spirv-val`.
 The build looks for SPIRV-Tools on `PATH` and then in `target/spirv-tools/bin`.
-Keep the executables at their build-time paths. The editor runs them as separate processes.
+Keep the executables at their build-time paths. They are also the recovery path for an
+unavailable shader worker.
 
 Run this example on Apple Silicon with Metal and a GPU.
 
@@ -70,8 +71,10 @@ editor uses the export destination's request even if it runs on Metal.
 Godot 4.8's Vulkan shader container requests SPIR-V 1.3 for ordinary raster and compute
 stages. LLVM 23 uses SPIR-V 1.5 as an intermediate to support subpass inputs.
 After optimization the compiler restricts entry point interfaces to inputs and outputs,
-expands scalar conditions for vector selects, copies fixed arrays element by element
-and preserves signed storage image types. It validates the result with
+expands scalar conditions for vector selects and preserves signed storage image types.
+For a logical copy of a fixed array it extracts elements using the source type and
+reconstructs the destination array. This also handles nested arrays whose block
+and local types differ at several levels due to `ArrayStride`. It validates the result with
 `spirv-val --target-env vulkan1.1`. The device can run a newer Vulkan version.
 Requests below 1.3 use glslang or return a diagnostic in strict mode.
 Godot skips re-spirv for LLVM modules because its second optimization can drop
@@ -116,7 +119,34 @@ The compiler can inline small scalar math helpers and rotate the filter loop.
 It preserves typed access paths when the filter loads a nested push constant.
 Look for `cached samples` in the pass trace. This optimization works with LTO disabled.
 
-The editor runs `llc -O0 -filetype=obj` with the [LLVM SPIR-V target](https://llvm.org/docs/SPIRVUsage.html).
+The editor emits bitcode for the [LLVM SPIR-V target](https://llvm.org/docs/SPIRVUsage.html)
+and keeps textual IR for diagnostic dumps. Code generation runs in a separate process at
+the equivalent of `llc -O0 -filetype=obj`. A fatal error in this target can terminate that
+process while the editor continues running.
+
+On macOS, the editor build also produces `bin/godot-llvm-shader.macos.editor.<arch>`.
+The editor starts up to eight of these processes on demand and sends them bitcode over
+local sockets. Requests use the next available process and a fresh LLVM context.
+An installation with the C optimizer
+API and both SPIRV-Tools dynamic libraries alongside the tools can also run the optimizer
+and validator in these processes. The build checks their install names with `otool`.
+If they are missing or still contain package placeholders, only LLVM runs in the workers.
+If a worker exits, the editor runs the corresponding command-line tool on the original
+input. Set `GODOT_LLVM_SHADER_WORKER=0` to use only the
+command-line tools, or `GODOT_LLVM_SHADER_WORKER=llc` to reuse processes for LLVM alone.
+Other hosts use the command-line tools.
+
+With `GODOT_LLVM_SHADER_TRACE=1`, each successful startup prints `godot-llvm worker ready`.
+On macOS, `verify_shader_ir.py --optimizations` checks worker startup and compares O2
+SPIR-V binaries and GPU results with the command-line tools. Setting
+`GODOT_LLVM_SHADER_WORKER=0` skips this comparison.
+
+Within one editor process, shader workers can reuse successful results from `llc`, `spirv-opt` and
+`spirv-val`. The cache key includes the tool path, arguments, target version and exact input bytes.
+Validation applies to the final binary for the requested Vulkan environment. A changed binary or
+target needs its own validation. The cache holds up to 4,096 entries with at most 32 KiB of output
+per entry. Restart the editor after replacing a tool in place.
+
 The generated binary can need additional processing before Vulkan validation.
 
 - For GLSL builtins that the LLVM 23 Vulkan target labels with the OpenCL instruction set,
@@ -152,6 +182,12 @@ redundant instructions, hoist loop invariants and eliminate dead vector componen
 and specialization constants. The editor compares descriptor sets, bindings, combined sampler types and array lengths with the linked stage.
 The optimizer uses the intermediate target environment. For SPIR-V 1.6 the editor
 runs `spirv-val --target-env vulkan1.3` on the final binary before handing it to Godot.
+
+After the LLVM passes, the editor checks vertex and fragment functions for exits shared by
+several branches. If at least three branches enter a block and at least two are conditional,
+the editor can run StructurizeCFG on that function before calling `llc`. This handles nested
+selections that SimplifyCFG merged. Look for `shared exit` in the pass trace.
+
 If validation or the binding check fails, the frontend retries once from the original tree. It drops optional
 interprocedural passes or retries with the more conservative control-flow pipeline for loops.
 Other stages can retry with a different control-flow strategy. A failure in `llc` can
@@ -178,7 +214,12 @@ an explicit sample for multisampling. The compiler also supports local 8-bit and
 integers and explicit FP16 vectors and matrices. It keeps ordinary floats at full precision.
 Integer atomics cover add, min, max,
 AND, OR, XOR, exchange and compare-exchange on 32-bit shared and storage buffer values, and on
-volatile `r32ui` 3D images.
+single-sample `r32ui` 2D and 3D images without array layers. A directly bound image can share a
+descriptor across atomic and ordinary accesses. The compiler preserves `coherent` on storage
+images and treats reads and writes as memory operations. It also supports `volatile` on atomic images.
+On devices without the required storage image atomics, FSR 2 can use a `coherent`
+storage buffer for depth reconstruction. The compiler supports direct loads, stores
+and integer atomics on a single runtime array of 32-bit integers in such a buffer.
 
 Floating-point vector `dot` lowers to `OpDot` through `llvm.spv.fdot`. On SPIR-V 1.6
 the explicit GLSL integer dot builtins produce `OpSDot`, `OpUDot`, `OpSUDot` or their
@@ -213,8 +254,12 @@ In normal mode, set `GODOT_LLVM_SHADER_IR=0` to use glslang for the whole run.
 The renderer separates cached shaders by backend, strictness, optimization level, LTO and profile digest.
 
 Set `GODOT_LLVM_OPT_LEVEL` at editor launch. O0 keeps required lowering and control-flow cleanup.
-O1 adds dead code elimination. O2 enables InstCombine and EarlyCSE for compatible layouts. O3 also
-allows optional helper inlining. The SPIR-V target still runs at `llc -O0` because machine optimization
+O1 adds dead code elimination. O2 enables InstCombine and EarlyCSE for compatible layouts.
+At O2 and O3, eligible fragment shaders that use sine and cosine can fully unroll loops of up to
+eight iterations. This lets LLVM evaluate the angles of a fixed sampling pattern at compile time.
+The `loop-unroll` trace indicates that LLVM considered the loop. Check the optimized IR or SPIR-V
+to see which operations remain. O3 also allows optional helper inlining. The SPIR-V target still
+runs at `llc -O0` because machine optimization
 can invalidate structured control flow. Required passes for resource access and early returns run at all levels.
 
 Each linked shader stage already occupies a single LLVM module. At O1 or higher, `GODOT_LLVM_LTO=1` runs

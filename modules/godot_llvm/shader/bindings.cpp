@@ -266,9 +266,10 @@ bool Stage::finalize_bindings(std::vector<uint32_t> &words) {
 			return false;
 		}
 		if (volatile_buffers.count(key)) {
-			for (auto decoration : { spv::Decoration::Volatile, spv::Decoration::Coherent }) {
-				decorations.insert(decorations.end(), { (3u << 16) | unsigned(spv::Op::OpDecorate), id, unsigned(decoration) });
-			}
+			decorations.insert(decorations.end(), { (3u << 16) | unsigned(spv::Op::OpDecorate), id, unsigned(spv::Decoration::Volatile) });
+		}
+		if (volatile_buffers.count(key) || coherent_buffers.count(key)) {
+			decorations.insert(decorations.end(), { (3u << 16) | unsigned(spv::Op::OpDecorate), id, unsigned(spv::Decoration::Coherent) });
 		}
 		expected.erase(found);
 	}

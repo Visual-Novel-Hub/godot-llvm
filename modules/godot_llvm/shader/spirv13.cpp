@@ -90,24 +90,38 @@ bool Stage::lower_spirv13(Words &words) {
 			out.insert(out.end(), count, words[i + 3]);
 			out.insert(out.end(), { words[i], words[i + 1], words[i + 2], splat, words[i + 4], words[i + 5] });
 		} else if (op == Op::OpCopyLogical && n == 4) {
-			// A block array with ArrayStride and its local equivalent have
-			// distinct type IDs. Copy the elements, preserving both layouts.
-			auto dst = arrays.find(words[i + 1]), src = arrays.find(types[words[i + 3]]);
-			if (dst == arrays.end() || src == arrays.end()) {
+			// ArrayStride can give block arrays distinct type IDs at every
+			// dimension. Extract with the source type and reconstruct each
+			// differing array with its destination type, even without DCE.
+			unsigned budget = 4096;
+			auto copy_array = [&](auto &self, unsigned dst, unsigned src, unsigned value, unsigned id, unsigned depth) -> bool {
+				auto to = arrays.find(dst), from = arrays.find(src);
+				if (depth == 0 || to == arrays.end() || from == arrays.end()) {
+					return false;
+				}
+				unsigned count = constants[words[to->second + 3]];
+				if (!count || count > budget || count != constants[words[from->second + 3]]) {
+					return false;
+				}
+				budget -= count;
+				unsigned element = words[from->second + 2], target = words[to->second + 2];
+				unsigned first = out[3];
+				out[3] += count;
+				for (unsigned j = 0; j < count; ++j) {
+					unsigned part = element == target ? first + j : out[3]++;
+					out.insert(out.end(), { (5u << 16) | unsigned(Op::OpCompositeExtract), element, part, value, j });
+					if (element != target && !self(self, target, element, part, first + j, depth - 1)) {
+						return false;
+					}
+				}
+				out.insert(out.end(), { ((3 + count) << 16) | unsigned(Op::OpCompositeConstruct), dst, id });
+				for (unsigned j = 0; j < count; ++j) {
+					out.push_back(first + j);
+				}
+				return true;
+			};
+			if (!copy_array(copy_array, words[i + 1], types[words[i + 3]], words[i + 3], words[i + 2], 32)) {
 				return false;
-			}
-			unsigned count = constants[words[dst->second + 3]];
-			unsigned element = words[dst->second + 2];
-			if (!count || count > 4096 || count != constants[words[src->second + 3]] || element != words[src->second + 2]) {
-				return false;
-			}
-			unsigned first = out[3];
-			for (unsigned j = 0; j < count; ++j) {
-				out.insert(out.end(), { (5u << 16) | unsigned(Op::OpCompositeExtract), element, out[3]++, words[i + 3], j });
-			}
-			out.insert(out.end(), { ((3 + count) << 16) | unsigned(Op::OpCompositeConstruct), words[i + 1], words[i + 2] });
-			for (unsigned j = 0; j < count; ++j) {
-				out.push_back(first + j);
 			}
 		} else if (op == Op::OpTypeImage && n >= 9 && signed_images.count(words[i + 1])) {
 			// Without SignExtend the sampled type must match the signed format.

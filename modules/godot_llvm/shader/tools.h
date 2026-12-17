@@ -1,0 +1,21 @@
+#pragma once
+
+#include "core/io/file_access.h"
+
+#include <string>
+#include <vector>
+
+namespace shader_tools {
+// A single compilation owns the scratch files, even when some steps hit the cache.
+struct Tools {
+	std::string &error;
+	unsigned version;
+	Ref<FileAccess> input, output;
+
+	Tools(std::string &reason, unsigned target) : error(reason), version(target) {}
+	bool run(const String &tool, const List<String> &options, const uint8_t *bytes, size_t size, std::vector<uint32_t> *result = nullptr);
+
+private:
+	bool invoke(const String &tool, const List<String> &options, const uint8_t *bytes, size_t size, std::vector<uint32_t> *result);
+};
+} // namespace shader_tools

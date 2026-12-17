@@ -86,7 +86,7 @@ struct Stage {
 	Value element(TIntermSymbol *symbol, Type elem, Value i);
 	std::vector<TIntermSymbol *> resources;
 	std::map<std::pair<unsigned, unsigned>, unsigned> bindings;
-	std::set<std::pair<unsigned, unsigned>> combined, volatile_buffers;
+	std::set<std::pair<unsigned, unsigned>> combined, volatile_buffers, coherent_buffers;
 	Type sampler_type() { return LLVMTargetExtTypeInContext(ctx, "spirv.Sampler", nullptr, 0, nullptr, 0); }
 	bool sampled_pair(TIntermTyped *node, Value &tex, Value &smp, bool need_sampler);
 	bool keep_resources();
@@ -117,6 +117,7 @@ struct Stage {
 	bool nested_layout = false, uses_gather = false, uses_spec_constant = false, uses_subpass = false;
 	struct Access {
 		bool pointer = false;
+		bool preserve_access = false;
 		Value base;
 		Type type;
 		Args indices;
@@ -131,6 +132,7 @@ struct Stage {
 	void bind_resource_parameters();
 	Args fold_cached_samples();
 	Type image_type(const TType &type, bool atomic = false, bool combined_descriptor = false);
+	static bool uses_image_variable(TIntermTyped *image);
 	Value atomic(TOperator op, Value ptr, Value operand, Value replacement, bool is_signed);
 	Value image_atomic(TIntermAggregate *node);
 	bool uses_image_atomics = false;

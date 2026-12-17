@@ -17,6 +17,44 @@ To bake Vulkan shaders with the [experimental compiler](development.md#compile-s
 enable `shader_baker/enabled` in the Android preset and export with a graphical editor.
 Use a template built with the same patches. The exporter includes `vulkan.compiler`
 in the shader cache so the template can reproduce the editor's group hashes.
+For Forward+, the baker uses the preset's sky reflection settings for the scene,
+volumetric fog and SDFGI shaders. FSR 1 has separate groups for devices with
+and without half-float support. A Vulkan export includes both groups and the
+template selects one at startup. Rebuild the editor and template together when
+upgrading from a build that used one FSR 1 group.
+
+When baking for Vulkan, the editor can read a new material's source without
+compiling the same material for the host. Selecting extra shader groups for the
+target leaves the editor's renderer settings unchanged. The first local draw or validity
+check still compiles its host variants. Canvas materials created by the baker
+upload the latest parameters on their first local draw. To test this with a full editor,
+run `python3 scripts/verify_shader_bake.py /path/to/editor --driver metal`
+or select `--driver vulkan`. The test first initializes editor help in an
+empty headless project so its temporary materials do not affect the results.
+It then exports a small Android ZIP, checks both
+FSR 1 groups and renders the retained material before and after parameter changes.
+It then repeats the export, damages one cached group and checks the repair.
+A corrupt index must trigger a full bake and restore the original output.
+Editing a shader shared by a scene and a material or its include should
+replace just one group in this test.
+The next export should reuse every group, including the edited shader.
+Add `--profile` with an LLVM-enabled editor to verify training, compilation of
+unused variants with the resulting profile, and reuse on the next export.
+
+Keep the project's `.godot/exported` directory between exports to reuse baked
+Vulkan shaders. The editor checks the resource list, compiler settings, built-in
+includes, target versions and the SHA-256 digest of each group. When it sees a
+shader again, it also checks which variants are enabled. The index records
+which files use each group. After a shader edit or cache corruption the editor
+revisits those files and reuses the groups that still match. Changing a
+`.gdshaderinc` file triggers another resource scan. Groups whose expanded
+source remains the same can still be reused. A missing or damaged index
+forces a full bake.
+Run the export with `--verbose` and look for `Shader baker: reused` to see the
+number of groups reused and variants compiled. Profile training and shader
+dumps bypass this reuse. Training still exports the compiler key and both
+FSR 1 groups.
+
 The baker also processes standalone shader resources used by scripts. If a
 script creates a material at runtime, include a saved material with the same
 shader options in the export. For particle materials, match the emission shape,
@@ -27,6 +65,9 @@ arguments. Capture the game's logcat output on its first launch, then run
 `python3 scripts/verify_shader_cache.py game.apk startup.log`. The check compares
 the packaged Vulkan groups with the hashes reported by the running renderer.
 It reports requests for versions absent from the APK separately.
+Pass `--require-complete` to fail on any miss in the recorded workload.
+Use `--glslang` when checking a reference export made with `GODOT_LLVM_SHADER_IR=0`.
+Start with fresh app data on a test device so the user cache cannot hide a missing version.
 
 Check the driver and renderer in the device log after installation.
 Test compute results and storage formats on the device.

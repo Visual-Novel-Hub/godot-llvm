@@ -63,6 +63,38 @@ if env.editor_build:
                                   ("GODOT_LLVM_SPIRV_VAL", '\\"' + Path(validator).resolve().as_posix() + '\\"')])
         include = subprocess.check_output([config, "--includedir"], text=True).strip()
         shader.Prepend(CPPPATH=["#thirdparty/glslang", "#thirdparty/spirv-headers/include/spirv/unified1", include])
+        if env["platform"] == "macos":
+            # A native helper uses the editor's LLVM installation but no Godot objects.
+            worker = env.Clone(LIBS=[], LIBPATH=[], FRAMEWORKS=[])
+            worker.MergeFlags(flags, unique=False)
+            worker.Prepend(CPPPATH=[include])
+            worker.Append(LINKFLAGS=["-Wl,-dead_strip_dylibs"])
+            # Only use libraries installed alongside both CLI tools. A bin-only
+            # distribution still supports the same passes via the executables.
+            tools = Path(optimizer).resolve().parents[1]
+            api = tools / "include/spirv-tools/libspirv.h"
+            libs = [tools / "lib" / f"libSPIRV-Tools{suffix}.dylib" for suffix in ("-opt", "")]
+
+            def usable_dylib(lib):
+                # Unrelocated packages can have valid executables but placeholder
+                # install names. Keep the LLVM helper independent in that case.
+                if not lib.is_file() or not shutil.which("otool"):
+                    return False
+                ids = subprocess.run(["otool", "-D", "-X", str(lib)], capture_output=True, text=True)
+                return ids.returncode == 0 and any(
+                    name == "@rpath/" + lib.name or (Path(name).is_absolute() and Path(name).resolve() == lib.resolve())
+                    for name in ids.stdout.splitlines()
+                )
+
+            if (Path(validator).resolve().parent == tools / "bin" and api.is_file()
+                    and "spvOptimizerRun(" in api.read_text() and all(usable_dylib(lib) for lib in libs)):
+                worker.Prepend(CPPPATH=[str(tools / "include")])
+                worker.Append(LIBS=[worker.File(str(lib)) for lib in libs],
+                              LINKFLAGS=["-Wl,-rpath," + str(tools / "lib")])
+                worker.Append(CPPDEFINES=["GODOT_LLVM_WORKER_SPIRV"])
+                shader.Append(CPPDEFINES=["GODOT_LLVM_WORKER_SPIRV"])
+            binary = worker.add_program("#bin/godot-llvm-shader", ["worker/main.cpp"])[0]
+            shader.Append(CPPDEFINES=[("GODOT_LLVM_WORKER", '\\"' + binary.abspath + '\\"')])
         shader.add_source_files(env.modules_sources, "shader/*.cpp")
 elif generated:
     directory = Path(generated).resolve()

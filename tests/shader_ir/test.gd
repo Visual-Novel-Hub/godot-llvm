@@ -71,10 +71,12 @@ func inspect_stage(label: String, data: PackedByteArray):
 	var gathers := 0
 	var strides := []
 	var opcodes := {}
+	var constants := {}
 	var extended := {}
 	var capabilities := {}
 	var volatile_loads := 0
 	var volatile_binding := false
+	var coherent_bindings := 0
 	var attachment := -1
 	var read_sample := false
 	while pos < words.size():
@@ -94,8 +96,16 @@ func inspect_stage(label: String, data: PackedByteArray):
 			extended[words[pos + 4]] = true
 		if op == 17 and size == 2: # OpCapability
 			capabilities[words[pos + 1]] = true
+		if op == 43 and size == 4: # OpConstant
+			constants[words[pos + 2]] = words[pos + 3]
+		if label in ["mixed_images", "image_atomics", "volatile_atomics", "coherent_depth"] and op in [229, 230, 234, 236, 237, 238, 239, 240, 241, 242]:
+			# Storage image and buffer atomics must reach other workgroups.
+			if size < 5 or constants.get(words[pos + 4]) != 1: # ScopeDevice
+				push_error("Incorrect atomic scope in " + label)
 		if op == 61 and size >= 5 and (words[pos + 4] & 1): # OpLoad Volatile
 			volatile_loads += 1
+		if op == 71 and size == 3 and words[pos + 2] == 23: # OpDecorate Coherent
+			coherent_bindings += 1
 		if op == 71 and size == 3 and words[pos + 2] == 21: # OpDecorate Volatile
 			volatile_binding = true
 		if op == 71 and size == 4 and words[pos + 2] == 43: # InputAttachmentIndex
@@ -129,8 +139,12 @@ func inspect_stage(label: String, data: PackedByteArray):
 				push_error("Missing native image query %d" % op)
 	if label == "branches":
 		print("Logical pair ", opcodes.has(166) and opcodes.has(167))
+	if label == "circular_filter":
+		print("Circular filter loop ", opcodes.has(246)) # OpLoopMerge
 	if label == "volatile_atomics" and words[2] >> 16 == 43 and not volatile_binding:
 		push_error("Lost volatile storage buffer decoration")
+	if label == "coherent_depth" and (coherent_bindings != 1 or volatile_binding or not opcodes.has(239)):
+		push_error("Expected one coherent buffer with OpAtomicUMax")
 	if label == "invocations":
 		if not opcodes.has(5380) or not opcodes.has(4416) or opcodes.has(252):
 			push_error("Missing demotion or termination")
@@ -162,6 +176,12 @@ func inspect_stage(label: String, data: PackedByteArray):
 		for op in [148, 212, 215]: # OpDot, OpFwidthFine, OpFwidthCoarse
 			if not opcodes.has(op):
 				push_error("Missing native fragment opcode %d" % op)
+	if label == "mixed_images":
+		if coherent_bindings < 2:
+			push_error("Missing coherent image decorations")
+		for op in [60, 98, 99, 104, 234, 241]: # Texel pointer, read, write, size, atomic add and OR.
+			if not opcodes.has(op):
+				push_error("Missing mixed image opcode %d" % op)
 	if label in ["atomics", "image_atomics"]:
 		# Exchange, compare-exchange, signed/unsigned min and max, and, xor.
 		var required := [229, 230, 236, 238, 240, 242] if label == "atomics" else [60, 229, 230, 234, 237, 239, 240, 241, 242]
@@ -241,6 +261,65 @@ func render(rd: RenderingDevice):
 				push_error("Wrong discard mask at column %d" % x)
 				break
 	print("Triangle ", pixels.hex_encode().sha256_text())
+
+func check_shared_exits(rd: RenderingDevice):
+	# SimplifyCFG can give the outer and inner conditionals the same exit.
+	# Check all four paths, including both paths that keep the default.
+	var pixels := draw_triangle(rd, """
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
+float shared_exit_curve(float x) { return sin(x) * cos(2.0 * x); }
+void main() {
+    float v = 0.125;
+    if (uv.x >= 0.25) {
+        if (uv.x < 0.5) {
+            v = shared_exit_curve(uv.x);
+        } else if (uv.x >= 0.75) {
+            v = 1.0 - shared_exit_curve(1.0 - uv.x);
+        }
+    }
+    color = vec4(v, 0.0, 0.0, 1.0);
+}
+""", "shared_exits")
+	if pixels.size() != 128 * 64 * 4:
+		push_error("Missing nested branch readback")
+		return
+	for x in range(128):
+		var u := (x + 0.5) / 128.0
+		var expected := 0.125
+		if x >= 32 and x < 64:
+			expected = sin(u) * cos(2.0 * u)
+		elif x >= 96:
+			expected = 1.0 - sin(1.0 - u) * cos(2.0 * (1.0 - u))
+		if absf(float(pixels[x * 4]) - 255.0 * expected) > 1.0:
+			push_error("Incorrect nested branch at column %d" % x)
+			break
+
+func check_circular_filter(rd: RenderingDevice):
+	# A constant angular step can fold during full unrolling. Keep a
+	# separate dynamic angle to check the nonconstant operations as well.
+	var pixels := draw_triangle(rd, """
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
+void main() {
+    float sum = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        float a = float(i) * 0.7853981634;
+        sum += abs(dot(vec2(cos(a), sin(a)), vec2(uv.x, 0.0)));
+    }
+    color = vec4(sum * 0.2, sin(uv.y), cos(uv.y), 1.0);
+}
+""", "circular_filter")
+	if pixels.size() != 128 * 64 * 4:
+		push_error("Missing circular filter readback")
+		return
+	for x in range(128):
+		var expected := 255.0 * (x + 0.5) / 128.0 * 0.2 * (2.0 + 2.0 * sqrt(2.0))
+		if absf(float(pixels[x * 4]) - expected) > 1.0:
+			push_error("Incorrect circular filter sum at column %d" % x)
+			break
 
 func check_cached_samples(rd: RenderingDevice):
 	# A stopped tap keeps its coordinate while the other one continues.
@@ -1204,6 +1283,95 @@ void main() {
 	var counters := single_buffer(rd, source, "volatile_atomics", 2, initial).to_int32_array()
 	if counters != PackedInt32Array([8, 255]):
 		push_error("Unexpected volatile atomic values %s" % [counters])
+	# FSR 2 can use an SSBO for both reconstruction and clearing depth.
+	# Each invocation owns one element and copies its result to a second.
+	source.source_compute = """
+#version 450
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0, std430) coherent buffer Depth { uint data[]; } depth;
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    depth.data[i] = 2u * i;
+    atomicMax(depth.data[i], 3u);
+    depth.data[4u + i] = depth.data[i] + 1u;
+}
+"""
+	var depths := single_buffer(rd, source, "coherent_depth", 8).to_int32_array()
+	if depths != PackedInt32Array([3, 3, 4, 6, 4, 4, 5, 7]):
+		push_error("Unexpected coherent depth values %s" % [depths])
+
+func check_forward_shaders(rd: RenderingDevice):
+	# A counter used both as an atomic and as a regular storage image must
+	# keep a single binding, even alongside a different texel pointer type.
+	var source := RDShaderSource.new()
+	source.source_compute = """
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, r32ui) coherent uniform uimage2D counter;
+layout(set = 0, binding = 1, r32ui) restrict uniform uimage3D grid;
+layout(set = 0, binding = 2, r16f) coherent uniform image2D mip;
+layout(set = 0, binding = 3, r32ui) readonly uniform uimage2D inputs[2];
+void main() {
+    uint old = imageAtomicAdd(counter, ivec2(0), 1u);
+    imageAtomicOr(grid, ivec3(0), old);
+    imageStore(mip, ivec2(0), imageLoad(mip, ivec2(1)));
+    imageStore(counter, imageSize(counter) - 1, imageLoad(inputs[1], ivec2(0)));
+}
+"""
+	var code := rd.shader_compile_spirv_from_source(source, false)
+	if code.compile_error_compute:
+		push_error(code.compile_error_compute)
+	inspect_stage("mixed_images", code.bytecode_compute)
+	# Bypass the RenderingDevice cache and recompile across a binding change.
+	var repeat := rd.shader_compile_spirv_from_source(source, false)
+	if repeat.bytecode_compute != code.bytecode_compute:
+		push_error("A repeated image shader changed SPIR-V")
+	source.source_compute = source.source_compute.replace("binding = 3", "binding = 4")
+	var changed := rd.shader_compile_spirv_from_source(source, false)
+	if changed.compile_error_compute or changed.bytecode_compute == code.bytecode_compute:
+		push_error("A changed image binding must produce different SPIR-V")
+	# Exercise the zero-offset array member, a dynamically indexed local
+	# vector array, and sequencing of side effects in the comma operator.
+	source.source_compute = """
+#version 450
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0, std430) buffer Data { uint items[]; } data;
+struct Samples { uvec2 offsets[4]; uint bias; };
+void main() {
+    Samples table;
+    uvec4 taps[4];
+    uint i = gl_LocalInvocationIndex;
+    for (uint j = 0u; j < 4u; j++) {
+        table.offsets[j] = uvec2(j, j + 2u);
+        taps[j] = uvec4(j * 3u);
+    }
+    uint lane = (table.bias = i + 1u, 3u - i);
+    data.items[i] = taps[i].x + table.offsets[lane].y + table.bias;
+}
+"""
+	var values := single_buffer(rd, source, "local_arrays", 4).to_int32_array()
+	if values != PackedInt32Array([6, 9, 12, 15]):
+		push_error("Unexpected indexed samples %s" % [values])
+
+	# Forward+ scene data copies arrays with more than one ArrayStride
+	# decoration into local values. Keep both indices dynamic and read back
+	# a different vector lane from each copy.
+	source.source_compute = """
+#version 450
+layout(local_size_x = 8) in;
+struct Rows { uvec4 offsets[2][4]; };
+layout(set = 0, binding = 0, std430) buffer Data { Rows table; uint items[8]; } data;
+void main() {
+    Rows local_table = data.table;
+    uint i = gl_LocalInvocationIndex;
+    uint column = i & 3u;
+    data.items[i] = local_table.offsets[1u - (i >> 2u)][3u - column][column];
+}
+"""
+	var indices := PackedInt32Array(range(40))
+	var nested := single_buffer(rd, source, "nested_arrays", 40, indices.to_byte_array()).to_int32_array()
+	if nested.slice(0, 32) != indices.slice(0, 32) or nested.slice(32) != PackedInt32Array([28, 25, 22, 19, 12, 9, 6, 3]):
+		push_error("Unexpected nested array copy %s" % [nested])
 
 func check_image_atomics(rd: RenderingDevice):
 	var source := RDShaderSource.new()
@@ -1327,6 +1495,8 @@ func _initialize():
 	print("GPU driver=", RenderingServer.get_current_rendering_driver_name(),
 			" renderer=", RenderingServer.get_current_rendering_method(), " device=", rd.get_device_name())
 	render(rd)
+	check_shared_exits(rd)
+	check_circular_filter(rd)
 	check_cached_samples(rd)
 	dispatch(rd)
 	check_native_ops(rd)
@@ -1347,6 +1517,7 @@ func _initialize():
 	check_int16(rd)
 	check_atomics(rd)
 	check_image_atomics(rd)
+	check_forward_shaders(rd)
 	sampling(rd)
 	rd.free()
 	var material := ShaderMaterial.new()

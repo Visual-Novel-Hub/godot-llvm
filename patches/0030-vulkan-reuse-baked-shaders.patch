@@ -1,0 +1,420 @@
+diff --git a/editor/export/editor_export_plugin.h b/editor/export/editor_export_plugin.h
+--- a/editor/export/editor_export_plugin.h
++++ b/editor/export/editor_export_plugin.h
+@@ -103,6 +103,11 @@
+ 	virtual Error _get_export_begin_error() const { return OK; }
+ 	virtual Error _export_paths(const HashSet<String> &p_features, bool p_debug, HashSet<String> &r_paths) { return OK; }
+ 	void set_export_base_path(const String &p_export_base_path);
++	// Root file being customized, also set when walking built-in resources.
++	String customization_source;
++	// Ask for specific files to be revisited or return false for a full
++	// resource walk if this plugin has lost its cache index.
++	virtual bool _prepare_resource_cache(const HashSet<String> &p_paths, HashSet<String> &r_revisit) { return true; }
+ 	const String &get_export_base_path() const;
+ 	void set_export_preset(const Ref<EditorExportPreset> &p_preset);
+ 	Ref<EditorExportPreset> get_export_preset() const;
+diff --git a/editor/export/editor_export_platform.cpp b/editor/export/editor_export_platform.cpp
+--- a/editor/export/editor_export_platform.cpp
++++ b/editor/export/editor_export_platform.cpp
+@@ -1059,6 +1059,9 @@
+ 	}
+ 
+ 	fec.source_md5 = md5;
++	for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
++		plugin->customization_source = p_path;
++	}
+ 
+ 	// Check if it should convert
+ 
+@@ -1488,6 +1491,16 @@
+ 	for (int i = 0; i < export_plugins.size(); i++) {
+ 		export_plugins.write[i]->set_export_base_path(export_base_path);
+ 	}
++	HashSet<String> revisit;
++	for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
++		plugin->customization_source.clear();
++		if (!plugin->_prepare_resource_cache(paths, revisit)) {
++			export_cache.clear();
++		}
++	}
++	for (const String &path : revisit) {
++		export_cache.erase(path);
++	}
+ 
+ 	EditorExportPlatform::SaveFileInfo save_info;
+ 	save_info.file_count = paths.size();
+@@ -1722,6 +1735,7 @@
+ 					f->store_line(l);
+ 				}
+ 			}
++			f->close(); // Plugins can now bind cached outputs to this resource list.
+ 		} else {
+ 			ERR_PRINT("Error opening export file cache: " + fcache);
+ 		}
+diff --git a/editor/export/shader_baker/shader_baker_export_plugin.h b/editor/export/shader_baker/shader_baker_export_plugin.h
+--- a/editor/export/shader_baker/shader_baker_export_plugin.h
++++ b/editor/export/shader_baker/shader_baker_export_plugin.h
+@@ -148,6 +148,7 @@
+ 	struct ShaderGroupItem {
+ 		String cache_path;
+ 		LocalVector<int> variants;
++		String enabled_variants;
+ 		LocalVector<WorkerThreadPool::TaskID> variant_tasks;
+ 		// Shipped in the lazily loaded extras rather than with the startup shaders.
+ 		bool extras = false;
+@@ -179,6 +180,21 @@
+ 	RenderingShaderContainerFormat *shader_container_format = nullptr;
+ 	String shader_container_driver;
+ 	HashMap<String, CharString> vulkan_defines;
++	struct CachedGroup {
++		String enabled_variants;
++		String digest;
++		PackedByteArray bytes;
++	};
++	HashMap<String, CachedGroup> vulkan_groups;
++	String vulkan_cache_key;
++	HashMap<String, HashSet<String>> vulkan_sources;
++	HashMap<String, String> vulkan_source_hashes;
++	String vulkan_include_digest;
++	void _bake_embedded_shaders();
++	String _source_digest(const String &p_path);
++	bool _read_vulkan_groups(const HashSet<String> &p_paths, HashSet<String> &r_revisit, bool &r_revisit_all);
++	void _write_vulkan_groups(bool p_complete);
++	virtual bool _prepare_resource_cache(const HashSet<String> &p_paths, HashSet<String> &r_revisit) override;
+ 	Vector<Ref<ShaderBakerExportPluginPlatform>> platforms;
+ 	// The one matched by _initialize_container_format(); kept so the bake can ask
+ 	// it for the target's capability answers (see get_target_feature_overrides()).
+diff --git a/editor/export/shader_baker/shader_baker_export_plugin.cpp b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+--- a/editor/export/shader_baker/shader_baker_export_plugin.cpp
++++ b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include "core/config/engine.h"
+ #include "core/config/project_settings.h"
++#include "core/crypto/crypto_core.h"
+ #include "core/io/dir_access.h"
+ #include "core/io/file_access_compressed.h"
+ #include "core/os/os.h"
+@@ -44,7 +45,6 @@
+ #endif
+ #ifdef WEBGPU_SHADER_BAKER_ENABLED
+ #include "drivers/webgpu/wgsl_bake_subprocess.h"
+-#include "servers/rendering/shader_include_db.h"
+ #endif
+ #include "scene/3d/label_3d.h"
+ #include "scene/3d/mesh_instance_3d.h"
+@@ -61,6 +61,7 @@
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/rendering_shader_container.h"
++#include "servers/rendering/shader_include_db.h"
+ 
+ // Ensure that AlphaCut is the same between the two classes so we can share the code to detect transparency.
+ static_assert(ENUM_MEMBERS_EQUAL(SpriteBase3D::ALPHA_CUT_DISABLED, Label3D::ALPHA_CUT_DISABLED));
+@@ -170,11 +171,39 @@
+ 		add_defines("VolumetricFogProcessShaderRD", RendererRD::Fog::process_shader_defines(RendererRD::LightStorage::get_singleton()->get_max_directional_lights(), layers, octmap));
+ 		add_defines("SdfgiIntegrateShaderRD", RendererRD::GI::sdfgi_integrate_defines(octmap));
+ 	}
++	bool reusable = shader_container_driver == "vulkan" && !batch_stage_baking;
+ #ifdef MODULE_GLSLANG_ENABLED
+ 	String compiler_key;
+-	glslang_shader_cache_key(compiler_key);
++	reusable &= glslang_shader_cache_key(compiler_key);
+ 	to_hash.append(compiler_key);
+ #endif
++	vulkan_cache_key.clear();
++	vulkan_groups.clear();
++	vulkan_sources.clear();
++	vulkan_source_hashes.clear();
++	if (shader_container_driver == "vulkan" && !batch_stage_baking) {
++		// The ShaderRD path already includes templates, custom code, variant
++		// defines and dynamic buffers. Includes are expanded after that hash.
++		if (reusable && OS::get_singleton()->get_environment("GODOT_DUMP_SPIRV").is_empty() &&
++				OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_DUMP").is_empty()) {
++			StringBuilder dependencies;
++			dependencies.append(to_hash.as_string());
++			dependencies.append("[VulkanGroupCache3]");
++			dependencies.append(itos(shader_container_format->get_shader_language_version()));
++			for (int i = 0; i < RD::SHADER_STAGE_MAX; i++) {
++				dependencies.append("/" + itos(shader_container_format->get_shader_spirv_version(RD::ShaderStage(i))));
++			}
++			PackedStringArray includes = ShaderIncludeDB::list_built_in_include_files();
++			includes.sort();
++			for (const String &path : includes) {
++				dependencies.append(path.sha256_text());
++				dependencies.append(ShaderIncludeDB::get_built_in_include_file(path).sha256_text());
++			}
++			vulkan_cache_key = dependencies.as_string().sha256_text();
++		} else {
++			to_hash.append("[VulkanUncached]");
++		}
++	}
+ #ifdef WEBGPU_SHADER_BAKER_ENABLED
+ 	if (shader_container_driver == "webgpu") {
+ 		to_hash.append("[WebGPU]");
+@@ -234,7 +263,153 @@
+ 	customization_configuration_hash = hash_murmur3_one_64(unmet_group_requirements, customization_configuration_hash);
+ 	customization_configuration_hash = hash_murmur3_one_64(deferred_group_requirements, customization_configuration_hash);
+ 
+-	// Included all shaders created by renderers and effects.
++	if (vulkan_cache_key.is_empty()) {
++		_bake_embedded_shaders();
++	}
++	return true;
++}
++
++static String _baked_group_digest(const PackedByteArray &p_bytes) {
++	uint8_t digest[32];
++	if (p_bytes.is_empty() || CryptoCore::sha256(p_bytes.ptr(), p_bytes.size(), digest) != OK) {
++		return String();
++	}
++	return String::hex_encode_buffer(digest, 32);
++}
++
++String ShaderBakerExportPlugin::_source_digest(const String &p_path) {
++	const String *digest = vulkan_source_hashes.getptr(p_path);
++	if (digest) {
++		return *digest;
++	}
++	const String current = FileAccess::get_sha256(p_path);
++	vulkan_source_hashes.insert(p_path, current);
++	return current;
++}
++
++bool ShaderBakerExportPlugin::_read_vulkan_groups(const HashSet<String> &p_paths, HashSet<String> &r_revisit, bool &r_revisit_all) {
++	Ref<FileAccess> index = FileAccess::open(shader_cache_export_path.path_join("groups.sha256"), FileAccess::READ);
++	if (index.is_null()) {
++		return false;
++	}
++	const String contents = index->get_as_text();
++	if (contents.length() <= 65 || contents[64] != '\n') {
++		return false;
++	}
++	const String signature = contents.left(64);
++	const String body = contents.substr(65);
++	const String resources = FileAccess::get_sha256(get_export_base_path().path_join("file_cache"));
++	if (resources.is_empty() || body.length() <= 65 || body[64] != '\n' ||
++			signature != (vulkan_cache_key + resources + body).sha256_text()) {
++		return false;
++	}
++
++	// A scene, material and standalone shader can all refer to one group.
++	// If any of them changed, revisit its users to find out which version
++	// each still needs. Only compile a newly requested or damaged group.
++	r_revisit_all = body.left(64) != vulkan_include_digest;
++	for (const String &line : body.substr(65).split("\n", false)) {
++		const PackedStringArray fields = line.split("::");
++		if (fields.size() != 4 || !fields[0].ends_with(".vulkan.cache") || fields[0].is_absolute_path() ||
++				fields[0].contains("..") || fields[0].contains(":") || fields[2].length() != 64) {
++			return false;
++		}
++		Ref<FileAccess> file = FileAccess::open(shader_cache_export_path.path_join(fields[0]), FileAccess::READ);
++		PackedByteArray bytes;
++		if (file.is_valid()) {
++			bytes = file->get_buffer(file->get_length());
++		}
++		bool revisit = fields[2] != _baked_group_digest(bytes);
++		if (!revisit) {
++			vulkan_groups.insert(fields[0], { fields[1], fields[2], bytes });
++		}
++
++		HashSet<String> sources;
++		for (const String &item : fields[3].split(",", false)) {
++			if (item.length() <= 64) {
++				return false;
++			}
++			const String source = item.substr(64).uri_decode();
++			sources.insert(source);
++			if (!p_paths.has(source) || item.left(64) != _source_digest(source)) {
++				revisit = true;
++			}
++		}
++		if (revisit) {
++			for (const String &source : sources) {
++				r_revisit.insert(source);
++			}
++		} else if (!sources.is_empty()) {
++			vulkan_sources.insert(fields[0], sources);
++		}
++	}
++	return true;
++}
++
++void ShaderBakerExportPlugin::_write_vulkan_groups(bool p_complete) {
++	Ref<FileAccess> index = FileAccess::open(shader_cache_export_path.path_join("groups.sha256"), FileAccess::WRITE);
++	if (index.is_null() || !p_complete) {
++		return; // A cancelled or incomplete export must force a fresh walk.
++	}
++	const String resources = FileAccess::get_sha256(get_export_base_path().path_join("file_cache"));
++	if (resources.is_empty()) {
++		return;
++	}
++	StringBuilder rows;
++	rows.append(vulkan_include_digest + "\n");
++	for (const KeyValue<String, CachedGroup> &entry : vulkan_groups) {
++		PackedStringArray sources;
++		if (const HashSet<String> *paths = vulkan_sources.getptr(entry.key)) {
++			for (const String &path : *paths) {
++				const String digest = _source_digest(path);
++				if (digest.is_empty()) {
++					return;
++				}
++				sources.push_back(digest + path.uri_encode());
++			}
++			sources.sort();
++		} else if (!shader_paths_processed.has(entry.key)) {
++			continue;
++		}
++		rows.append(entry.key + "::" + entry.value.enabled_variants + "::" + entry.value.digest + "::" + String(",").join(sources) + "\n");
++	}
++	const String body = rows.as_string();
++	index->store_line((vulkan_cache_key + resources + body).sha256_text());
++	index->store_string(body);
++}
++
++bool ShaderBakerExportPlugin::_prepare_resource_cache(const HashSet<String> &p_paths, HashSet<String> &r_revisit) {
++	if (vulkan_cache_key.is_empty()) {
++		// Training and shader dumps need to see the actual stage sources.
++		return shader_container_driver != "vulkan" || batch_stage_baking;
++	}
++	RD::ShaderBakeFeatureOverrideScope override_scope;
++	// Godot shader includes can change without touching the parent shader.
++	PackedStringArray includes;
++	for (const String &path : p_paths) {
++		if (path.has_extension("gdshaderinc")) {
++			includes.push_back(path.sha256_text() + _source_digest(path));
++		}
++	}
++	includes.sort();
++	vulkan_include_digest = String().join(includes).sha256_text();
++	// Project includes are expanded into the custom shader code before
++	// hashing. Revisit resources on an include edit, keeping validated
++	// groups whose expanded shader still has the same cache path.
++	bool revisit_all = false;
++	const bool complete = _initialize_cache_directory() && _read_vulkan_groups(p_paths, r_revisit, revisit_all);
++	if (!complete) {
++		vulkan_groups.clear();
++	}
++	if (!complete || revisit_all) {
++		vulkan_sources.clear();
++	}
++	_bake_embedded_shaders();
++	return complete && !revisit_all;
++}
++
++void ShaderBakerExportPlugin::_bake_embedded_shaders() {
++	// Include all shaders created by renderers and effects.
+ 	ShaderRD::shaders_embedded_set_lock();
+ 	const ShaderRD::ShaderVersionPairSet &pair_set = ShaderRD::shaders_embedded_set_get();
+ 	for (Pair<ShaderRD *, RID> pair : pair_set) {
+@@ -307,8 +482,6 @@
+ 			}
+ 		}
+ 	}
+-
+-	return true;
+ }
+ 
+ bool ShaderBakerExportPlugin::_begin_customize_scenes(const Ref<EditorExportPlatform> &p_platform, const Vector<String> &p_features) {
+@@ -338,7 +511,7 @@
+ 	}
+ 
+ 	// Run a progress bar that waits for all shader baking tasks to finish.
+-	{
++	if (tasks_total > 0) {
+ 		bool progress_active = true;
+ 		EditorProgress editor_progress("baking_shaders", TTR("Baking shaders"), tasks_total);
+ 		editor_progress.step("Baking...", 0);
+@@ -408,6 +581,7 @@
+ 		}
+ 	}
+ #endif
++	bool complete = !tasks_cancelled;
+ 	for (const ShaderGroupItem &group_item : shader_group_items) {
+ 		if (!tasks_cancelled) {
+ 			WorkResult work_result;
+@@ -425,13 +599,41 @@
+ 			}
+ 
+ 			Ref<FileAccess> cache_file_access = FileAccess::open(cache_file_path, FileAccess::WRITE);
+-			if (cache_file_access.is_valid()) {
+-				cache_file_access->store_buffer(cache_file_bytes);
+-			}
+-		}
+-	}
+-
+-	if (!tasks_cancelled) {
++			const bool saved = cache_file_access.is_valid() && cache_file_access->store_buffer(cache_file_bytes);
++			if (!vulkan_cache_key.is_empty()) {
++				for (uint32_t i = 0; i < group_item.variants.size(); i++) {
++					if (group_item.enabled_variants[i] == '1' && work_result.variant_data[group_item.variants[i]].is_empty()) {
++						complete = false;
++					}
++				}
++				const String digest = _baked_group_digest(cache_file_bytes);
++				complete = complete && saved && !digest.is_empty();
++				vulkan_groups.insert(group_item.cache_path, { group_item.enabled_variants, digest, PackedByteArray() });
++			}
++		}
++	}
++
++	if (!vulkan_cache_key.is_empty()) {
++		int reused = 0;
++		if (!tasks_cancelled) {
++			for (const KeyValue<String, CachedGroup> &entry : vulkan_groups) {
++				if (entry.value.bytes.is_empty() || (!vulkan_sources.has(entry.key) && !shader_paths_processed.has(entry.key))) {
++					continue;
++				}
++				const String group = entry.key.get_slice("/", 1);
++				if (!pruned_group_dirs.has(group)) {
++					const ProfileBucket *bucket = group_dir_profile_buckets.getptr(group);
++					ship_file(shader_cache_user_dir.path_join(entry.key), entry.value.bytes, deferred_group_dirs.has(group), bucket ? *bucket : PROFILE_BUCKET_SHARED);
++					reused++;
++				}
++			}
++			print_verbose(vformat("Shader baker: reused %d Vulkan groups, compiled %d variants.", reused, tasks_total));
++		}
++		_write_vulkan_groups(complete);
++		vulkan_groups.clear();
++		vulkan_sources.clear();
++		vulkan_source_hashes.clear();
++	} else if (!tasks_cancelled) {
+ 		String file_cache_path = shader_cache_export_path.path_join("file_cache");
+ 		Ref<FileAccess> cache_list_access = FileAccess::open(file_cache_path, FileAccess::READ_WRITE);
+ 		if (cache_list_access.is_null()) {
+@@ -944,13 +1146,14 @@
+ 		}
+ 
+ 		String cache_path = p_shader->version_get_cache_file_relative_path(p_version, i, shader_container_driver, &target);
++		if (!vulkan_cache_key.is_empty() && !customization_source.is_empty()) {
++			vulkan_sources[cache_path].insert(customization_source);
++		}
+ 		if (shader_paths_processed.has(cache_path)) {
+ 			continue;
+ 		}
+ 
+ 		shader_paths_processed.insert(cache_path);
+-		groups_to_compile.insert(i);
+-
+ 		const uint32_t group_reqs = p_shader->get_group_bake_requirements(i);
+ 		ProfileBucket bucket = PROFILE_BUCKET_SHARED;
+ 		if (group_reqs & ShaderRD::GROUP_BAKE_REQUIRES_COMPACT_BINDING_PROFILE) {
+@@ -970,6 +1173,18 @@
+ 		}
+ 		group_items[i].cache_path = cache_path;
+ 		group_items[i].variants = p_shader->get_group_to_variants(i);
++		if (!vulkan_cache_key.is_empty()) {
++			StringBuilder enabled;
++			for (int variant : group_items[i].variants) {
++				enabled.append(p_shader->is_variant_enabled(variant) ? "1" : "0");
++			}
++			group_items[i].enabled_variants = enabled.as_string();
++			const CachedGroup *cached = vulkan_groups.getptr(cache_path);
++			if (cached && cached->enabled_variants == group_items[i].enabled_variants) {
++				continue;
++			}
++		}
++		groups_to_compile.insert(i);
+ 
+ 		{
+ 			MutexLock lock(shader_work_results_mutex);

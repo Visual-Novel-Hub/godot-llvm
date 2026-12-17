@@ -1,0 +1,25 @@
+config_version=5
+
+[application]
+config/name="Shader baking regression"
+run/main_scene="res://bench.tscn"
+
+[display]
+window/size/viewport_width=128
+window/size/viewport_height=64
+
+[editor_plugins]
+enabled=PackedStringArray("res://addons/draw/plugin.cfg")
+
+[godot_llvm]
+export/enabled=false
+
+[physics]
+2d/physics_engine="Dummy"
+3d/physics_engine="Dummy"
+
+[rendering]
+renderer/rendering_method="forward_plus"
+renderer/rendering_method.mobile="forward_plus"
+rendering_device/pipeline_cache/enable=false
+textures/vram_compression/import_etc2_astc=true

@@ -156,21 +156,22 @@ const Stage::Layout *Stage::storage_layout(TIntermSymbol *symbol) {
 	}
 	auto &q = symbol->getQualifier();
 	if (q.storage != EvqBuffer || (q.layoutPacking != ElpStd430 && q.layoutPacking != ElpStd140) || symbol->getBasicType() != EbtBlock ||
-			symbol->getType().getStruct()->size() != 1 || (!q.volatil && q.coherent)) {
+			symbol->getType().getStruct()->size() != 1) {
 		return nullptr;
 	}
 	auto &array = *symbol->getType().getStruct()->front().type;
 	auto &member = array.getQualifier();
-	if (!array.isUnsizedArray() ||
-			(!q.volatil && (member.volatil || member.coherent)) || (member.hasOffset() && member.layoutOffset != 0)) {
+	if (!array.isUnsizedArray() || (!q.volatil && member.volatil) ||
+			(!q.volatil && !q.coherent && member.coherent) || (member.hasOffset() && member.layoutOffset != 0)) {
 		return nullptr;
 	}
 	TType item(array, 0);
-	if (q.volatil) {
+	if (q.volatil || q.coherent) {
 		if (type(item) != i32) {
 			return nullptr;
 		}
-		volatile_buffers.emplace(q.hasSet() ? unsigned(q.layoutSet) : 0, unsigned(q.layoutBinding));
+		auto &qualified = q.volatil ? volatile_buffers : coherent_buffers;
+		qualified.emplace(q.hasSet() ? unsigned(q.layoutSet) : 0, unsigned(q.layoutBinding));
 	}
 	int size, stride;
 	TIntermediate::getMemberAlignment(array, size, stride, q.layoutPacking, false);
@@ -204,14 +205,19 @@ Value Stage::indexed_access(TIntermBinary *node, TIntermTyped *rhs, bool pointer
 	if ((rhs || pointer) && (q.storage != EvqBuffer || q.readonly)) {
 		return nullptr;
 	}
-	// Volumetric fog uses atomic operations on volatile runtime arrays
-	// when the Vulkan device lacks storage image atomics.
+	// Without storage image atomics, volumetric fog uses volatile counters
+	// and FSR 2 uses coherent depth buffers for atomic max and plain stores.
 	if (q.volatil || q.coherent) {
-		if (!atomic_volatile || !q.volatil || access.path.size() != 2 || symbol->getType().getStruct()->size() != 1 ||
+		if ((pointer && !atomic_volatile) || q.storage != EvqBuffer || access.path.size() != 2 || symbol->getType().getStruct()->size() != 1 ||
 				!access.path.back()->getType().isUnsizedArray() || type(node->getType()) != i32) {
 			return reject("buffer memory qualifier");
 		}
-		*atomic_volatile = true;
+		if (atomic_volatile) {
+			*atomic_volatile = q.volatil;
+		}
+		// LLVM cannot see the final descriptor decorations. Keep the
+		// individual memory operations until SPIR-V emission.
+		access.preserve_access = true;
 	}
 	// A fixed header followed by a runtime array needs the whole block as
 	// the base pointer. Only a sole runtime array can use element indexing.
@@ -260,11 +266,11 @@ Value Stage::transfer(const Layout &info, Access &access, size_t depth, Value sr
 	// GEPs can fold away and lose a level of SPIR-V OpAccessChain indexing.
 	auto exchange = [&](Type type, Value value) {
 		auto ptr = access.indices.size() == 1 ? access.base : LLVMBuildGEP2(b, access.type, access.base, access.indices.data(), access.indices.size(), "");
-		if (value) {
-			LLVMBuildStore(b, value, ptr);
-			return value;
+		auto inst = value ? LLVMBuildStore(b, value, ptr) : LLVMBuildLoad2(b, type, ptr, "");
+		if (access.preserve_access) {
+			LLVMSetVolatile(inst, true);
 		}
-		return LLVMBuildLoad2(b, type, ptr, "");
+		return value ? value : inst;
 	};
 	auto logical = info.logical;
 	if (!depth && !logical) {

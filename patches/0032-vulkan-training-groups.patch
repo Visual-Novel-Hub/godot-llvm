@@ -1,0 +1,34 @@
+diff --git a/servers/rendering/renderer_rd/shader_rd.cpp b/servers/rendering/renderer_rd/shader_rd.cpp
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -1230,12 +1230,14 @@
+ 
+ String ShaderRD::get_group_cache_dir_name(int p_group, const BakeTarget *p_target) const {
+ 	ERR_FAIL_INDEX_V(p_group, (int)group_sha256.size(), String());
+-	if (p_target && !p_target->defines.is_empty()) {
++	// Profile generation bypasses the host disk cache. A target export
++	// still needs the full group path to keep precision variants distinct.
++	if (p_target && (!p_target->defines.is_empty() || group_sha256[p_group].is_empty())) {
+ 		String compiler_key;
+ #ifdef MODULE_GLSLANG_ENABLED
+ 		glslang_shader_cache_key(compiler_key);
+ #endif
+-		return _group_hash(p_group, p_target->defines, compiler_key);
++		return _group_hash(p_group, p_target->defines.is_empty() ? general_defines : p_target->defines, compiler_key);
+ 	}
+ 	return group_sha256[p_group];
+ }
+diff --git a/editor/export/shader_baker/shader_baker_export_plugin.cpp b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+--- a/editor/export/shader_baker/shader_baker_export_plugin.cpp
++++ b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+@@ -582,7 +582,9 @@
+ 	// Ship its exact key, including optimization and profile settings.
+ 	if (!tasks_cancelled) {
+ 		String compiler_key;
+-		if (glslang_shader_cache_key(compiler_key) && !compiler_key.is_empty()) {
++		// The return value permits reuse. A training export still has a key.
++		glslang_shader_cache_key(compiler_key);
++		if (!compiler_key.is_empty()) {
+ 			add_file(shader_cache_user_dir.path_join(shader_container_driver + ".compiler"), compiler_key.to_utf8_buffer(), false);
+ 		}
+ 	}

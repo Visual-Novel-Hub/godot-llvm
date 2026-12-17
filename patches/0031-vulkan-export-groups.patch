@@ -1,0 +1,101 @@
+diff --git a/servers/rendering/renderer_rd/shader_rd.h b/servers/rendering/renderer_rd/shader_rd.h
+--- a/servers/rendering/renderer_rd/shader_rd.h
++++ b/servers/rendering/renderer_rd/shader_rd.h
+@@ -45,10 +45,21 @@
+ class ShaderRD {
+ #ifdef TOOLS_ENABLED
+ 	inline static thread_local bool defer_compilation = false;
++	inline static thread_local HashSet<Pair<const ShaderRD *, int>> *bake_groups = nullptr;
+ #endif
+ 
+ public:
+ #ifdef TOOLS_ENABLED
++	// Record the groups requested by the renderer's feature selection
++	// without enabling them for all live versions on the editor's device.
++	class BakeGroupScope {
++		HashSet<Pair<const ShaderRD *, int>> *previous = bake_groups;
++
++	public:
++		explicit BakeGroupScope(HashSet<Pair<const ShaderRD *, int>> &r_groups) { bake_groups = &r_groups; }
++		~BakeGroupScope() { bake_groups = previous; }
++	};
++
+ 	// Only affect material loads on the current export thread.
+ 	class DeferCompilationScope {
+ 		const bool previous = defer_compilation;
+diff --git a/servers/rendering/renderer_rd/shader_rd.cpp b/servers/rendering/renderer_rd/shader_rd.cpp
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -1172,6 +1172,12 @@
+ void ShaderRD::enable_group(int p_group) {
+ 	ERR_FAIL_INDEX(p_group, group_enabled.size());
+ 
++#ifdef TOOLS_ENABLED
++	if (bake_groups) {
++		bake_groups->insert({ this, p_group });
++		return;
++	}
++#endif
+ 	if (group_enabled[p_group]) {
+ 		// Group already enabled, do nothing.
+ 		return;
+@@ -1194,6 +1200,13 @@
+ }
+ 
+ bool ShaderRD::is_group_enabled(int p_group) const {
++#ifdef TOOLS_ENABLED
++	// Mobile derives multiview groups from the FP16/FP32 groups selected
++	// earlier in the same enable_features() call.
++	if (bake_groups && bake_groups->has({ this, p_group })) {
++		return true;
++	}
++#endif
+ 	return group_enabled[p_group];
+ }
+ 
+diff --git a/editor/export/shader_baker/shader_baker_export_plugin.h b/editor/export/shader_baker/shader_baker_export_plugin.h
+--- a/editor/export/shader_baker/shader_baker_export_plugin.h
++++ b/editor/export/shader_baker/shader_baker_export_plugin.h
+@@ -34,6 +34,7 @@
+ #include "core/object/worker_thread_pool.h"
+ #include "core/os/condition_variable.h"
+ #include "core/templates/hash_set.h"
++#include "core/templates/pair.h"
+ #include "core/templates/rb_set.h"
+ #include "editor/export/editor_export_plugin.h"
+ #include "servers/rendering/rendering_device_commons.h"
+@@ -180,6 +181,7 @@
+ 	RenderingShaderContainerFormat *shader_container_format = nullptr;
+ 	String shader_container_driver;
+ 	HashMap<String, CharString> vulkan_defines;
++	HashSet<Pair<const ShaderRD *, int>> vulkan_bake_groups;
+ 	struct CachedGroup {
+ 		String enabled_variants;
+ 		String digest;
+diff --git a/editor/export/shader_baker/shader_baker_export_plugin.cpp b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+--- a/editor/export/shader_baker/shader_baker_export_plugin.cpp
++++ b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+@@ -230,7 +230,13 @@
+ 	renderer_features.set_flag(RenderingShaderLibrary::FEATURE_FP16_BIT);
+ 	renderer_features.set_flag(RenderingShaderLibrary::FEATURE_FP32_BIT);
+ 
+-	RendererSceneRenderRD::get_singleton()->enable_features(renderer_features);
++	vulkan_bake_groups.clear();
++	if (shader_container_driver == "vulkan") {
++		ShaderRD::BakeGroupScope groups(vulkan_bake_groups);
++		RendererSceneRenderRD::get_singleton()->enable_features(renderer_features);
++	} else {
++		RendererSceneRenderRD::get_singleton()->enable_features(renderer_features);
++	}
+ 
+ 	// Answer capability queries as the export target's device would, for the rest
+ 	// of the bake. Engine code builds its GLSL defines and picks its shader groups
+@@ -1131,7 +1137,7 @@
+ 
+ 	RBSet<uint32_t> groups_to_compile;
+ 	for (int64_t i = 0; i < group_count; i++) {
+-		if (!bake_all_groups && !p_shader->is_group_enabled(i)) {
++		if (!bake_all_groups && !p_shader->is_group_enabled(i) && !vulkan_bake_groups.has({ p_shader, int(i) })) {
+ 			continue;
+ 		}
+ 

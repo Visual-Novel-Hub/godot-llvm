@@ -437,6 +437,10 @@ Value Stage::aggregate(TIntermAggregate *node) {
 	}
 	auto op = node->getOp();
 	Type t = type(node->getType());
+	if (op == EOpComma && !args.empty()) {
+		// Operands have already been evaluated in source order.
+		return args.back();
+	}
 	if (op > EOpConstructGuardStart && op < EOpConstructGuardEnd) {
 		return construct(node->getType(), args);
 	}
@@ -621,6 +625,10 @@ Value Stage::expression(TIntermTyped *node) {
 			return reject("whole descriptor array");
 		}
 		if (s->getBasicType() == EbtSampler) {
+			if (uses_image_variable(s)) {
+				auto var = descriptor(s);
+				return var ? LLVMBuildLoad2(b, t, var, "") : nullptr;
+			}
 			return handle(s, t);
 		}
 		Value ptr = address(s);
