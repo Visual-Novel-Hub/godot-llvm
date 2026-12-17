@@ -52,7 +52,12 @@ flowchart TD
     E --> G
 ```
 
-The compiler builds candidate bodies as events arrive. Rust holds a context per script and a stack of temporary LLVM modules. The diagram shows the selection result.
+Rust keeps a context for each script and a stack of temporary LLVM modules.
+The typed generator processes events as they arrive.
+For release targets with inline frame operations, Rust also records the events for each frame.
+[Type inference](inference.md#compiler-architecture) uses these events to analyze branches, loops and calls across scripts.
+The frame generator uses the results to select numeric operations and guards.
+
 The [typed generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/function.rs) handles numbers, booleans, enums, vectors and [math structures](math.md#colors-vectors-and-transforms).
 For each script, Rust interns type descriptors with the Godot type kind, built-in tag, native class, script identity and container element types. Arguments, results, local variables, temporary slots and instance field references carry these declarations. Class identity lets the compiler distinguish a typed receiver from a dynamic argument even when both have a zero built-in tag.
 

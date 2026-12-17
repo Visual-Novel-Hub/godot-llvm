@@ -3,6 +3,8 @@
 The compiler can keep intermediate results in registers. Static single assignment (SSA) gives each result a distinct name.
 LLVM can then combine operations across an expression or a loop.
 
+[Type inference](inference.md) can select numeric operations for dynamic operands. A guard checks the actual type before the operation.
+
 ## Math in LLVM SSA
 
 The [shared code generator](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/math.rs) takes unboxed values and emits LLVM IR. It handles fully typed functions and individual expressions in functions with a Godot frame. In this example, `dt` can be a dynamic argument.

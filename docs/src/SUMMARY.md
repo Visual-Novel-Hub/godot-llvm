@@ -26,6 +26,7 @@
 
 - [Architecture](architecture.md)
 - [GDScript support](gdscript.md)
+- [Type inference](inference.md)
 - [Numeric operations](math.md)
 - [Calls and collections](runtime.md)
 - [Frames and the ABI](frames.md)
