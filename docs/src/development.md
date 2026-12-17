@@ -102,6 +102,10 @@ Set `GODOT_LLVM_OPT_LEVEL` at editor launch. Higher levels include the preceding
 | O2 (default) | Share expressions and addresses, fold constant channels, hoist invariant arithmetic, tile small loops, simplify SPIR-V and remove dead code. |
 | O3 | Also inline shader helpers and remove dead functions. |
 
+Fragment shaders can use `texture(sampler, uv, bias)`. The compiler preserves
+the bias as a SPIR-V image operand. It places each `OpSampledImage` in the
+same block as its use, including when a conditional computes the coordinates.
+
 The MLIR backend passes eligible input parameters and local values directly in
 static single assignment (SSA) form. A local swizzle assignment builds a new
 vector. Writes to shared memory and storage buffers update only the selected
@@ -234,7 +238,7 @@ The separate [three-way comparison](https://github.com/Visual-Novel-Hub/godot-ll
 
 Use `v{godot-llvm-version}-{godot-version}` for release tags. Use the package version from `Cargo.toml` and
 concatenate Godot's major, minor and patch numbers without dots. Include a zero for an omitted patch.
-For example, godot-llvm 0.8.0 with Godot 4.8 stable (4.8.0) gives `v0.8.0-480`.
+For example, godot-llvm 0.9.0 with Godot 4.8 stable (4.8.0) gives `v0.9.0-480`.
 CI checks tags on push. The manual build checks the tag against the same commit before compiling.
 
 1. Run `python3 scripts/release_tag.py` and create a GitHub release with the printed tag.

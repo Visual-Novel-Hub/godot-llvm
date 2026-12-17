@@ -57,17 +57,30 @@ number of groups reused and variants compiled. Profile training and shader
 dumps bypass this reuse. Training still exports the compiler key and both
 FSR 1 groups.
 
-The baker also processes standalone shader resources used by scripts. If a
-script creates a material at runtime, include a saved material with the same
-shader options in the export. For particle materials, match the emission shape,
-enabled effects and assigned curve or ramp types.
+The Vulkan baker processes standalone shaders and scans exported GDScript
+files without executing them. It recognizes direct assignments to `shader.code`
+from a string literal or a class constant that starts with `shader_type`.
+For a local `ParticleProcessMaterial.new()`, it checks assignments in the same
+block for the emission shape, turbulence, color ramps and common curves.
+It uses placeholder textures to select the program. The game supplies the
+actual curves, ramps and uniform values when it runs.
+
+For shaders assembled from multiple strings, other particle options or
+settings that depend on runtime conditions, include a saved material for
+each required variant. Check the device log after exercising those effects.
+
+The Vulkan driver passes MLIR stages directly to Vulkan. Re-SPIRV can fail
+while inlining these modules, even when they pass SPIR-V validation.
+The driver still specializes the pipeline and can optimize glslang stages
+in the same program. Rebuild Android templates as well as the editor.
 
 To check the cache, add `--verbose` to a test export's extra command-line
 arguments. Capture the game's logcat output on its first launch, then run
 `python3 scripts/verify_shader_cache.py game.apk startup.log`. The check compares
 the packaged Vulkan groups with the hashes reported by the running renderer.
 It reports requests for versions absent from the APK separately.
-Pass `--require-complete` to fail on any miss in the recorded workload.
+Pass `--require-complete` to fail on any miss or Vulkan pipeline creation
+error in the recorded workload.
 Use `--glslang` when checking a reference export made with `GODOT_LLVM_SHADER_IR=0`.
 Start with fresh app data on a test device so the user cache cannot hide a missing version.
 

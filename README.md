@@ -4,7 +4,7 @@
 
 [Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
 
-## GPU support in 0.8.0
+## GPU support in 0.9.0
 
 Choose a renderer for your scene. The [GPU guide](docs/src/gpu.md) compares lighting, effects, compute shaders and device limits.
 GDScript AOT runs on the CPU. The optional [MLIR shader compiler](docs/src/development.md#compile-shader-stages-with-mlir) processes vertex, fragment and compute stages in the editor.
