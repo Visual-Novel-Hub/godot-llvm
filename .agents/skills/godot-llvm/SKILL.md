@@ -1,6 +1,6 @@
 ---
 name: godot-llvm
-description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, environment variables, LTO, PGO, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
+description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, environment variables, fast math, LTO, PGO, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
 ---
 
 # Build a Godot game with godot-llvm
@@ -41,6 +41,17 @@ For Python 3.12 or 3.13 install `zstandard` in the build venv. On Windows follow
 Set `LLVM_SYS_231_PREFIX` to the LLVM installation root when necessary.
 Use `GODOT_LLVM_CLANG` for a separate Clang 23 executable.
 
+### Clean up old engine builds
+
+After a successful local editor or template build, clean up obsolete Godot versions in this checkout's `target/`.
+Use the exact engine directory printed by `python3 scripts/build.py --prepare` for this build.
+Changing patches can produce a new directory even when the Godot version stays the same.
+
+1. Keep the current engine directory and every build still needed for a running editor, another build, a requested comparison or a deliverable. Check paths before cleanup, including the selected editor and linked templates.
+2. Inspect only direct child directories of `target/` whose entire name matches `godot-[0-9]+\.[0-9]+(-[0-9]+)?-[0-9a-f]{12}`. Confirm each contains Godot's `SConstruct` and `version.py`. Skip links, junctions, mounts, separate checkouts and trees with local edits or files of uncertain origin.
+3. Remove each confirmed obsolete generated tree by its exact path. Preserve the rest of `target/`, including Cargo outputs, the venv, SPIRV-Tools, profiles, logs and game exports. Never use a wildcard deletion or `cargo clean` for this task.
+4. Verify that the current build still exists. Report removed directories and any old trees retained for a specific reason.
+
 ## Configure the environment
 
 Check the [environment variable reference](../../../docs/src/settings.md#environment-variables) for defaults, overrides and diagnostics.
@@ -52,13 +63,33 @@ Use the same settings for pack export and final packaging. Re-export and relink 
 | `GODOT_LLVM_SHADER_IR` | `on` | Use only `on` or `off` at editor build and launch. Replace legacy `1` and `0`. A build with `off` cannot enable MLIR at launch. |
 | `GODOT_LLVM_OPT_LEVEL` | `3` | Use `0`–`3` or `O0`–`O3` for release scripts and MLIR shaders. |
 | `GODOT_LLVM_LTO` | `off` | `thin` imports definitions across scripts and keeps separate objects. `full` emits one project object. `on` and `1` mean `full`, `0` means `off`. Both modes enable inlining within eligible shader stages. |
-| `GODOT_LLVM_FAST_MATH` | `balanced` | Select [`strict`, `balanced` or `fast`](../../../docs/src/math.md#math-modes). Verify rounding on the target before using `fast`. Math mode is independent of strict export. |
+| `GODOT_LLVM_FAST_MATH` | `balanced` | Choose [floating-point behavior](#choose-a-fast-math-mode) independently of the optimization level and strict export. |
 | `GODOT_LLVM_FEATURES` | Preset | Keep [CPU flags or `native`](../../../docs/src/settings.md#cpu-features) identical for export and template build. Use `native` only for matching hardware. |
 
 Debug scripts use O0 without LTO or optional fast-math flags. Check [LTO](../../../docs/src/optimization.md#merge-script-modules) against the manifest, ignoring stale files.
 For PGO, use `GODOT_LLVM_PROFILE_GENERATE=1` for training, `GODOT_LLVM_PROFILE_OUT` for the run and `GODOT_LLVM_PROFILE_USE` for the final export.
 Do not combine generation and use. The MLIR profile adds `.shaders` to the base path. Regenerate profiles after changing math mode or compiler version.
 Use `GODOT_LLVM_REPORT_TYPES=1` for export diagnostics. Disable tracing before measuring performance.
+
+### Choose a fast math mode
+
+Set `GODOT_LLVM_FAST_MATH` before starting the editor. It reads the value once for release GDScript and MLIR shaders.
+Use the same mode for every export of a game. The [math guide](../../../docs/src/math.md#math-modes) describes the precision guarantees.
+
+| Mode | When to use it | Effect |
+|---|---|---|
+| `balanced` | Start here for normal builds. | Allows multiply-add contraction for float32 vector math, keeps separate rounding for GDScript doubles and respects shader precision controls. |
+| `strict` | Diagnose rounding differences or preserve separate operations. | Omits optional script fast-math flags and marks eligible shader operations with `NoContraction`. Explicit `fma` calls remain fused. |
+| `fast` | Test a performance-sensitive workload that tolerates rounding changes. | Allows reassociation, contraction including doubles, reciprocal division and selected approximations. At O2 and O3, eligible shader math can fuse or use FP16 in Vulkan stages that already require it. |
+
+```sh
+GODOT_LLVM_FAST_MATH=fast "$editor" --headless --path "$project" --export-pack "$preset" "$game.pck"
+```
+
+In PowerShell, set `$env:GODOT_LLVM_FAST_MATH = "fast"` before launching the editor.
+After a change, restart the editor, re-export, relink and regenerate training profiles. The mode changes the release fingerprint and shader cache key.
+Compare against `balanced` on the target device. Check branch decisions, animation wrapping near `fposmod` boundaries, rendered pixels and frame times.
+Report the selected mode and any observed differences. Keep `godot_llvm/export/strict` unchanged when comparing math modes.
 
 ## Select the graphics path
 
