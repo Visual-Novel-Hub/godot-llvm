@@ -1,0 +1,59 @@
+--- a/editor/export/shader_baker/shader_baker_export_plugin.cpp
++++ b/editor/export/shader_baker/shader_baker_export_plugin.cpp
+@@ -386,9 +386,30 @@
+ 
+ bool ShaderBakerExportPlugin::_prepare_resource_cache(const HashSet<String> &p_paths, HashSet<String> &r_revisit) {
++	if (shader_container_driver != "vulkan" || batch_stage_baking) {
++		return true;
++	}
++	RD::ShaderBakeFeatureOverrideScope override_scope;
++	auto bake_scripts = [&]() {
++#ifdef MODULE_GODOT_LLVM_ENABLED
++		// Script export may consume the source before resource customization.
++		// Also visit new scripts and scripts which previously had no shaders.
++		extern Vector<Ref<Resource>> godot_llvm_script_shader_resources(const String &);
++		for (const String &path : p_paths) {
++			if (!path.has_extension("gd")) {
++				continue;
++			}
++			customization_source = path;
++			for (const Ref<Resource> &resource : godot_llvm_script_shader_resources(path)) {
++				_customize_resource(resource, path);
++			}
++		}
++		customization_source.clear();
++#endif
++	};
+ 	if (vulkan_cache_key.is_empty()) {
+ 		// Training and shader dumps need to see the actual stage sources.
+-		return shader_container_driver != "vulkan" || batch_stage_baking;
+-	}
+-	RD::ShaderBakeFeatureOverrideScope override_scope;
++		bake_scripts();
++		return false;
++	}
+ 	// Godot shader includes can change without touching the parent shader.
+ 	PackedStringArray includes;
+@@ -412,4 +433,5 @@
+ 	}
+ 	_bake_embedded_shaders();
++	bake_scripts();
+ 	return complete && !revisit_all;
+ }
+--- a/editor/export/editor_export_platform.cpp
++++ b/editor/export/editor_export_platform.cpp
+@@ -1413,4 +1413,7 @@
+ 	// Linked resources still participate in the UID and global class caches.
+ 	const FilteredCache filtered_cache = _get_filtered_cache(paths);
++	// The shader cache also tracks sources linked by the AOT plugin.
++	// Keep them visible to the baker without packing the scripts.
++	const HashSet<String> source_paths(paths);
+ 	for (const Ref<EditorExportPlugin> &plugin : export_plugins) {
+ 		err = plugin->_export_paths(features, p_debug, paths);
+@@ -1495,5 +1498,5 @@
+ 	for (Ref<EditorExportPlugin> &plugin : customize_resources_plugins) {
+ 		plugin->customization_source.clear();
+-		if (!plugin->_prepare_resource_cache(paths, revisit)) {
++		if (!plugin->_prepare_resource_cache(source_paths, revisit)) {
+ 			export_cache.clear();
+ 		}

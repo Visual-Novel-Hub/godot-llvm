@@ -29,11 +29,50 @@ def export(editor, driver, game, label, **options):
     trace = text.split("BAKE_TEST export start", 1)[1].split("BAKE_TEST export end", 1)[0]
     if re.search(r"godot-llvm shader .* (fallback|rejected)", trace):
         raise RuntimeError(f"MLIR failed to compile a stage during the bake, see {log}")
+    return text, read_shaders(archive)
+
+
+def read_shaders(archive):
     root = ".godot/shader_cache/"
     with zipfile.ZipFile(archive) as project:
         shaders = {name[len(root):]: project.read(name) for name in project.namelist()
                    if name.startswith(root) and name.endswith(".vulkan.cache")}
-    return text, shaders
+    return shaders
+
+
+def verify_linked(editor, driver, game, expected):
+    # Compile the game script from the CLI. The editor plugin must not be
+    # reloaded by AOT while its own export callback is on the stack.
+    settings = game / "project.godot"
+    settings.write_text(settings.read_text().replace("export/enabled=false", "export/enabled=true"))
+    (game / "export_presets.cfg").write_text('''[preset.0]
+name="Android"
+platform="Android"
+export_filter="all_resources"
+include_filter=""
+exclude_filter="addons/draw/*"
+
+[preset.0.options]
+shader_baker/enabled=true
+architectures/arm64-v8a=true
+architectures/armeabi-v7a=false
+gradle_build/use_gradle_build=false
+''')
+    # A previous non-AOT bake could hide a missing group.
+    shutil.rmtree(game / ".godot/exported")
+    log = game.parent / "linked.log"
+    archive = game.parent / "linked.zip"
+    with log.open("wb") as stream:
+        subprocess.run([editor, "--path", game, "--verbose", "--audio-driver", "Dummy",
+                        "--rendering-method", "forward_plus", "--rendering-driver", driver,
+                        "--export-pack", "Android", archive], stdout=stream, stderr=subprocess.STDOUT,
+                       check=True, timeout=600)
+    text = log.read_text(errors="replace")
+    if "ERROR:" in text or re.search(r"godot-llvm shader .* (fallback|rejected)", text):
+        raise RuntimeError(f"AOT bake failed, see {log}")
+    if read_shaders(archive) != expected or not list((game / ".godot/godot-llvm/android").rglob("godot_llvm.objects")):
+        raise RuntimeError(f"Expected identical shaders and AOT objects, see {log}")
+    print("Scripted particle and canvas materials survived script edits and AOT export.")
 
 
 def verify_profile(editor, driver, game, shaders):
@@ -76,6 +115,22 @@ def verify(editor, driver, profile=False):
     game = work / "game"
     log = work / "editor.log"
     shutil.copytree(ROOT / "tests/shader_bake", game, ignore=shutil.ignore_patterns(".godot"))
+    script = game / "runtime_materials.gd"
+    script.write_text('''extends Node
+const SOURCE := "shader_type canvas_item; void fragment() { COLOR.r = UV.y * 0.375; }"
+func build():
+    var shader := Shader.new()
+    if visible_at_start():
+        shader.code = SOURCE
+    var particles := ParticleProcessMaterial.new()
+    particles.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+    particles.turbulence_enabled = true
+    particles.alpha_curve = CurveTexture.new()
+    return [shader, particles]
+
+func visible_at_start():
+    return true
+''')
     text, shaders = export(editor, driver, game, "editor")
     end = text.find("BAKE_TEST export end 0")
     baked = re.search(r"Shader baker: baking '(CanvasShaderRD/[0-9a-f]{64}/([0-9a-f]{40})[.]vulkan.cache)'"
@@ -90,6 +145,10 @@ def verify(editor, driver, profile=False):
         raise RuntimeError(f"Expected first host compilation after export, see {log}")
     if not shaders.get(baked[1]):
         raise RuntimeError("The Android canvas shader is empty")
+    for kind in ("CanvasShaderRD", "ParticlesShaderRD"):
+        match = re.search(rf"Shader baker: baking '({kind}/[^']+)' from res://runtime_materials.gd", text)
+        if not match or not shaders.get(match[1]):
+            raise RuntimeError(f"Missing {kind} from the exported script, see {log}")
     fsr = [path for path in shaders if path.startswith("FsrUpscaleShaderRD/")]
     if len({path.split("/")[-2] for path in fsr}) != 2:
         raise RuntimeError(f"Expected two FSR 1 precision groups, got {fsr}")
@@ -148,6 +207,13 @@ def verify(editor, driver, profile=False):
         old, previous = next(iter(new)), edited
     check_repeat("edited-warm", len(previous), 0, previous)
     print("Replaced one shared shader after editing its source and then its include.")
+    script.write_text(script.read_text().replace("0.375", "0.625"))
+    _, changed = export(editor, driver, game, "script-edit")
+    removed = previous.keys() - changed.keys()
+    if len(removed) != 1 or not next(iter(removed)).startswith("CanvasShaderRD/") or len(changed) != len(previous):
+        raise RuntimeError("Expected the script edit to replace just the inline canvas shader")
+    check_repeat("script-warm", len(changed), 0, changed)
+    verify_linked(editor, driver, game, changed)
 
 
 if __name__ == "__main__":

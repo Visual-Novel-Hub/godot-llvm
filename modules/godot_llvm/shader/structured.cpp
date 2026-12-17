@@ -352,6 +352,28 @@ void lowerLoop(Operation *op) {
 	op->erase();
 }
 
+// OpSampledImage and its user must be in the same SPIR-V basic block.
+// A selection in the coordinate can split even one MLIR block during
+// serialization. Keep the loads in place and combine their values at use.
+void placeSampledImages(Operation *module) {
+	SmallVector<Operation *> images;
+	module->walk([&](Operation *op) {
+		if (isa<sp::SampledImageOp>(op) || op->getName().getStringRef() == "spirv.SampledDepthImage") {
+			images.push_back(op);
+		}
+	});
+	for (Operation *image : images) {
+		for (OpOperand &use : llvm::make_early_inc_range(image->getUses())) {
+			if (image->hasOneUse()) {
+				image->moveBefore(use.getOwner());
+			} else {
+				OpBuilder builder(use.getOwner());
+				use.set(builder.clone(*image)->getResult(0));
+			}
+		}
+	}
+}
+
 void dump(Operation *mod, std::string &out) {
 	llvm::raw_string_ostream stream(out);
 	mod->print(stream, OpPrintingFlags().assumeVerified());
@@ -410,6 +432,10 @@ bool lowerStructured(Stage &stage, Operation *module, bool capture) {
 		}
 		return WalkResult::advance();
 	});
-	return !result.wasInterrupted();
+	if (result.wasInterrupted()) {
+		return false;
+	}
+	placeSampledImages(module);
+	return true;
 }
 } // namespace shader_ir

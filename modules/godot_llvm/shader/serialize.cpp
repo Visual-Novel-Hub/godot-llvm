@@ -2068,6 +2068,9 @@ Value Lowering::eval(Value v) {
 		Value zero = sp::ConstantOp::create(b, loc, b.getF32Type(), b.getF32FloatAttr(0));
 		return sp::ImageSampleExplicitLodOp::create(b, loc, result, x, a[1], sp::ImageOperands::Lod, ValueRange{ zero });
 	}
+	if (code == EOpTexture && stage.source.getStage() == EShLangFragment && a.size() == 3) {
+		return sp::ImageSampleImplicitLodOp::create(b, loc, result, x, a[1], sp::ImageOperandsAttr::get(b.getContext(), sp::ImageOperands::Bias), ValueRange{ a[2] });
+	}
 	if (code == EOpTexture && stage.source.getStage() == EShLangFragment && a.size() == 2) {
 		return sp::ImageSampleImplicitLodOp::create(b, loc, result, x, a[1], sp::ImageOperandsAttr(), ValueRange());
 	}
@@ -2287,6 +2290,9 @@ Value Lowering::eval(Value v) {
 			break;
 		case EOpFloor:
 			gl = "Floor";
+			break;
+		case EOpCeil:
+			gl = "Ceil";
 			break;
 		case EOpFract:
 			gl = "Fract";

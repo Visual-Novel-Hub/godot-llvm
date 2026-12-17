@@ -1,0 +1,21 @@
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -33,4 +33,5 @@
+ #include "core/config/engine.h"
+ #include "core/config/project_settings.h"
++#include "core/io/marshalls.h"
+ #include "core/os/os.h"
+ #include "core/templates/fixed_vector.h"
+@@ -4470,5 +4471,11 @@
+ 		shader_info.original_stage_size.push_back(decoded_spirv.size());
+ 
+-		if (use_respv) {
++		// MLIR (SPIR-V generator 22) already optimized the module. Re-SPIRV's
++		// inliner assumes glslang's control flow and can crash on MLIR output.
++		// Keep the stage indices aligned for mixed-compiler graphics pipelines.
++		const bool from_mlir = decoded_spirv.size() >= 5 * sizeof(uint32_t) && (decode_uint32(decoded_spirv.ptr() + 2 * sizeof(uint32_t)) >> 16) == 22;
++		if (from_mlir && store_respv) {
++			shader_info.respv_stage_shaders.push_back(respv::Shader());
++		} else if (use_respv && !from_mlir) {
+ 			const bool inline_data = store_respv || (RESPV_ONLY_INLINE_SHADERS_WITH_SPEC_CONSTANTS == 0);
+ 			respv::Shader respv_shader(decoded_spirv.ptr(), decoded_spirv.size(), inline_data);

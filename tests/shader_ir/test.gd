@@ -1472,6 +1472,18 @@ void main() {
 #version 450
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 color;
+layout(set = 0, binding = 0) uniform texture2D bias_tex;
+layout(set = 0, binding = 1) uniform sampler smp;
+void main() {
+    color = texture(sampler2D(bias_tex, smp), vec2(uv.x > 0.5 ? uv.x : 1.0 - uv.x, uv.y), ceil(uv.y));
+}
+"""
+	code = rd.shader_compile_spirv_from_source(source, false)
+	inspect_stage("biased_sample", code.bytecode_fragment)
+	source.source_fragment = """
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
 layout(set = 0, binding = 0) uniform sampler2D graph_tex;
 void main() {
     color = texture(graph_tex, uv) * texture(graph_tex, uv);

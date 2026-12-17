@@ -88,7 +88,7 @@ def check_trace(text, dump, log):
     plans = dict(re.findall(r"^godot-llvm passes (\d+) (.+)$", text, re.M))
     required = {"shader.matrix_mul", "shader.matrix_vector_mul", "shader.sample_texture",
                 "shader.switch", "shader.shared", "shader.barrier", "shader.loop"}
-    fixtures = {"material", "compute", "fragment", "channel"}
+    fixtures = {"material", "compute", "fragment", "channel", "biased_sample"}
     pending = LOWERING.copy()
     if not stages:
         raise RuntimeError(f"No MLIR stages in {log}")
@@ -141,6 +141,12 @@ def check_trace(text, dump, log):
             if instruction in ops and "spirv." + op not in module:
                 raise RuntimeError(f"Missing spirv.{op} in stage {index}")
         required.difference_update(op for op in list(required) if f'"{op}"' in ir)
+        if 'name = "bias_tex"' in ir:
+            fixtures.discard("biased_sample")
+            # OpExtInst GLSL.std.450 Ceil supplies the Bias operand, including at O0.
+            rounded = {args[1] for op, args in code if op == 12 and args[3] == 9}
+            if not any(op == 87 and len(args) == 6 and args[4] == 1 and args[5] in rounded for op, args in code):
+                raise RuntimeError(f"Missing rounded texture bias in stage {index}, see {dump}")
         if 'name = "graph_tex"' in ir:
             fixtures.discard("material")
             expected = 1 if optimize else 2
@@ -199,7 +205,7 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
     for label in (
         "runtime_ssa", "bool_layout", *LOWERING,
         "vertex", "fragment", "compute", "native_ops", "structures", "textures", "sampling", "combined",
-        "queries", "branches", "int16", "atomics", "volatile_atomics", "image_atomics", "mixed_images",
+        "queries", "biased_sample", "branches", "int16", "atomics", "volatile_atomics", "image_atomics", "mixed_images",
         "coherent_depth", "local_arrays", "nested_arrays", "shared_exits", "circular_filter", "row_major", "material_graph", "constant_channel", "tiled_compute", *features, *FILTERS,
     ):
         expected = MLIR if enabled else GLSLANG

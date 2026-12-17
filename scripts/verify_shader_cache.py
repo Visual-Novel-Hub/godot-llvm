@@ -19,6 +19,11 @@ def verify(apk, log, *, require_complete=False, glslang=False):
             raise RuntimeError(f"Unexpected shader compiler key {key!r}")
 
     text = log.read_text(errors="replace")
+    # A cache hit can still fail when Vulkan consumes the compiled module.
+    if require_complete:
+        failure = re.search(r"Couldn't create Vulkan (?:(?:compute|graphics|raytracing) )?pipeline[^\r\n]*", text)
+        if failure:
+            raise RuntimeError(failure[0])
     groups = {(name, digest) for name, digest in re.findall(
         r"Shader '([^']+)' \(group \d+\) SHA256: ([0-9a-f]{64})", text)}
     if not groups:
@@ -48,7 +53,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
     parser.add_argument("log", type=Path, help="adb logcat for one cold launch with --verbose")
-    parser.add_argument("--require-complete", action="store_true", help="Fail on any logged shader cache miss")
+    parser.add_argument("--require-complete", action="store_true",
+                        help="Fail on logged shader cache misses or Vulkan pipeline creation errors")
     parser.add_argument("--glslang", action="store_true", help="Check a glslang reference APK without an MLIR key")
     args = parser.parse_args()
     verify(args.apk, args.log, require_complete=args.require_complete, glslang=args.glslang)
