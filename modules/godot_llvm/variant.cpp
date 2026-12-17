@@ -593,10 +593,10 @@ extern "C" void *godot_llvm_rt_output(Frame *f, Id address, Id tag) {
 	return v.get_type() == Variant::Type(tag) ? math_payload(v, tag) : nullptr;
 }
 
-// Only exact builtin returns can bypass rt_result's conversion checks.
+// An unconstrained Variant return also accepts an exact guarded payload.
 extern "C" void *godot_llvm_rt_result_payload(Frame *f, Id tag) {
 	const GDScriptDataType &expected = f->function->aot_result_type();
-	if (!f->error.is_empty() || expected.kind != GDScriptDataType::BUILTIN || uint32_t(expected.builtin_type) != tag ||
+	if (!f->error.is_empty() || (expected.has_type() && (expected.kind != GDScriptDataType::BUILTIN || uint32_t(expected.builtin_type) != tag)) ||
 			f->result.get_type() != Variant::NIL || (tag > Variant::FLOAT && sizeof(real_t) != 4)) {
 		return nullptr;
 	}
@@ -708,16 +708,20 @@ static _FORCE_INLINE_ bool packed(const Variant &v) {
 // A generated load or store consumes this pointer immediately. Keep the
 // bounds check and COW transition in Godot, without exposing Vector's layout.
 extern "C" const void *godot_llvm_rt_packed_at(Frame *f, Id base, Id tag, int64_t index, Id write) {
+	// With a nonnegative prediction a single unsigned comparison rejects
+	// negative indices too. The generic operation normalizes them on a miss.
+	const bool nonnegative = (tag & 0x100) != 0;
+	tag &= ~0x100u;
 	Variant &v = slot(f, base);
 	if (unlikely(v.get_type() != tag || !packed(v) || tag == Variant::PACKED_STRING_ARRAY || sizeof(real_t) != 4)) {
 		return nullptr;
 	}
 	return with_packed(v, [&](auto &array) -> const void * {
 		const int64_t size = array.size();
-		if (index < 0) {
+		if (!nonnegative && index < 0) {
 			index += size;
 		}
-		if (unlikely(index < 0 || index >= size)) {
+		if (unlikely(uint64_t(index) >= uint64_t(size))) {
 			return nullptr;
 		}
 		return (write ? array.ptrw() : array.ptr()) + index;
@@ -811,7 +815,13 @@ extern "C" int32_t godot_llvm_rt_array_index(Frame *f, Id dst, Id base, Id index
 	const Variant &v = slot(f, base);
 	if (likely(v.get_type() == Variant::ARRAY)) {
 		const Array &array = *VariantInternal::get_array(&v);
-		if (likely(index < uint32_t(array.size()))) {
+		// UINT32_MAX denotes a predicted nonnegative dynamic index.
+		if (index == UINT32_MAX && slot(f, key).get_type() == Variant::INT) {
+			const int64_t i = *VariantInternal::get_int(&slot(f, key));
+			if (uint64_t(i) < uint64_t(array.size())) {
+				return store_element(f, dst, array.get(int(i)));
+			}
+		} else if (likely(index < uint32_t(array.size()))) {
 			return store_element(f, dst, array.get(index));
 		}
 	}
@@ -851,6 +861,29 @@ static int32_t store_item(Frame *f, Id dst, const Variant &item, Id shape) {
 	// Copy before releasing a destination that might own the dictionary.
 	const Variant copy = item;
 	return store(f, dst, copy);
+}
+
+// The caller loads the numeric value immediately. A resize or a call
+// between reads always requires a fresh length and tag check.
+extern "C" const void *godot_llvm_rt_array_payload(Frame *f, Id base, Id index, Id shape) {
+	const Variant &v = slot(f, base);
+	const Variant &key = slot(f, index);
+	const Id tag = shape & 255;
+	if (v.get_type() != Variant::ARRAY || key.get_type() != Variant::INT ||
+			(tag > Variant::FLOAT && sizeof(real_t) != 4)) {
+		return nullptr;
+	}
+	const Array &array = *VariantInternal::get_array(&v);
+	const int64_t size = array.size();
+	int64_t i = *VariantInternal::get_int(&key);
+	if (!(shape & 256) && i < 0) {
+		i += size;
+	}
+	if (uint64_t(i) >= uint64_t(size)) {
+		return nullptr;
+	}
+	const Variant &item = array.get(int(i));
+	return item.get_type() == tag ? VariantInternal::get_opaque_pointer(&item) : nullptr;
 }
 
 // Read a typed numeric payload only until the immediate LLVM load.

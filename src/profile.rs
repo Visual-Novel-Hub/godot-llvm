@@ -43,7 +43,7 @@ impl Profile {
         Ok(id)
     }
 
-    fn parse(digest: &str, text: &str) -> Result<Self> {
+    pub(crate) fn parse(digest: &str, text: &str) -> Result<Self> {
         let mut lines = text.lines();
         if lines.next() != Some(digest) {
             return Err(fatal("profile does not match project fingerprint"));
@@ -59,7 +59,13 @@ impl Profile {
             ) else {
                 return Err(fatal("invalid profile counter"));
             };
-            profile.sites.entry(site).or_default().insert(value, count);
+            let total = profile
+                .sites
+                .entry(site)
+                .or_default()
+                .entry(value)
+                .or_default();
+            *total = total.saturating_add(count);
         }
         Ok(profile)
     }
@@ -69,11 +75,27 @@ impl Profile {
         let weight = |n| counts.get(&n).copied().unwrap_or(0).saturating_add(1);
         Some((weight(1), weight(0)))
     }
+    pub(crate) fn histogram(&self, site: u32) -> Vec<((u32, u32), u32)> {
+        let mut pairs = self
+            .sites
+            .get(&site)
+            .into_iter()
+            .flatten()
+            .filter_map(|(&packed, &count)| {
+                let pair = (packed >> 8, packed & 255);
+                (count > 0 && (1..=38).contains(&pair.0) && (1..=38).contains(&pair.1))
+                    .then_some((pair, count))
+            })
+            .collect::<Vec<_>>();
+        pairs.sort_unstable_by_key(|&(pair, count)| (std::cmp::Reverse(count), pair));
+        pairs
+    }
+
     pub fn tags(&self, site: u32) -> Option<(u32, u32)> {
-        let counts = self.sites.get(&site)?;
-        let (&pair, _) = counts.iter().max_by_key(|&(key, count)| (*count, *key))?;
-        let (l, r) = (pair >> 8, pair & 255);
-        (l > 0 && r > 0 && l <= 38 && r <= 38).then_some((l, r))
+        let counts = self.histogram(site);
+        let &(pair, hits) = counts.first()?;
+        // A tie carries no information about which guard should run first.
+        (!counts.get(1).is_some_and(|&(_, n)| n == hits)).then_some(pair)
     }
 }
 

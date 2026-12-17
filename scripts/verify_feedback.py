@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 
-from verify import ARCH, DEST, FLAGS, PRESET, PROJECT, SYSTEM, binary, build, check_direct, execute, prepare, require
+from verify import ARCH, DEST, FLAGS, PRESET, PROJECT, SYSTEM, binary, build, check_direct, check_samples, execute, prepare, require
 
 
 def check_arm64(folder, obj):
@@ -20,9 +20,20 @@ def check_arm64(folder, obj):
         require(symbol, f"missing typed adapter for {method}")
         return asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0]
 
-    for method in ("frozen_read", "frozen_contains", "frozen_index"):
+    def frame_body(method):
         symbol = re.search(rf"::{method}:\d+.*?&invoke_frame<(godot_llvm_fn_\w+)>", registry)
-        require(symbol and "cmeq.16b" in asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0], method)
+        require(symbol, f"missing frame adapter for {method}")
+        return asm.split(f"<_{symbol[1]}>:", 1)[1].split("\n\n", 1)[0]
+
+    for method in ("frozen_read", "frozen_contains", "frozen_index"):
+        require("cmeq.16b" in frame_body(method), method)
+    # Equal counts for int, float and Vector2. The two scalar callers can
+    # directly use specialized bodies. Callable still has the dynamic path.
+    square = frame_body("inferred_square")
+    require(re.search(r"\bmul\s+x", square) and re.search(r"\bfmul\s+d", square), square)
+    require("_godot_llvm_rt_binary" in square, square)
+    pairs = frame_body("inferred_pairs")
+    require("_godot_llvm_rt_pair" not in pairs and "_godot_llvm_rt_binary" in pairs, pairs)
     require("_godot_llvm_rt_dict_payload" in asm, "missing typed dictionary read")
     for method in ("tail_sum", "tail_instance", "dfs_tail", "bfs_tail", "sum_to", "countdown", "factorial"):
         loop = body(method)
@@ -67,6 +78,8 @@ def main():
         log = execute(mode, [game, "--headless", "--quit-after", "10"], GODOT_LLVM_DISABLE="0",
                       GODOT_LLVM_TRACE="0", GODOT_LLVM_PROFILE_OUT=str(profile) if training else "")
         require("GODOT_LLVM_PASS 343 11 4" in log and "fingerprint mismatch" not in log, log[-1200:])
+        vm = execute(mode + "-vm", [game, "--headless", "--quit-after", "10"], GODOT_LLVM_DISABLE="1", GODOT_LLVM_TRACE="0")
+        check_samples(vm, log)
         if not training:
             check_direct(game)
         rows = profile.read_text().splitlines()

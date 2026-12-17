@@ -59,7 +59,7 @@ def export(name, preset, debug=False):
 
 
 def check_samples(vm, *runs):
-    for prefix in ("CONVERSION_EDGES ", "VARIANT_TEXT ", "MATH_SAMPLES ", "SHAPE_SAMPLES ", "ARRAY_SAMPLES "):
+    for prefix in ("CONVERSION_EDGES ", "VARIANT_TEXT ", "MATH_SAMPLES ", "SHAPE_SAMPLES ", "ARRAY_SAMPLES ", "INFERENCE_SAMPLES "):
         samples = [line for line in vm.splitlines() if line.startswith(prefix)]
         require(len(samples) == 1, prefix + vm[:1000])
         for run in runs:
@@ -141,7 +141,17 @@ def check_dispatch(folder, strict):
 
 
 def check(profile):
-    log = export(profile, PRESET, profile == "debug")
+    with patch.dict(os.environ, GODOT_LLVM_REPORT_TYPES="1"):
+        log = export(profile, PRESET, profile == "debug")
+    if profile == "release":
+        for method in ("inferred_square", "inferred_motion", "inferred_partial"):
+            require(any(f"::{method}:" in line and "specializations=2" in line for line in log.splitlines()), method)
+        require(any("::inferred_card_value:" in line and "object_fields=3 " in line and "method_results=1 " in line
+                    for line in log.splitlines()), "inferred_card_value")
+        require(any("::inferred_loop:" in line and "frame_versions=2" in line for line in log.splitlines()), "inferred_loop")
+        require(any("::inferred_containers:" in line and "collection_reads=" in line and "collection_reads=0" not in line
+                    for line in log.splitlines()), "inferred_containers")
+        require(any("::inferred_pairs:" in line and "split_blocks=1" in line for line in log.splitlines()), "inferred_pairs")
     require("godot-llvm VM " not in log, log)
     folder = PROJECT / ".godot/godot-llvm" / SYSTEM / ARCH / profile
     require(not pack_scripts(DEST / f"{profile}.pck"), "full bytecode pack contains scripts")
@@ -173,7 +183,8 @@ def check(profile):
         require(("_wide" in row) == (method != "huge_number"), row)
     for symbol in (b"godot_llvm_rt_payload", b"godot_llvm_rt_output"):
         require(any(symbol in data for data in objects), f"missing frame math {symbol!r}")
-    for symbol in (b"godot_llvm_rt_is_null", b"godot_llvm_rt_result_payload", b"godot_llvm_rt_field_payload"):
+    for symbol in (b"godot_llvm_rt_is_null", b"godot_llvm_rt_result_payload", b"godot_llvm_rt_field_payload",
+                   b"godot_llvm_rt_array_payload", b"godot_llvm_rt_dict_payload"):
         require(any(symbol in data for data in objects) == (profile == "release"), f"{profile}: {symbol!r}")
     for method in ("frame_math", "frame_integer", "frame_transforms", "frame_extrema", "copy_slots"):
         require(any(f"::{method}:" in row and "&invoke_frame<" in row for row in registry), method)
@@ -224,6 +235,8 @@ def check(profile):
     require(calls.count("mul_add") == 344 and calls.count("probe") == 1 and calls.count("guarded") == 3, native[-1000:])
     require(calls.count("transform_tree") == 8 and calls.count("transform_leaf") == 2 and calls.count("unwrap") == 6, native[-1000:])
     expected = {
+        "inferred_card_value", "inferred_cards", "score", "@adjusted_score_getter",
+        "inferred_square", "inferred_motion", "inferred_samples", "inferred_pairs", "inferred_partial", "inferred_loop", "inferred_containers",
         "shape_sum", "shape_array", "build_transform", "apply_transform", "shift_point", "shift_snapshot", "accumulate_shared", "update_children", "update_parent",
         "indexed_fields", "null_checks", "frame_loop",
         "transform_tree", "transform_leaf", "unwrap", "weak_reference_samples", "packed_updates", "_get", "array_samples", "array_odd", "array_sum", "array_less",
@@ -251,10 +264,12 @@ def check(profile):
         expected.update(("bump", "scale_leaf", "local_leaf", "linked_math"))
     require("godot-llvm unbound" not in native and calls.count("truncate_number") == 7, native[:1200])
     require(set(calls) == expected, f"unexpected native coverage: {set(calls) ^ expected}")
+    require(calls.count("@adjusted_score_getter") == calls.count("score") == 6, "replayed property or method")
     # Both Parent and Child initialize each instance and its @onready fields.
     # HookedCard also initializes one instance. Child and features.gd each have one class-level initializer.
     initializer_counts = {
-        "@implicit_new": 17, "@implicit_ready": 4, "@static_initializer": 2,
+        # Two runs each create an InferredCard and a BonusCard with a base initializer.
+        "@implicit_new": 17 + 2 * 3, "@implicit_ready": 4, "@static_initializer": 2,
         "_static_init": 1, "_init": 2, "_ready": 3, "record_step": 10, "run_initializers": 1,
     }
     for method, count in initializer_counts.items():

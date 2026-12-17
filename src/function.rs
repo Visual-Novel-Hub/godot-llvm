@@ -134,7 +134,7 @@ fn initial(c: &Context, tag: u32) -> Result<Value<'_>> {
     })
 }
 
-fn ty(c: &Context, tag: u32, abi: bool) -> Result<BasicTypeEnum<'_>> {
+pub(crate) fn ty(c: &Context, tag: u32, abi: bool) -> Result<BasicTypeEnum<'_>> {
     Ok(match tag {
         _ if abi && (packed(tag) || typed_array(tag) || tag == RECEIVER) => {
             c.ptr_type(Default::default()).into()

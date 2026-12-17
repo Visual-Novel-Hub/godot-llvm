@@ -22,7 +22,7 @@ uint32_t tag(const GDScriptDataType &type) {
 static_assert(Variant::VECTOR2 == 5 && Variant::VECTOR3 == 9 && Variant::VECTOR4 == 12 && Variant::COLOR == 20);
 static_assert(Variant::ARRAY == 28 && Variant::PACKED_BYTE_ARRAY == 29 && Variant::PACKED_FLOAT64_ARRAY == 33 &&
 		Variant::PACKED_VECTOR2_ARRAY == 35 && Variant::PACKED_VECTOR3_ARRAY == 36 && Variant::PACKED_COLOR_ARRAY == 37 && Variant::PACKED_VECTOR4_ARRAY == 38);
-static_assert(Variant::VARIANT_MAX <= 256);
+static_assert(Variant::OBJECT == 24 && Variant::DICTIONARY == 27 && Variant::VARIANT_MAX <= 64);
 
 static_assert(Variant::RECT2 == 7 && Variant::TRANSFORM2D == 11 && Variant::PLANE == 14 && Variant::QUATERNION == 15 &&
 		Variant::AABB == 16 && Variant::BASIS == 17 && Variant::TRANSFORM3D == 18);
@@ -146,6 +146,7 @@ class Generator final : public GDScriptCodeGenerator {
 	Vector<uint32_t> parameter_repr;
 	uint32_t result_repr = 0;
 	bool implicit_result = false;
+	bool inline_dynamic = false;
 	bool explicit_void = false;
 	uint32_t projected_slot = UINT32_MAX;
 
@@ -163,8 +164,30 @@ class Generator final : public GDScriptCodeGenerator {
 	}
 
 	void declaration(uint32_t slot, const GDScriptDataType &type) {
-		if (unit.targets) {
+		if (unit.targets || type.script_type || type.has_container_element_types() || slot == UINT32_MAX) {
 			godot_llvm_declaration(out, slot, describe(type));
+		}
+	}
+
+	// Match TypeInfo's project-wide script names. Member indices here only
+	// identify self slots in the analysis, never offsets in the template.
+	uint32_t script_id(const GDScript *script) {
+		return script ? intern(script->get_fully_qualified_name()) + 1 : 0;
+	}
+
+	void describe_class(uint32_t script) {
+		if (unit.targets || unit.names.described_classes.has(script)) {
+			return;
+		}
+		unit.names.described_classes.insert(script);
+		for (const auto &entry : owner->debug_get_member_indices()) {
+			const auto &member = entry.value;
+			const auto &type = member.data_type;
+			const auto element = type.get_container_element_type_or_variant(tag(type) == Variant::DICTIONARY ? 1 : 0);
+			emit("infer_member", { intern(entry.key), id(Address(Address::MEMBER, member.index)),
+					member.getter ? intern(member.getter) + 1 : 0, uint32_t(bool(member.setter)),
+					tag(type), script_id(Object::cast_to<GDScript>(type.script_type)),
+					tag(element), script_id(Object::cast_to<GDScript>(element.script_type)) });
 		}
 	}
 
@@ -247,7 +270,11 @@ class Generator final : public GDScriptCodeGenerator {
 		if (GDScriptCompiler::aot_strip_debug) {
 			identity_match = identity_default(fn);
 		}
+		// Inlining a dynamic static call skips the parameter adapter.
+		// A zero builtin tag can also mean a constrained object parameter.
+		inline_dynamic = fn->is_static && implicit_result;
 		for (const auto *param : fn->parameters) {
+			inline_dynamic &= !param->type_constraint.is_hard_type() || param->type_constraint.kind == GDScriptParser::DataType::VARIANT;
 			parameter_repr.push_back(enum_repr(param->type_constraint));
 		}
 		if (!fn->body || fn->body->statements.size() != 1 || fn->body->statements[0]->type != Node::RETURN) {
@@ -664,6 +691,12 @@ class Generator final : public GDScriptCodeGenerator {
 		const String symbol = unit.prefix + itos(unit.next++);
 		binding.symbol = symbol;
 		godot_llvm_begin_function(out, symbol.utf8().get_data(), abi);
+		if (GDScriptCompiler::aot_strip_debug && !binding.qualified.is_empty()) {
+			const uint32_t script_id_owner = script_id(owner);
+			emit("infer_function", { unit.names.inference_id(binding.qualified), script_id_owner, uint32_t(inline_dynamic),
+					lambda_id ? 0 : intern(name) + 1, script_id(owner->get_base().ptr()) });
+			describe_class(script_id_owner);
+		}
 		if (unit.targets && !lambda_id) {
 			caller = unit.targets->getptr(binding.qualified);
 			if (caller && caller->tail_index >= 0) {
@@ -748,6 +781,9 @@ class Generator final : public GDScriptCodeGenerator {
 		if (value.get_type() == Variant::OBJECT) {
 			if (auto *script = Object::cast_to<GDScript>(value.get_validated_object())) {
 				classes.insert(slot, script);
+				if (GDScriptCompiler::aot_strip_debug) {
+					emit("infer_class", { id(Address(Address::CONSTANT, slot)), script_id(script), intern(SNAME("new")) });
+				}
 			}
 		}
 		if (value.get_type() == Variant::DICTIONARY) {
@@ -1163,6 +1199,18 @@ class Generator final : public GDScriptCodeGenerator {
 			dispatch(dst, name, args);
 		} else {
 			godot_llvm_reject(out, "dynamic script call");
+		}
+		if (GDScriptCompiler::aot_strip_debug && !pattern_only) {
+			const bool self = base.mode == Address::SELF || base.mode == Address::CLASS;
+			const bool constant = base.mode == Address::CONSTANT && classes.has(base.address);
+			GDScript *script = self ? owner : constant ? classes[base.address] : Object::cast_to<GDScript>(base.type.script_type);
+			if (script) {
+				const String key = unit.names.classes.resolve(script->get_fully_qualified_name(), name, false);
+				if (!key.is_empty()) {
+					emit("infer_call", { id(dst), id(base), intern(name), unit.names.inference_id(key), uint32_t(constant || base.mode == Address::CLASS) }, &args);
+					return;
+				}
+			}
 		}
 		emit("call", { id(dst), id(base), intern(name) }, &args);
 	}

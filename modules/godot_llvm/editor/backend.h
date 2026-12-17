@@ -10,7 +10,7 @@
 // finish_function returns symbol/reason via message. finish_script returns
 // published path via message and newline-separated names via symbols.
 // reject disables only the scalar specialization. vm_only also discards
-// the frame body. emit and control generate that body directly in LLVM.
+// the frame body. Frame events are copied until analysis and LLVM lowering.
 // emit receives fixed u32 operands (including interned names) and an
 // optional address vector (argc < 0 omits the vector from the C prototype).
 typedef struct AotExport AotExport;

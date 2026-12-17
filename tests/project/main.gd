@@ -337,6 +337,140 @@ static func transform_leaf(value: Variant) -> Variant:
 			return [value]
 
 
+static func inferred_square(x):
+	return x * x
+
+
+func inferred_motion(pos, velocity, delta):
+	var step = velocity * delta
+	return pos + step
+
+
+static func inferred_partial(x, _context, y):
+	return x * y + x
+
+
+func inferred_pairs(flag):
+	var a
+	var b
+	if flag:
+		a = Vector3.ONE
+		b = 2.5
+	else:
+		a = 10
+		b = 20
+	return a * b + a
+
+
+static func inferred_loop(seed, count):
+	var value = seed
+	for i in range(count):
+		if i == 1:
+			continue
+		if i == 5:
+			break
+		value = value + seed
+	return value
+
+
+func inferred_containers():
+	var values = [2, 4, 6]
+	var other = [3, 5]
+	var alias = values
+	var data = {-7: 2, 9000000: 1.5, "cost": 8}
+	var shared = data
+	var total = 0
+	for i in range(3):
+		total += values[i] * 2
+	var first = data[-7] * data[9000000]
+	alias[1] = 2.5
+	shared[-7] = 3.5
+	var mixed = [values[1] * 2, other[1] * 3, data[-7] * 4, data["cost"] * 2]
+	alias.resize(1)
+	shared.erase(-7)
+	var repeated = []
+	for i in range(3):
+		var fresh = [i + 1]
+		repeated.append(fresh[0] * 2)
+	return [total, first, mixed, values[-1], data.get(-7, 42), repeated]
+
+
+class InferredCard:
+	var points = 3
+	var reads = 0
+	var adjusted_score:
+		get:
+			reads += 1
+			return points + 1
+
+	func score():
+		return points
+
+
+class BonusCard extends InferredCard:
+	func score():
+		return 1.5
+
+
+func inferred_card_value(card):
+	return [card.points * 2, card.adjusted_score * 3, card.score() * 4, card.reads]
+
+
+func inferred_cards():
+	var card = InferredCard.new()
+	var cards = [card]
+	var first = inferred_card_value(cards[0])
+	var alias = card
+	alias.set("points", 2.5)
+	var second = inferred_card_value(card)
+	# A Callable can supply a subclass unseen at the original call sites.
+	var callback = inferred_card_value
+	return [first, second, callback.call(BonusCard.new())]
+
+
+var inferred_field = 3
+
+
+func inferred_samples(n, change):
+	var x = 10
+	var y = x * 2
+	var total = 0
+	for i in range(n):
+		if i == 1:
+			continue
+		total += i
+		if i > 5:
+			break
+	var items = [x, y]
+	var table = {"key": y}
+	var before = items[0] * table["key"] + inferred_field
+	var alias = items
+	alias[0] = 2.5
+	var after = items[0] * table["key"]
+	if change:
+		x = Vector3.ONE
+	if x is Vector3:
+		x = x * 2.0
+	elif typeof(x) == TYPE_INT:
+		x = x * 2
+	match typeof(x):
+		TYPE_INT:
+			x += 1
+		TYPE_VECTOR3:
+			x += Vector3.UP
+	var packed := PackedInt32Array([3, 5, 7])
+	var copy := packed
+	for index in range(3):
+		packed[index] += 2
+	var f = inferred_square
+	return [total, before, after, x, inferred_square(10), inferred_square(1.5),
+			f.call(Vector2(2, 3)), inferred_motion(Vector3.ONE, Vector3.UP, 0.5),
+			inferred_motion(3, 5, 2), inferred_pairs(change),
+			inferred_partial(2, self, 3), inferred_partial(2, items, 0.5),
+			packed, copy, packed[-1], inferred_containers(), inferred_cards(),
+			inferred_loop(3, 8), inferred_loop(1.25, 4), inferred_loop(7, 0)]
+
+
 func _ready() -> void:
 	if OS.get_cmdline_user_args().has("test-bfs"):
 		const Traversal = preload("res://fallback.gd")
@@ -512,5 +646,6 @@ func _ready() -> void:
 	var shapes := shape_samples(Color(0.25, 0.5, 0.75, 0.5), Vector3(-1.25, 0.5, 1.75), 7)
 	print("SHAPE_SAMPLES ", var_to_bytes(shapes).hex_encode())
 	print("ARRAY_SAMPLES ", var_to_bytes(array_samples([])).hex_encode())
+	print("INFERENCE_SAMPLES ", var_to_bytes([inferred_samples(8, true), inferred_samples(4, false)]).hex_encode())
 	print("GODOT_LLVM_PASS ", count, " ", loops(6), " ", digits(1234))
 	get_tree().quit(0)

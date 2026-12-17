@@ -3,12 +3,14 @@
 mod dictionary;
 mod frame;
 mod function;
+mod inference;
 mod llvm;
 mod math;
 mod native;
 mod profile;
 
 use function::{Address, Function};
+use inference::Event;
 use inkwell::{
     OptimizationLevel,
     builder::BuilderError,
@@ -61,9 +63,17 @@ fn module<'c>(ctx: &'c Context, machine: &TargetMachine, name: &str) -> Module<'
 struct Frame<'c> {
     function: std::result::Result<Function<'c>, String>,
     native: Option<native::Native<'c>>,
+    program: inference::Program,
     line: u32,
 }
 impl<'c> Frame<'c> {
+    fn record(&mut self, event: Event) -> Result<()> {
+        if let Some(native) = &mut self.native {
+            self.program.record(native, event)?;
+        }
+        Ok(())
+    }
+
     fn apply(&mut self, emit: impl FnOnce(&mut Function<'c>) -> Result<()>) -> Result<()> {
         if let Ok(f) = &mut self.function {
             match emit(f) {
@@ -110,6 +120,7 @@ struct Export {
     release: bool,
     opt_level: i32,
     profile: std::rc::Rc<profile::Profile>,
+    inference: inference::Project,
     use_lto: bool,
     lto: Vec<inkwell::memory_buffer::MemoryBuffer<'static>>,
     script: Option<OwnedScript>,
@@ -155,6 +166,15 @@ impl Export {
             // During discovery exact static integer self calls use the real
             // symbol. Accept a reduction only if LLVM removes every call.
             frame.apply(|f| eliminate_recursion(machine, f))?;
+            if let Some(native) = &mut frame.native {
+                if !frame.function.as_ref().is_ok_and(|f| !f.guarded) {
+                    let report = frame.program.lower(native, &self.inference)?;
+                    if let Err(reason) = &mut frame.function {
+                        reason.push_str(&report);
+                    }
+                }
+                self.inference.collect(frame.program);
+            }
             let (module, symbol, reason) = match (frame.function, frame.native) {
                 (Ok(f), native) => {
                     // A failed field or enum check selects the original frame
@@ -282,6 +302,7 @@ extern "C" fn godot_llvm_profile(ptr: *mut Export, digest: *const c_char, lto: b
     invoke(ptr, |e| {
         e.use_lto = e.release && lto;
         e.profile = std::rc::Rc::new(profile::Profile::load(&input(digest)?)?);
+        e.inference.resolve(&e.profile);
         Ok(())
     })
 }
@@ -372,8 +393,15 @@ extern "C" fn godot_llvm_direct(
         e.frame(|fr| {
             let name = input(symbol)?;
             let args = unsafe { call_args(args, n)? };
-            if let Some(native) = &mut fr.native {
-                native.direct(dst, &name, base, method, script, args)?;
+            if fr.native.is_some() {
+                fr.record(Event::Direct(
+                    dst,
+                    name.clone(),
+                    base,
+                    method,
+                    script,
+                    args.to_vec(),
+                ))?;
             }
             fr.apply(|f| {
                 if script != u32::MAX {
@@ -467,6 +495,7 @@ extern "C" fn godot_llvm_begin_export(
         } else {
             0
         },
+        inference: Default::default(),
         use_lto: false,
         lto: vec![],
         profile: Default::default(),
@@ -548,12 +577,13 @@ extern "C" fn godot_llvm_begin_function(ptr: *mut Export, name: *const c_char, r
             .as_mut()
             .ok_or_else(|| fatal("no active script"))?
             .with_dependent_mut(|c, s| {
-                // Both candidates consume live compiler events. Only the selected
-                // module is linked, so no event stream needs to be recorded.
+                // Keep owned frame events until backedges and all exits are known.
+                // The exact typed candidate still consumes events as they arrive.
                 let mut native =
                     native::Native::new(c, module(c, machine, &symbol), symbol.clone())?;
                 native.inline = e.release && frame::bitcode(&native.module).is_some();
                 native.profile = e.profile.clone();
+                let program = inference::Program::new(symbol.clone());
                 let f = match Function::new(c, module(c, machine, &symbol), symbol, result) {
                     Ok(f) => Ok(f),
                     Err(Error::Unsupported(r)) => Err(r),
@@ -562,6 +592,7 @@ extern "C" fn godot_llvm_begin_function(ptr: *mut Export, name: *const c_char, r
                 s.stack.push(Frame {
                     function: f,
                     native: Some(native),
+                    program,
                     line: 0,
                 });
                 Ok(())
@@ -599,8 +630,16 @@ extern "C" fn godot_llvm_declaration(ptr: *mut Export, slot: u32, id: u32) -> i3
                 .stack
                 .last_mut()
                 .ok_or_else(|| fatal("missing declaration scope"))?;
-            if let Some(native) = &mut fr.native {
-                native.declarations.insert(slot, info);
+            if fr.native.is_some() {
+                let element = if info.builtin == 27 {
+                    info.value
+                } else {
+                    info.element
+                };
+                let element = s.types.get(element.wrapping_sub(1) as usize);
+                let tag = element.filter(|t| t.kind == 1).map_or(0, |t| t.builtin);
+                let script = element.map_or(0, |t| t.script);
+                fr.record(Event::Declare(slot, info, tag, script))?;
             }
             fr.apply(|f| {
                 f.declarations.insert(slot, info);
@@ -633,6 +672,7 @@ extern "C" fn godot_llvm_parameter(ptr: *mut Export, a: Address) -> i32 {
                 .stack
                 .last_mut()
                 .ok_or_else(|| fatal("parameter outside function"))?;
+            fr.program.params.push(a);
             fr.apply(|f| {
                 if a.ty & !255 == 0x400
                     && let Some(decl) = f.declarations.get(&(a.kind << 28 | a.index))
@@ -703,6 +743,7 @@ extern "C" fn godot_llvm_vm_only(ptr: *mut Export, reason: *const c_char) -> i32
     })
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct AotCase {
     key: i64,
@@ -720,13 +761,13 @@ extern "C" fn godot_llvm_switch(
 ) -> i32 {
     invoke(ptr, |e| {
         e.frame(|fr| {
-            if let Some(f) = &mut fr.native {
+            if fr.native.is_some() {
                 if cases.is_null() || count == 0 || arms == 0 || arms > count.saturating_add(1) {
                     return Err(fatal("invalid match table"));
                 }
                 // The editor keeps this array alive for the synchronous call.
                 let cases = unsafe { std::slice::from_raw_parts(cases, count as usize) };
-                f.integer_match(src, cases, arms, fallback)?;
+                fr.record(Event::Switch(src, cases.to_vec(), arms, fallback))?;
             }
             Ok(())
         })
@@ -737,8 +778,8 @@ extern "C" fn godot_llvm_switch(
 extern "C" fn godot_llvm_control(ptr: *mut Export, action: *const c_char, dst: u32) -> i32 {
     invoke(ptr, |e| {
         e.frame(|fr| {
-            if let Some(f) = &mut fr.native {
-                f.control(&input(action)?, dst)?;
+            if fr.native.is_some() {
+                fr.record(Event::Control(input(action)?, dst))?;
             }
             Ok(())
         })
@@ -767,9 +808,9 @@ extern "C" fn godot_llvm_emit(
     }
     invoke(ptr, |e| {
         e.frame(|fr| {
-            if let Some(f) = &mut fr.native {
+            if fr.native.is_some() {
                 let args = (argc >= 0).then(|| copy(args, argc as u32)).transpose()?;
-                f.emit(&input(helper)?, &copy(fixed, count)?, args.as_deref())?;
+                fr.record(Event::Emit(input(helper)?, copy(fixed, count)?, args))?;
             }
             Ok(())
         })
@@ -809,6 +850,7 @@ extern "C" fn godot_llvm_vector_constant(
                 .collect::<Vec<_>>();
             let value = inkwell::types::VectorType::const_vector(&elements).into();
             if let Some(native) = &mut fr.native {
+                fr.program.constant(index, tag, 0);
                 native.literal(index, tag, value);
             }
             fr.apply(|f| {
@@ -829,6 +871,7 @@ extern "C" fn godot_llvm_constant(ptr: *mut Export, index: u32, tag: u32, bits: 
     invoke(ptr, |e| {
         e.frame(|fr| {
             if let Some(native) = &mut fr.native {
+                fr.program.constant(index, tag, bits);
                 native.constant(index, tag, bits);
             }
             fr.apply(|f| {
@@ -861,8 +904,14 @@ extern "C" fn godot_llvm_math(
                 // The editor keeps the argument array alive for this call.
                 unsafe { std::slice::from_raw_parts(args, count as usize) }
             };
-            if let Some(native) = &mut fr.native {
-                native.math(dst, method != 0, &name, index, args)?;
+            if fr.native.is_some() {
+                fr.record(Event::Math(
+                    dst,
+                    method != 0,
+                    name.clone(),
+                    index,
+                    args.to_vec(),
+                ))?;
             }
             fr.apply(|f| {
                 f.start()?;

@@ -79,6 +79,18 @@ struct NamePool {
 	String vm_only;
 	bool report_types = false;
 	ClassIndex classes;
+	// Compiler-only identities shared between discovery and lowering.
+	HashMap<String, uint32_t> inference_ids;
+	HashSet<uint32_t> described_classes;
+	uint32_t inference_id(const String &key) {
+		if (const uint32_t *id = inference_ids.getptr(key)) {
+			return *id;
+		}
+		const uint32_t id = inference_ids.size() + 1;
+		inference_ids.insert(key, id);
+		return id;
+	}
+
 	HashMap<String, int> frame_groups;
 	HashMap<String, Vector<AotField>> layouts;
 	HashMap<StringName, uint32_t> ids;

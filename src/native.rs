@@ -1,6 +1,7 @@
 //! LLVM lowering for functions that use a Godot Variant stack. The only
 //! persistent data crossing suspension points is in that stack. The entry
 //! switch selects a continuation, including on repeated awaits in loops.
+mod specialize;
 use crate::{
     AotCase, Result, fatal,
     function::{self, Address, BOOL, FLOAT, INT},
@@ -24,12 +25,19 @@ use std::{
     collections::{BTreeMap, HashMap},
 };
 
+enum ReadFallback {
+    Get,
+    ArrayIndex(u32),
+    Dictionary(u32),
+    Method(u32, u32, Vec<u32>, u32),
+}
+
 struct Lookup {
     base: u32,
     key: u32,
     shape: u32,
-    // None is indexing. Methods carry the original operands for deopt.
-    method: Option<(u32, u32, Vec<u32>)>,
+    array: bool,
+    fallback: ReadFallback,
 }
 
 // Only the value, never the borrowed buffer pointer, survives a store.
@@ -122,10 +130,12 @@ enum Operation {
         script: u32,
     },
     PackedRead {
+        nonnegative: bool,
         base: u32,
         packed: u32,
     },
     PackedWrite {
+        nonnegative: bool,
         packed: u32,
     },
     Contains {
@@ -146,7 +156,7 @@ enum Operation {
         method: u32,
         script: u32,
     },
-    Binary(u32),
+    Binary(u32, Vec<(u32, u32)>),
     Unary(u32),
     Builtin {
         method: bool,
@@ -169,7 +179,7 @@ impl Expression {
             && !self.dynamic
             && matches!(
                 self.op,
-                Operation::Binary(_)
+                Operation::Binary(..)
                     | Operation::Unary(_)
                     | Operation::Component { .. }
                     | Operation::Construct
@@ -193,7 +203,7 @@ impl Expression {
             Operation::PackedRead { base, .. } => stable(*base) && stable(self.inputs[0].0),
             Operation::Lookup(q) => {
                 // Scalar, String or StringName key, checked by dict_payload.
-                q.method.is_none()
+                matches!(q.fallback, ReadFallback::Dictionary(_))
                     && stable(q.base)
                     && stable(q.key)
                     && matches!((q.shape >> 8) & 255, BOOL | INT | FLOAT | 4 | 21)
@@ -211,7 +221,7 @@ fn id(a: Address) -> u32 {
     a.kind << 28 | a.index
 }
 
-fn binary_type(op: u32, left: u32, right: u32) -> Option<u32> {
+pub(crate) fn binary_type(op: u32, left: u32, right: u32) -> Option<u32> {
     if matches!(op, 0 | 1 | 20..=22) && left == BOOL && right == BOOL {
         return Some(BOOL);
     }
@@ -269,6 +279,11 @@ pub struct Native<'c> {
     pub profile: std::rc::Rc<profile::Profile>,
     miss: Option<PointerValue<'c>>,
     pub inline: bool,
+    pub inferred: HashMap<u32, crate::inference::Hint>,
+    pub versions: usize,
+    pub pairs: Vec<(u32, u32)>,
+    pub splits: usize,
+    pub collection_reads: usize,
     required: [Cell<u32>; 2],
     limits: Option<[u32; 2]>,
     branches: u32,
@@ -327,6 +342,11 @@ impl<'c> Native<'c> {
             profile: Default::default(),
             miss: None,
             inline: false,
+            inferred: HashMap::new(),
+            versions: 0,
+            pairs: vec![],
+            splits: 0,
+            collection_reads: 0,
             required: Default::default(),
             limits: None,
             branches: 0,
@@ -444,7 +464,9 @@ impl<'c> Native<'c> {
         {
             return info.builtin;
         }
-        self.constants.get(&slot).map_or(0, |v| v.0)
+        self.constants
+            .get(&slot)
+            .map_or_else(|| self.inferred.get(&slot).map_or(0, |h| h.tag), |v| v.0)
     }
 
     fn hint(&self, slot: u32, tag: u32) -> u32 {
@@ -469,7 +491,7 @@ impl<'c> Native<'c> {
             if !e.dynamic
                 || e.dst >> 28 != function::TEMPORARY
                 || e.tag != FLOAT
-                || !matches!(e.op, Operation::Binary(8))
+                || !matches!(e.op, Operation::Binary(8, ..))
                 || e.inputs[0].1 != FLOAT
                 || !matches!(e.inputs[1].1, INT | FLOAT)
                 || e.inputs[0].0 == e.inputs[1].0
@@ -746,6 +768,7 @@ impl<'c> Native<'c> {
                     _ => return Err(fatal("invalid packed element")),
                 };
                 let write = helper == "packed_set";
+                let nonnegative = self.inferred.get(&index).is_some_and(|h| h.nonnegative);
                 if !self.inline || tag != element || (!write && value >> 28 != function::TEMPORARY)
                 {
                     self.flush(Sink::Slot)?;
@@ -758,13 +781,20 @@ impl<'c> Native<'c> {
                 let (dst, op, inputs) = if write {
                     (
                         base,
-                        Operation::PackedWrite { packed },
+                        Operation::PackedWrite {
+                            packed,
+                            nonnegative,
+                        },
                         vec![(value, tag), (index, INT)],
                     )
                 } else {
                     (
                         value,
-                        Operation::PackedRead { base, packed },
+                        Operation::PackedRead {
+                            base,
+                            packed,
+                            nonnegative,
+                        },
                         vec![(index, INT)],
                     )
                 };
@@ -799,7 +829,8 @@ impl<'c> Native<'c> {
                             base,
                             key,
                             shape,
-                            method: None,
+                            array: false,
+                            fallback: ReadFallback::Dictionary(shape),
                         }),
                         inputs: vec![],
                     },
@@ -822,7 +853,8 @@ impl<'c> Native<'c> {
                             base,
                             key,
                             shape,
-                            method: Some((op, name, ids.to_vec())),
+                            array: false,
+                            fallback: ReadFallback::Method(op, name, ids.to_vec(), shape),
                         }),
                         inputs: vec![],
                     },
@@ -852,7 +884,9 @@ impl<'c> Native<'c> {
                 self.flush(Sink::Slot)?;
                 self.call(helper, fixed, operands)
             }
-            ("typed_assign", &[dst, src, tag]) => {
+            // An inferred copy uses the same guarded SSA path but is not
+            // evidence for hoisting a loop invariant across a dynamic store.
+            ("typed_assign" | "inferred_assign", &[dst, src, tag]) => {
                 if (matches!(tag, INT | FLOAT) || function::lanes(tag).is_some())
                     && ((self.inline
                         && dst >> 28 == function::LOCAL
@@ -960,10 +994,10 @@ impl<'c> Native<'c> {
                         self.call("profile_tags", &[site, lhs, rhs], None)?;
                     }
                     if let Some((a, b)) = self.profile.tags(site) {
-                        if left == 0 {
+                        if left == 0 && !self.inferred.get(&lhs).is_some_and(|h| h.exact) {
                             hints.0 = a;
                         }
-                        if right == 0 {
+                        if right == 0 && !self.inferred.get(&rhs).is_some_and(|h| h.exact) {
                             hints.1 = b;
                         }
                     }
@@ -989,6 +1023,9 @@ impl<'c> Native<'c> {
                         },
                         expected,
                     );
+                }
+                if !self.pairs.is_empty() && !self.pairs.contains(&hints) {
+                    hints = self.pairs[0];
                 }
                 let (mut l, mut r) = hints;
                 if self.inline
@@ -1060,12 +1097,13 @@ impl<'c> Native<'c> {
                     r = predict(l);
                 }
                 let tag = binary_type(op, l, r).unwrap_or(0);
+                let pairs = std::mem::take(&mut self.pairs);
                 self.enqueue(
                     Expression {
                         dst,
                         dynamic: expected == 0,
                         tag,
-                        op: Operation::Binary(op),
+                        op: Operation::Binary(op, pairs),
                         inputs: vec![(lhs, l), (rhs, r)],
                     },
                     expected,
@@ -1121,6 +1159,18 @@ impl<'c> Native<'c> {
     }
 
     fn enqueue(&mut self, e: Expression, expected: u32) -> Result<()> {
+        // Dynamic locals can change representation mid-expression.
+        // Commit the previous version before reusing its slot under a
+        // different tag, including reads predicted by a profile.
+        if self.chain.iter().any(|old| {
+            matches!(old.op, Operation::Assign)
+                && ((e.dst == old.dst && e.tag != old.tag)
+                    || e.inputs
+                        .iter()
+                        .any(|&(slot, tag)| slot == old.dst && tag != old.tag))
+        }) {
+            self.flush(Sink::Slot)?;
+        }
         let eligible =
             e.tag != 0 && (expected == 0 || expected == e.tag) && matches!(e.dst >> 28, 2 | 4..=6);
         if self.literal_array.is_some() || !eligible {
@@ -1219,17 +1269,20 @@ impl<'c> Native<'c> {
                 self.call("container", array, Some(items))?;
                 self.call("binary", &[e.dst, 24, ids[0], array[0]], None)
             }
-            Operation::Lookup(q) => {
-                if let Some((op, name, ids)) = &q.method {
-                    self.call(
-                        "dict_method",
-                        &[e.dst, q.base, *op, *name, q.shape],
-                        Some(ids),
-                    )
-                } else {
-                    self.call("dict_get", &[e.dst, q.base, q.key, q.shape], None)
+            Operation::Lookup(q) => match &q.fallback {
+                ReadFallback::Get => self.call("get", &[e.dst, q.base, q.key], None),
+                ReadFallback::ArrayIndex(i) => {
+                    self.call("array_index", &[e.dst, q.base, *i, q.key], None)
                 }
-            }
+                ReadFallback::Dictionary(shape) => {
+                    self.call("dict_get", &[e.dst, q.base, q.key, *shape], None)
+                }
+                ReadFallback::Method(op, name, ids, shape) => self.call(
+                    "dict_method",
+                    &[e.dst, q.base, *op, *name, *shape],
+                    Some(ids),
+                ),
+            },
             Operation::Assign => self.call("assign", &[e.dst, ids[0], 0], None),
             Operation::Component { index, .. } => {
                 self.call("get_named", &[e.dst, ids[0], *index], None)
@@ -1245,7 +1298,7 @@ impl<'c> Native<'c> {
             Operation::Direct { base, method, .. } => {
                 self.call("call", &[e.dst, *base, *method], Some(&ids))
             }
-            Operation::Binary(op) => self.call("binary", &[e.dst, *op, ids[0], ids[1]], None),
+            Operation::Binary(op, ..) => self.call("binary", &[e.dst, *op, ids[0], ids[1]], None),
             Operation::Unary(op) => self.call("unary", &[e.dst, *op, ids[0]], None),
             Operation::Builtin {
                 method: true,
@@ -1399,6 +1452,70 @@ impl<'c> Native<'c> {
         self.load_numeric(ptr, tag)
     }
 
+    pub(crate) fn collection_read(
+        &mut self,
+        name: &str,
+        fixed: &[u32],
+        args: Option<&[u32]>,
+        access: crate::inference::Access,
+    ) -> Result<bool> {
+        let (dst, base, key, fallback) = match (name, fixed) {
+            ("get", &[dst, base, key]) => (dst, base, key, ReadFallback::Get),
+            ("array_index", &[dst, base, index, key]) => {
+                (dst, base, key, ReadFallback::ArrayIndex(index))
+            }
+            ("dict_get", &[dst, base, key, shape]) => {
+                (dst, base, key, ReadFallback::Dictionary(shape))
+            }
+            ("dict_method", &[dst, base, 2, method, shape])
+                if args.is_some_and(|a| !a.is_empty()) =>
+            {
+                let args = args.unwrap();
+                (
+                    dst,
+                    base,
+                    args[0],
+                    ReadFallback::Method(2, method, args.to_vec(), shape),
+                )
+            }
+            _ => return Ok(false),
+        };
+        if self.frozen.contains_key(&base) {
+            return Ok(false);
+        }
+        let tag = access.shape & 255;
+        if dst >> 28 != function::TEMPORARY || !matches!(tag, INT | FLOAT | 5 | 9 | 12) {
+            if access.array && access.shape & 256 != 0 && name == "get" {
+                self.emit("array_index", &[dst, base, u32::MAX, key], None)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        // Materialize the receiver and key first. On a type or bounds miss
+        // replay the exact source helper, including get(key, default).
+        self.flush(Sink::Slot)?;
+        self.invariants = None;
+        self.recursive = None;
+        self.collection_reads += 1;
+        self.enqueue(
+            Expression {
+                dst,
+                dynamic: true,
+                tag,
+                op: Operation::Lookup(Lookup {
+                    base,
+                    key,
+                    shape: access.shape,
+                    array: access.array,
+                    fallback,
+                }),
+                inputs: vec![],
+            },
+            tag,
+        )?;
+        Ok(true)
+    }
+
     fn lookup(&self, query: &Lookup, tag: u32, slow: BasicBlock<'c>) -> Result<BasicValueEnum<'c>> {
         let p = self.ctx.ptr_type(Default::default());
         let i = self.ctx.i32_type();
@@ -1420,7 +1537,7 @@ impl<'c> Native<'c> {
                 .try_as_basic_value()
                 .unwrap_basic()
                 .into_pointer_value();
-            if let Some((op, _, args)) = &query.method {
+            if let ReadFallback::Method(op, _, args, _) = &query.fallback {
                 if *op == 1 {
                     return Ok(self.b.build_is_not_null(hit, "present")?.into());
                 }
@@ -1441,7 +1558,11 @@ impl<'c> Native<'c> {
             // intervene before the resulting payload has been loaded.
             self.publish(query.key)?;
             self.publish(query.base)?;
-            let name = "godot_llvm_rt_dict_payload";
+            let name = if query.array {
+                "godot_llvm_rt_array_payload"
+            } else {
+                "godot_llvm_rt_dict_payload"
+            };
             let callee = crate::llvm::function(
                 &self.module,
                 name,
@@ -1661,25 +1782,36 @@ impl<'c> Native<'c> {
     // evaluation on a miss. No copy of the dynamic tail per specialization.
     fn alternatives(&mut self, chain: &[Expression], done: BasicBlock<'c>) -> Result<()> {
         use function::{VECTOR2, VECTOR3, VECTOR4};
-        if !(2..=4).contains(&chain.len())
+        let first = &chain[0];
+        let Operation::Binary(_, ref pairs) = first.op else {
+            return Ok(());
+        };
+        let split = pairs.len() >= 2;
+        if chain.len() > 4
+            || (!split && chain.len() < 2)
             || !chain.iter().all(|e| {
                 e.dynamic
                     && e.dst >> 28 == function::TEMPORARY
-                    && matches!(e.op, Operation::Binary(6..=9))
+                    && matches!(e.op, Operation::Binary(6..=9, ..))
             })
         {
             return Ok(());
         }
-        let first = &chain[0];
         let fallback = self.block("generic");
         for e in &chain[..chain.len() - 1] {
             self.payload(e.dst, 0, fallback, false)?;
         }
-        self.call("pair", &[first.inputs[0].0, first.inputs[1].0], None)?;
+        // With one alternative its payload guards already select the
+        // right representation, so no separate runtime tag query is needed.
+        let key = if pairs.len() == 2 && pairs.contains(&(first.inputs[0].1, first.inputs[1].1)) {
+            None
+        } else {
+            self.call("pair", &[first.inputs[0].0, first.inputs[1].0], None)?;
+            self.status.take()
+        };
         let dispatch = self.b.get_insert_block().unwrap();
-        let key = self.status.take().unwrap();
         let mut cases = Vec::new();
-        for (x, y) in [
+        let default_pairs = [
             (INT, INT),
             (FLOAT, INT),
             (INT, FLOAT),
@@ -1687,27 +1819,29 @@ impl<'c> Native<'c> {
             (VECTOR2, VECTOR2),
             (VECTOR3, VECTOR3),
             (VECTOR4, VECTOR4),
-        ] {
+        ];
+        for &(x, y) in if split {
+            pairs.as_slice()
+        } else {
+            &default_pairs
+        } {
             if (x, y) == (first.inputs[0].1, first.inputs[1].1) {
                 continue;
             }
+            if first.inputs[0].0 == first.inputs[1].0 && x != y {
+                continue;
+            }
+            let mut tags = HashMap::from([(first.inputs[0].0, x), (first.inputs[1].0, y)]);
             let mut types = Vec::new();
-            for (i, e) in chain.iter().enumerate() {
-                let Operation::Binary(op) = e.op else {
+            for e in chain {
+                let Operation::Binary(op, ..) = e.op else {
                     unreachable!()
                 };
-                let inputs = if i == 0 {
-                    [x, y]
-                } else {
-                    let tag = |j: usize| {
-                        if e.inputs[j].0 == chain[i - 1].dst {
-                            types[i - 1]
-                        } else {
-                            e.inputs[j].1
-                        }
-                    };
-                    [tag(0), tag(1)]
+                let mut tag = |j: usize| {
+                    let (slot, default) = e.inputs[j];
+                    *tags.entry(slot).or_insert(default)
                 };
+                let inputs = [tag(0), tag(1)];
                 if !inputs
                     .iter()
                     .all(|&t| matches!(t, INT | FLOAT | VECTOR2 | VECTOR3 | VECTOR4))
@@ -1717,6 +1851,7 @@ impl<'c> Native<'c> {
                 let Some(t) = binary_type(op, inputs[0], inputs[1]) else {
                     break;
                 };
+                tags.insert(e.dst, t);
                 types.push(t);
             }
             if types.len() != chain.len() {
@@ -1725,27 +1860,26 @@ impl<'c> Native<'c> {
             let block = self.block("pair");
             cases.push((self.int((x << 8) | y), block));
             self.at(block);
-            let mut prev = None;
+            let mut values = HashMap::new();
             for (i, e) in chain.iter().enumerate() {
-                let Operation::Binary(op) = e.op else {
+                let Operation::Binary(op, ..) = e.op else {
                     unreachable!()
                 };
-                let operand = |j: usize| {
+                let mut operand = |j: usize| -> Result<BasicValueEnum<'c>> {
                     let (id, tag) = e.inputs[j];
-                    if let Some((slot, v)) = prev
-                        && id == slot
-                    {
+                    if let Some(&v) = values.get(&id) {
                         return Ok(v);
                     }
-                    self.read(id, if i == 0 { [x, y][j] } else { tag }, fallback)
+                    let value = self.read(id, if i == 0 { [x, y][j] } else { tag }, fallback)?;
+                    values.insert(id, value);
+                    Ok(value)
                 };
                 let math = math::Math::new(self.ctx, &self.b, &self.module);
-                prev = Some((
-                    e.dst,
-                    math.binary(types[i], op, operand(0)?, operand(1)?, Some(fallback))?,
-                ));
+                let result = math.binary(types[i], op, operand(0)?, operand(1)?, Some(fallback))?;
+                values.insert(e.dst, result);
             }
-            let (dst, value) = prev.unwrap();
+            let dst = chain.last().unwrap().dst;
+            let value = values[&dst];
             let out = self.payload(dst, *types.last().unwrap(), fallback, true)?;
             self.b
                 .build_store(out, value)?
@@ -1753,8 +1887,15 @@ impl<'c> Native<'c> {
                 .map_err(fatal)?;
             self.jump(done)?;
         }
+        if split && !cases.is_empty() {
+            self.splits += 1;
+        }
         self.at(dispatch);
-        self.b.build_switch(key, fallback, &cases)?;
+        if let Some(key) = key {
+            self.b.build_switch(key, fallback, &cases)?;
+        } else {
+            self.jump(cases.first().map_or(fallback, |&(_, block)| block))?;
+        }
         self.at(fallback);
         Ok(())
     }
@@ -1785,8 +1926,8 @@ impl<'c> Native<'c> {
         // value through the same guarded loads as a longer chain.
         if chain.len() == 1
             && sink == Sink::Slot
-            && (!self.inline || last.dynamic && !matches!(last.op, Operation::Binary(_)))
-            && matches!(last.op, Operation::NumericCast | Operation::Unary(_) | Operation::Binary(0..=8 | 16..=18))
+            && (!self.inline || last.dynamic && !matches!(last.op, Operation::Binary(..)))
+            && matches!(last.op, Operation::NumericCast | Operation::Unary(_) | Operation::Binary(0..=8 | 16..=18, ..))
             && math::transform_width(last.inputs[0].1).is_none()
         {
             self.mark_miss(Miss::Isolated)?;
@@ -1831,7 +1972,7 @@ impl<'c> Native<'c> {
                 self.at(checked);
             }
             if i == 0
-                && let Operation::PackedRead { base, packed } = e.op
+                && let Operation::PackedRead { base, packed, .. } = e.op
                 && let Some(prev) = &stored
                 && (base, e.inputs[0].0, packed) == (prev.base, prev.index, prev.packed)
             {
@@ -1924,9 +2065,13 @@ impl<'c> Native<'c> {
                     }
                     self.load_numeric(ptr, e.tag)?
                 }
-                Operation::PackedRead { base, packed } => {
+                Operation::PackedRead {
+                    base,
+                    packed,
+                    nonnegative,
+                } => {
                     let key = e.inputs[0].0;
-                    let update = matches!(last.op, Operation::PackedWrite { packed: t } if t == *packed)
+                    let update = matches!(last.op, Operation::PackedWrite { packed: t,.. } if t == *packed)
                         && last.dst == *base
                         && last.inputs[1].0 == key
                         && matches!(
@@ -1940,21 +2085,33 @@ impl<'c> Native<'c> {
                                     || matches!(op.op, Operation::Assign)
                                         && op.dst >> 28 == function::LOCAL)
                         });
-                    let ptr =
-                        self.packed_at(*base, *packed, args[0].into_int_value(), update, slow)?;
+                    let ptr = self.packed_at(
+                        *base,
+                        *packed | (u32::from(*nonnegative) << 8),
+                        args[0].into_int_value(),
+                        update,
+                        slow,
+                    )?;
                     if update {
                         writable = Some(ptr);
                     }
                     self.packed_value(ptr, *packed, e.tag, None)?
                 }
-                Operation::PackedWrite { packed } => {
+                Operation::PackedWrite {
+                    packed,
+                    nonnegative,
+                } => {
                     // A write always ends its chain. No deoptimization after the store.
                     debug_assert_eq!(i + 1, chain.len());
                     let ptr = match writable {
                         Some(ptr) => ptr,
-                        None => {
-                            self.packed_at(e.dst, *packed, args[1].into_int_value(), true, slow)?
-                        }
+                        None => self.packed_at(
+                            e.dst,
+                            *packed | (u32::from(*nonnegative) << 8),
+                            args[1].into_int_value(),
+                            true,
+                            slow,
+                        )?,
                     };
                     self.packed_value(ptr, *packed, e.tag, Some(args[0]))?
                 }
@@ -2016,10 +2173,12 @@ impl<'c> Native<'c> {
                     function::call_direct(self.ctx, &self.module, &self.b, symbol, e.tag, &args)?
                 }
 
-                Operation::Binary(8) if math::transform_width(e.inputs[0].1).is_some() => {
+                Operation::Binary(8, ..) if math::transform_width(e.inputs[0].1).is_some() => {
                     math.transform(args[0], args[1])?
                 }
-                Operation::Binary(op) => math.binary(e.tag, *op, args[0], args[1], Some(slow))?,
+                Operation::Binary(op, ..) => {
+                    math.binary(e.tag, *op, args[0], args[1], Some(slow))?
+                }
                 Operation::Unary(op) => math.unary(*op, e.tag, args[0])?,
                 Operation::Builtin {
                     method: true, name, ..
@@ -2121,7 +2280,7 @@ impl<'c> Native<'c> {
         let slow_block = self.b.get_insert_block().unwrap();
         self.jump(done)?;
         self.at(done);
-        if let Operation::PackedWrite { packed } = last.op {
+        if let Operation::PackedWrite { packed, .. } = last.op {
             let cached = self.b.build_phi(value.get_type(), "stored")?;
             cached.add_incoming(&[
                 (&value, fast_block),
