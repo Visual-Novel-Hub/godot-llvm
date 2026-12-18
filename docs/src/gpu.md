@@ -17,7 +17,8 @@ the programs used in your scenes.
 
 ## Platforms and drivers
 
-The table describes the [release editors](install.md) and the target templates you can build from this tag.
+The table lists the drivers available when building a game from this checkout.
+Check the [release editors](install.md) separately for host support.
 The editor and game can use different drivers. Include the required driver and renderer in each game template.
 
 | Target | Forward+ and Mobile | Compatibility | Build and test |
@@ -27,10 +28,11 @@ The editor and game can use different drivers. Include the required driver and r
 | Linux | Vulkan | OpenGL | Build the editor and [Linux template](desktop.md#macos-and-linux) from source. Check the Vulkan driver on the target. |
 | Windows | Vulkan, optional Direct3D 12 | OpenGL | The Windows ZIP uses `d3d12=no`. For Direct3D 12, build with its dependencies and `d3d12=yes`. See [Windows](desktop.md#windows). |
 | Android | Vulkan | OpenGL ES 3 | Build a library for each [Android ABI](android.md). Test the APK on the target GPU. |
+| iPhone and iPad, ARM64 | Metal | OpenGL ES 3 | [Export an Xcode project](ios.md) on macOS. Sign and run it on a device to check Metal. |
+| iOS Simulator on Apple Silicon | Unsupported | OpenGL ES 3 | Use the [simulator library](ios.md#choose-a-target) and select Compatibility for mobile. |
 | Web | WebGPU | WebGL 2 | Build a [Web template](web.md) with Emscripten. Check the browser log after startup. |
-| iOS | No export target | No export target | The godot-llvm exporter cannot produce an iOS game. |
 
-The browser uses the Web row even on Android or macOS.
+Browser games use the Web row on every platform.
 The desktop option `webgpu=yes` adds a shader baker to the editor. It does not select WebGPU for a desktop game.
 Check the startup log for the active graphics API, renderer and device.
 A successful object build alone does not establish GPU support.
@@ -82,8 +84,7 @@ Test custom shaders on every required browser and adapter.
 
 | Path | Selection | Result |
 |---|---|---|
-| Standard desktop or Android | Use the normal editor and target template. | Godot uses its graphics backend. The [Compatibility baker](gpu.md#bake-compatibility-shaders)
-packages vertex and fragment GLSL together. The driver compiles and links each pair. |
+| Desktop, Android and iOS | Select the driver in the target template. | With Compatibility, the driver compiles and links each vertex and fragment shader pair. |
 | [Compatibility baking](#bake-compatibility-shaders) | An MLIR editor with OpenGL and a Compatibility export preset. | The pack carries optimized GLSL for built-in effects, materials and recorded variants. |
 | Experimental MLIR | Enabled by default in source builds with RenderingDevice. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
 | WebGPU at startup | Use `scripts/export_web.py` with `--runtime`. | The Web template converts uncached stages to WGSL in the browser. |
@@ -103,7 +104,7 @@ destination even when the editor uses a different graphics API.
 |---|---|---|---|
 | Desktop and mobile RenderingDevice | 1.6 | Vulkan 1.3 | Native driver backend, including Metal and Direct3D 12 |
 | WebGPU | 1.3 | Vulkan 1.1 | WebGPU resource adaptation and Tint conversion to WGSL |
-| Compatibility baker | 1.6 or 1.3 for fragment sources containing `discard` | Vulkan 1.3 or 1.1 | SPIRV-Cross emits GLSL 330 for desktop or GLSL ES 300 for Android and WebGL 2 |
+| Compatibility baker | 1.6 or 1.3 for fragment sources containing `discard` | Vulkan 1.3 or 1.1 | SPIRV-Cross emits GLSL 330 for desktop or GLSL ES 300 for Android, iOS and WebGL 2 |
 
 The editor reads the linked GLSL tree from glslang. It optimizes the shader graph,
 builds the MLIR SPIR-V dialect and serializes the module directly. The WebGPU

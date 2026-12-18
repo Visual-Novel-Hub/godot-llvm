@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline Godot source preparation and SCons entry point."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -52,6 +53,25 @@ def prepare():
         subprocess.run([BIN / "python", "-m", "pip", "install", "--no-index", "--no-deps", SCONS], check=True)
     if sys.platform == "darwin" and Path("/opt/homebrew/opt/llvm@23").is_dir():
         os.environ.setdefault("LLVM_SYS_231_PREFIX", "/opt/homebrew/opt/llvm@23")
+
+
+def preset_options(project, name, platform, *options):
+    # Read only scalar keys used by the linker. Godot parses all resource lists,
+    # packed arrays and other Variant values during the two exports.
+    sections = {}
+    section = {}
+    for raw in (project / "export_presets.cfg").read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if line.startswith("[preset.") and line.endswith("]"):
+            section = sections.setdefault(line[1:-1], {})
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            if key in {"name", "platform", *options}:
+                section[key] = json.loads(value)
+    for key, fields in sections.items():
+        if fields.get("platform") == platform and fields.get("name") == name:
+            return sections.get(key + ".options", {})
+    raise ValueError(f"No {platform} preset named {name!r} in {project}")
 
 
 def build(*args):

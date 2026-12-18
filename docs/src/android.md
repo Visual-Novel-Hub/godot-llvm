@@ -4,7 +4,6 @@ Build one native library per Android ABI. Gradle combines the libraries into a t
 The desktop editor uses the template to package the game.
 
 The automated tests check ARM64 and x86-64 object files. Run the final APK on your device to check game behavior.
-The export plugin has no iOS target.
 
 ## Graphics drivers
 

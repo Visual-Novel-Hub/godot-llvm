@@ -15,7 +15,7 @@ python3 scripts/verify.py
 
 The first run compiles Godot. Set `JOBS=4` before the command to limit the number of parallel build jobs.
 The script builds a minimal editor and templates for each execution mode. It runs each template with its matching game data pack (PCK).
-It also checks Android and Web object files. These checks require no device, Android SDK or Emscripten.
+It also checks Android, iOS and Web object files. These checks require no mobile device, mobile SDK or Emscripten.
 
 ## Read the result
 

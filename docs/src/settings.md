@@ -36,6 +36,7 @@ Keep the export command, generated directory and SCons target consistent.
 | `godot_llvm/export/full_bytecode` | `false` | Keeps every VM body for comparisons with native execution. |
 | `godot_llvm/export/strict` | `false` | Requires native functions and removes the GDScript interpreter from the template. |
 | `godot_llvm/export/generated_directory` | `res://.godot/godot-llvm` | The exporter stores link inputs here. |
+| `godot_llvm/ios_simulator` | `true` | The [iOS preset](ios.md) builds a separate ARM64 simulator library alongside the device library. |
 | `godot_llvm/<arch>/cpu` | `generic` | The preset selects an explicit LLVM CPU. Empty names and `native` cause errors. |
 | `godot_llvm/<arch>/features` | Empty | The preset provides LLVM target features. |
 
@@ -58,6 +59,7 @@ An unset or empty variable keeps the preset settings.
 
 Use comma-separated LLVM flags without spaces. The list applies to every selected architecture.
 Omit `godot_llvm_features` when linking with the variable set. Pass `godot_llvm_cpu` only for an explicit list with a custom preset CPU.
+The [iOS exporter](ios.md) rejects `native`.
 For Web, the exporter still appends the [thread settings](web.md).
 
 Use `native` for a single architecture matching the editor. Line 5 of the manifest records `native:<cpu>`.
@@ -166,6 +168,7 @@ In an MLIR editor, set `off` **at launch** to compare with glslang. Strict expor
 | `GODOT_LLVM_SHADER_TRACE=1` | Log passes, inlining, the target and the result for each uncached shader stage. |
 | `GODOT_LLVM_SHADER_DUMP` | Write [shader intermediates](development.md#shader-optimization) to an existing directory. |
 | `GODOT_LLVM_SHADER_WORKER=0` | On macOS, bypass the optional persistent optimizer worker and run the SPIRV-Tools executables directly. |
+| `GODOT_LLVM_IOS_TEMPLATE` | The [iOS helper](ios.md) sets this to the linked ZIP for a project-only Xcode export. |
 | `GODOT_LLVM_WEB_TEMPLATE` | Supply the linked ZIP for the [final Web export](web.md#manual-export). `scripts/export_web.py` sets this automatically. |
 | `GODOT_LLVM_WEB_METHOD` | Select `mobile` or `forward_plus` for that WebGPU export when `GODOT_LLVM_WEB_TEMPLATE` is set. Prefer [`--webgpu-method`](web.md#choose-the-webgpu-renderer-for-one-export) to match the baker. |
 

@@ -145,6 +145,10 @@ elif generated:
             fail("Web preset variant/thread_support differs from the template threads setting")
     if override != "native" and lines[4:6] != [env["godot_llvm_cpu"], features]:
         fail("CPU/features differ from the template configuration")
+    if env["platform"] == "ios":
+        triple = "arm64-apple-ios15.0" + ("-simulator" if env["simulator"] else "")
+        if env["arch"] != "arm64" or lines[3] != triple:
+            fail(f"iOS target differs from the template, expected {triple}")
     if env["platform"] == "android":
         api = re.search(r"[0-9]+$", lines[3])
         if not api or api[0] != env["ndk_platform"].split("-")[-1]:

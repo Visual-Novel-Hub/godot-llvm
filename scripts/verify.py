@@ -12,7 +12,7 @@ from collections import deque
 from pathlib import Path
 from unittest.mock import patch
 
-from build import ENGINE, OUT, ROOT, build, prepare
+from build import ENGINE, OUT, ROOT, build, prepare, preset_options
 
 PROJECT = ROOT / "tests/project"
 DEST = OUT / "smoke"
@@ -527,6 +527,48 @@ def check_strict():
         require(pack_scripts(disabled), "standard Godot export lost its scripts")
 
 
+def check_ios(profile):
+    export(f"ios-{profile}", "iOS", profile == "debug")
+    root = PROJECT / ".godot/godot-llvm/ios/arm64"
+    for variant, platform_id, suffix in (("device", 2, ""), ("simulator", 7, "-simulator")):
+        folder = root / variant / profile
+        manifest = (folder / "godot_llvm.objects").read_text().splitlines()
+        require(manifest[:7] == ["ios", "arm64", f"template_{profile}", f"arm64-apple-ios15.0{suffix}",
+                                 "generic", "", "godot-llvm/17-full"], manifest)
+        require(len(manifest) > 7, manifest)
+        for name in manifest[7:]:
+            data = (folder / name).read_bytes()
+            # Both targets use the same Mach-O CPU type. LC_BUILD_VERSION
+            # distinguishes an iPhone object from an Apple Silicon simulator.
+            require(struct.unpack_from("<II", data) == (0xfeedfacf, 0x0100000c), name)
+            offset = 32
+            versions = []
+            for _ in range(struct.unpack_from("<I", data, 16)[0]):
+                command, size = struct.unpack_from("<II", data, offset)
+                if command == 0x32:
+                    versions.append(struct.unpack_from("<II", data, offset + 8))
+                offset += size
+            require(versions == [(platform_id, 15 << 16)], (name, versions))
+    print(f"iOS {profile} device and simulator Mach-O objects verified")
+
+
+def check_ios_options():
+    with tempfile.TemporaryDirectory(dir=DEST) as temp:
+        project = Path(temp) / "project"
+        shutil.copytree(PROJECT, project, ignore=shutil.ignore_patterns(".godot"))
+        preset = project / "export_presets.cfg"
+        option = "godot_llvm/ios_simulator"
+        preset.write_text(preset.read_text().replace(f"{option}=true", f"{option}=false"))
+        require(preset_options(project, "iOS", "iOS", option) == {option: False}, "Wrong iOS template selection")
+        command = [binary("editor"), "--headless", "--path", project, "--export-pack", "iOS", Path(temp) / "game.pck"]
+        execute("ios-native", command, GODOT_LLVM_FEATURES="native", expected_failure="Use a portable CPU for iOS")
+        execute("ios-device-only", command)
+        root = project / ".godot/godot-llvm/ios/arm64"
+        require((root / "device/release/godot_llvm.objects").is_file() and not (root / "simulator").exists(),
+                "Device-only export should generate only the iOS device library inputs")
+    print("iOS device-only export and CPU validation verified")
+
+
 def check_web(threads, profile):
     mode = "threads" if threads else "nothreads"
     preset = "Web Threads" if threads else "Web"
@@ -567,6 +609,9 @@ def main():
         data = (folder / manifest[7]).read_bytes()
         require(data[:4] == b"\x7fELF" and int.from_bytes(data[18:20], "little") == machine, abi)
     print("Android API 24 ELF objects verified for arm64-v8a and x86_64")
+    for profile in ("debug", "release"):
+        check_ios(profile)
+    check_ios_options()
     for threads in (False, True):
         for profile in ("debug", "release"):
             check_web(threads, profile)

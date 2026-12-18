@@ -10,7 +10,7 @@ Run the commands from the repository root with the [host tools](build-from-sourc
 | `cargo test --locked --offline` | LLVM IR, frame behavior and object emission |
 | `cargo clippy --locked --offline --all-targets -- -D warnings` | Rust diagnostics |
 | `python3 scripts/verify_shader_ir.py "$editor" --driver metal --strict --subgroups --optimizations` | Metal rendering and compute readback with glslang and MLIR |
-| `python3 scripts/verify.py` | Debug and release games on Apple Silicon or Linux x86-64, stale packs, Android ELF and WebAssembly objects |
+| `python3 scripts/verify.py` | Debug and release games on Apple Silicon or Linux x86-64, stale packs, Android ELF, iOS Mach-O and WebAssembly objects |
 | `python3 scripts/verify_feedback.py` | Two PGO exports, LTO linking and execution on the same hosts |
 | `python3 scripts/verify_pathfinding.py` | Recursive BFS and DFS in 2D and 3D scenes, AOT and VM routes, physics and timings |
 | `python3 benchmarks/vectors/measure.py benchmarks/vectors/abi12.csv` | Vector statistics from the recorded samples |
@@ -101,7 +101,7 @@ python3 scripts/verify_compatibility.py "$editor"
 ```
 
 The test exports all five Compatibility material types headlessly for desktop,
-Android and Web. It checks light blocks, particle uniforms, external textures
+Android, iOS and Web. It checks light blocks, particle uniforms, external textures
 and both GLSL profiles. On desktop it records and replays dynamic variants,
 then compares the canvas and 3D pixels with original and baked shaders.
 It also removes a pair and forces compile and link failures to test fallback.

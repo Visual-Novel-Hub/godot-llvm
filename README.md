@@ -4,18 +4,20 @@
 
 [Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
 
-## GPU support in 0.10.0
+## Platforms and graphics drivers
 
 Choose a renderer for your scene. The [GPU guide](docs/src/gpu.md) compares lighting, effects, compute shaders and device limits.
 GDScript AOT runs on the CPU. The optional [MLIR shader compiler](docs/src/development.md#compile-shader-stages-with-mlir) processes vertex, fragment and compute stages in the editor.
 
 | Target | Forward+ and Mobile | Compatibility |
 |---|---|---|
-| Apple Silicon | Metal, optional Vulkan via MoltenVK | OpenGL |
+| Mac with Apple Silicon | Metal, optional Vulkan via MoltenVK | OpenGL |
 | Intel Mac | Vulkan via MoltenVK | OpenGL |
 | Linux | Vulkan | OpenGL |
 | Windows | Vulkan, optional Direct3D 12 | OpenGL |
 | Android | Vulkan | OpenGL ES 3 |
+| [iPhone and iPad](docs/src/ios.md), ARM64 | Metal | OpenGL ES 3 |
+| iOS Simulator on Apple Silicon | Unsupported | OpenGL ES 3 |
 | Web | WebGPU | WebGL 2 |
 
 The [release editors](docs/src/install.md) use Metal on Apple Silicon and Vulkan on Windows for Forward+ and Mobile.
@@ -109,9 +111,12 @@ Check for `debug passed` and `release passed`. [Read the traces](docs/src/first-
 |---|---|
 | macOS, Linux, Windows | [Link an executable with its matching pack](docs/src/desktop.md) |
 | Android | [Build native libraries and package an APK or AAB](docs/src/android.md) |
+| iOS 15+ | [Export an Xcode project for devices and Apple Silicon simulators](docs/src/ios.md) |
 | Web | [Export single-threaded or threaded WebAssembly](docs/src/web.md) |
 
-The exporter has no iOS target. See [GDScript support](docs/src/gdscript.md), [build settings](docs/src/settings.md) and [troubleshooting](docs/src/troubleshooting.md).
+For iOS, use a matching source-built editor on macOS with Xcode. The export helper builds separate ARM64 libraries for devices and simulators. Sign device builds in Xcode.
+
+See [GDScript support](docs/src/gdscript.md), [build settings](docs/src/settings.md) and [troubleshooting](docs/src/troubleshooting.md).
 
 For coding agents, start with [AGENTS.md](AGENTS.md). For documentation changes, [build the mdBook locally](docs/src/development.md#build-the-book).
 

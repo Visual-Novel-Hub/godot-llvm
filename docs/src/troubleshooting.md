@@ -4,9 +4,19 @@
 
 Read the startup log. Check the [driver and renderer](gpu.md) on the game device.
 Check the platform override in `project.godot` and the template build flags.
+On the [iOS simulator](ios.md#choose-a-target), set `rendering/renderer/rendering_method.mobile`
+to `gl_compatibility`. Use a physical iPhone or iPad to test the Metal renderer.
 For Web, check `--webgpu-method` and the browser console.
 If the console reports WebGL 2, check HTTPS or localhost, adapter limits and the device request.
 A shader failure after startup does not trigger [WebGL fallback](web.md#export-with-webgpu).
+
+## Xcode reports a platform mismatch
+
+The iOS device and Apple Silicon simulator libraries both contain ARM64 code.
+Check line 4 of each [manifest](settings.md#export-files). The simulator triple ends
+in `-simulator`. If you built only the device library, enable `godot_llvm/ios_simulator`
+in the preset and [regenerate the Xcode project](ios.md#export-the-xcode-project).
+Keep the pack and XCFramework from the same export.
 
 ## The editor cannot compile a shader
 

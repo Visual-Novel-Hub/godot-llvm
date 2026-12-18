@@ -1086,6 +1086,8 @@ fn variant_copy_uses_byte_ssa_and_retains_managed_fallback() {
     for triple in [
         c"arm64-apple-macosx13.0",
         c"x86_64-apple-macosx11.0",
+        c"arm64-apple-ios15.0",
+        c"arm64-apple-ios15.0-simulator",
         c"aarch64-linux-android24",
         c"x86_64-linux-android24",
         c"aarch64-unknown-linux-gnu",

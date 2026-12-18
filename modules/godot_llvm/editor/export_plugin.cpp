@@ -12,6 +12,9 @@
 #include "core/string/char_utils.h"
 
 static PackedStringArray architectures(const String &os) {
+	if (os == "ios") {
+		return { "arm64" };
+	}
 	if (os == "web") {
 		return { "wasm32" };
 	}
@@ -35,7 +38,11 @@ void AotExportPlugin::_get_export_options(const Ref<EditorExportPlatform> &p_pla
 #ifdef GODOT_LLVM_GLES3_BAKER
 	r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::BOOL, "godot_llvm/compatibility_shaders"), true));
 #endif
-	for (const String &arch : architectures(p_platform->get_os_name().to_lower())) {
+	const String os = p_platform->get_os_name().to_lower();
+	if (os == "ios") {
+		r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::BOOL, "godot_llvm/ios_simulator"), true));
+	}
+	for (const String &arch : architectures(os)) {
 		r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::STRING, "godot_llvm/" + arch + "/cpu"), "generic"));
 		r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::STRING, "godot_llvm/" + arch + "/features"), ""));
 	}
@@ -97,6 +104,7 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 	const bool native = features == "native";
 	const PackedStringArray arches = architectures(os);
 	if (native) {
+		ERR_FAIL_COND_V_MSG(os == "ios", ERR_INVALID_PARAMETER, "Use a portable CPU for iOS instead of GODOT_LLVM_FEATURES=native.");
 		// Check the whole preset before writing the first architecture.
 		const String host = Engine::get_singleton()->get_architecture_name();
 		for (const String &arch : arches) {
@@ -145,6 +153,10 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 			target.features += threads ? "+atomics,+bulk-memory" : "-atomics";
 		} else if (os == "macos" && (arch == "arm64" || arch == "x86_64")) {
 			target.triple = arch == "arm64" ? "arm64-apple-macosx13.0" : "x86_64-apple-macosx11.0";
+		} else if (os == "ios") {
+			// Match the deployment floor in platform/ios/detect.py, even for
+			// apps which set a higher minimum version in their Xcode project.
+			target.triple = "arm64-apple-ios15.0";
 		} else if (os == "android") {
 			String api = get_export_preset()->get("gradle_build/min_sdk");
 			if (api.is_empty()) {
@@ -159,12 +171,22 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		} else {
 			ERR_FAIL_V_MSG(ERR_UNAVAILABLE, "Unsupported godot-llvm target " + os + "/" + arch);
 		}
-		target.directory = target.directory.path_join(p_debug ? "debug" : "release");
-		String digest;
-		Error err = compile_project(target, digest);
-		ERR_FAIL_COND_V(err != OK, err);
-		ERR_FAIL_COND_V(!fingerprint.is_empty() && fingerprint != digest, ERR_INVALID_DATA);
-		fingerprint = digest;
+		const bool include_simulator = os == "ios" && bool(get_option("godot_llvm/ios_simulator"));
+		for (int slice = 0; slice < (include_simulator ? 2 : 1); ++slice) {
+			AotTarget output = target;
+			if (os == "ios") {
+				output.directory = output.directory.path_join(slice == 0 ? "device" : "simulator");
+				if (slice == 1) {
+					output.triple += "-simulator";
+				}
+			}
+			output.directory = output.directory.path_join(p_debug ? "debug" : "release");
+			String digest;
+			Error err = compile_project(output, digest);
+			ERR_FAIL_COND_V(err != OK, err);
+			ERR_FAIL_COND_V(!fingerprint.is_empty() && fingerprint != digest, ERR_INVALID_DATA);
+			fingerprint = digest;
+		}
 	}
 	ERR_FAIL_COND_V_MSG(fingerprint.is_empty(), ERR_UNAVAILABLE, "No supported godot-llvm architecture selected.");
 	add_file(GodotLLVM::fingerprint_path(), fingerprint.to_utf8_buffer(), false);

@@ -14,6 +14,7 @@
 - [GPU support](gpu.md)
 - [Desktop](desktop.md)
 - [Android](android.md)
+- [iOS](ios.md)
 - [Web](web.md)
 - [Troubleshooting](troubleshooting.md)
 

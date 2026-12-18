@@ -18,7 +18,7 @@ def check(editor, work):
     game = shutil.copytree(ROOT / "tests/compatibility", work / "game",
                            ignore=shutil.ignore_patterns(".godot", "*.uid"))
     desktop = {"darwin": "macOS", "win32": "Windows Desktop"}.get(sys.platform, "Linux")
-    presets = [desktop, "Android", "Web"]
+    presets = [desktop, "Android", "iOS", "Web"]
     (game / "export_presets.cfg").write_text("".join(
         f'''[preset.{n}]
 name="{name}"

@@ -31,6 +31,8 @@ fn main() {
     for (name, triple) in [
         ("apple_arm", "arm64-apple-macosx13.0"),
         ("apple_x86", "x86_64-apple-macosx11.0"),
+        ("ios_arm", "arm64-apple-ios15.0"),
+        ("ios_sim_arm", "arm64-apple-ios15.0-simulator"),
         ("android_arm", "aarch64-linux-android24"),
         ("android_x86", "x86_64-linux-android24"),
         ("linux_arm", "aarch64-unknown-linux-gnu"),

@@ -11,25 +11,6 @@ import zipfile
 import build
 
 
-def preset_options(project, name):
-    # Read only scalar keys used by the linker. Godot parses all resource lists,
-    # packed arrays and other Variant values during the two exports.
-    sections = {}
-    section = {}
-    for raw in (project / "export_presets.cfg").read_text(encoding="utf-8-sig").splitlines():
-        line = raw.strip()
-        if line.startswith("[preset.") and line.endswith("]"):
-            section = sections.setdefault(line[1:-1], {})
-        elif "=" in line:
-            key, value = line.split("=", 1)
-            if key in {"name", "platform", "variant/thread_support", "variant/extensions_support"}:
-                section[key] = json.loads(value)
-    for key, fields in sections.items():
-        if fields.get("platform") == "Web" and fields.get("name") == name:
-            return sections.get(key + ".options", {})
-    raise ValueError(f"No Web preset named {name!r} in {project}")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("editor", type=Path)
@@ -43,7 +24,7 @@ def main():
     parser.add_argument("--scons", nargs=argparse.REMAINDER, default=[], help="extra template build flags")
     args = parser.parse_args()
     project, output = args.project.resolve(), args.output.resolve()
-    options = preset_options(project, args.preset)
+    options = build.preset_options(project, args.preset, "Web", "variant/thread_support", "variant/extensions_support")
     threads = options.get("variant/thread_support", False)
     extensions = options.get("variant/extensions_support", False)
     mode = "threads" if threads else "nothreads"

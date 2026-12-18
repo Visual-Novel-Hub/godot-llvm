@@ -1,0 +1,122 @@
+--- a/editor/export/editor_export_platform_apple_embedded.cpp
++++ b/editor/export/editor_export_platform_apple_embedded.cpp
+@@ -173,11 +173,17 @@
+ 	"enterprise",
+ };
+ 
++// The AOT build helper exports a local Xcode project. Signing remains
++// under Xcode's control. Keep normal exports and other platforms unchanged.
++static String linked_ios_template(const String &p_platform) {
++	return p_platform == "ios" ? OS::get_singleton()->get_environment("GODOT_LLVM_IOS_TEMPLATE") : String();
++}
++
+ String EditorExportPlatformAppleEmbedded::get_export_option_warning(const EditorExportPreset *p_preset, const StringName &p_name) const {
+ 	if (p_preset) {
+ 		if (p_name == "application/app_store_team_id") {
+ 			String team_id = p_preset->get("application/app_store_team_id");
+-			if (team_id.is_empty()) {
++			if (team_id.is_empty() && linked_ios_template(get_platform_name()).is_empty()) {
+ 				return TTR("App Store Team ID not specified.") + "\n";
+ 			}
+ 		} else if (p_name == "application/bundle_identifier") {
+@@ -1742,7 +1748,8 @@
+ 		return ERR_FILE_BAD_PATH;
+ 	}
+ 
+-	bool export_project_only = p_preset->get("application/export_project_only");
++	const String linked_template = p_oneclick ? String() : linked_ios_template(get_platform_name());
++	bool export_project_only = !linked_template.is_empty() || bool(p_preset->get("application/export_project_only"));
+ 	if (p_oneclick) {
+ 		export_project_only = false; // Skip for remote deploy.
+ 	}
+@@ -1750,13 +1757,11 @@
+ 	EditorProgress ep("export", export_project_only ? TTR("Exporting for " + get_name() + " (Project Files Only)") : TTR("Exporting for " + get_name() + ""), export_project_only ? 2 : 5, true);
+ 
+ 	String team_id = p_preset->get("application/app_store_team_id");
+-	ERR_FAIL_COND_V_MSG(team_id.length() == 0, ERR_CANT_OPEN, "App Store Team ID not specified - cannot configure the project.");
+-
+-	String src_pkg_name;
+-	if (p_debug) {
+-		src_pkg_name = p_preset->get("custom_template/debug");
+-	} else {
+-		src_pkg_name = p_preset->get("custom_template/release");
++	ERR_FAIL_COND_V_MSG(linked_template.is_empty() && team_id.is_empty(), ERR_CANT_OPEN, "App Store Team ID not specified - cannot configure the project.");
++
++	String src_pkg_name = linked_template;
++	if (src_pkg_name.is_empty()) {
++		src_pkg_name = p_preset->get(p_debug ? "custom_template/debug" : "custom_template/release");
+ 	}
+ 
+ 	if (src_pkg_name.is_empty()) {
+@@ -2332,23 +2337,31 @@
+ #endif
+ 	// Look for export templates (first official, and if defined custom templates).
+ 
+-	bool dvalid = exists_export_template(get_platform_name() + ".zip", &err);
+-	bool rvalid = dvalid; // Both in the same ZIP.
+-
+-	if (p_preset->get("custom_template/debug") != "") {
+-		dvalid = FileAccess::exists(p_preset->get("custom_template/debug"));
+-		if (!dvalid) {
+-			err += TTR("Custom debug template not found.") + "\n";
+-		}
+-	}
+-	if (p_preset->get("custom_template/release") != "") {
+-		rvalid = FileAccess::exists(p_preset->get("custom_template/release"));
+-		if (!rvalid) {
+-			err += TTR("Custom release template not found.") + "\n";
+-		}
+-	}
+-
+-	valid = dvalid || rvalid;
++	const String linked_template = linked_ios_template(get_platform_name());
++	if (!linked_template.is_empty()) {
++		valid = FileAccess::exists(linked_template);
++		if (!valid) {
++			err += vformat(TTR("iOS template not found: %s"), linked_template) + "\n";
++		}
++	} else {
++		bool dvalid = exists_export_template(get_platform_name() + ".zip", &err);
++		bool rvalid = dvalid; // Both in the same ZIP.
++
++		if (p_preset->get("custom_template/debug") != "") {
++			dvalid = FileAccess::exists(p_preset->get("custom_template/debug"));
++			if (!dvalid) {
++				err += TTR("Custom debug template not found.") + "\n";
++			}
++		}
++		if (p_preset->get("custom_template/release") != "") {
++			rvalid = FileAccess::exists(p_preset->get("custom_template/release"));
++			if (!rvalid) {
++				err += TTR("Custom release template not found.") + "\n";
++			}
++		}
++
++		valid = dvalid || rvalid;
++	}
+ 	r_missing_templates = !valid;
+ 
+ 	if (p_preset->get("modules/camera").operator bool()) {
+--- a/misc/dist/apple_embedded_xcode/godot_apple_embedded.xcodeproj/project.pbxproj
++++ b/misc/dist/apple_embedded_xcode/godot_apple_embedded.xcodeproj/project.pbxproj
+@@ -161,5 +161,5 @@
+ 				TargetAttributes = {
+ 					D0BCFE3318AEBDA2004A7AAE = {
+-						DevelopmentTeam = $team_id;
++						DevelopmentTeam = "$team_id";
+ 						LastSwiftMigration = 1250;
+ 						ProvisioningStyle = Automatic;
+@@ -328,5 +328,5 @@
+ 				CODE_SIGN_STYLE = "$code_sign_style_debug";
+ 				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
+-				DEVELOPMENT_TEAM = $team_id;
++				DEVELOPMENT_TEAM = "$team_id";
+ 				INFOPLIST_FILE = "$binary/$binary-Info.plist";
+                 $os_deployment_target
+@@ -365,5 +365,5 @@
+ 				CODE_SIGN_STYLE = "$code_sign_style_release";
+ 				CONFIGURATION_BUILD_DIR = "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
+-				DEVELOPMENT_TEAM = $team_id;
++				DEVELOPMENT_TEAM = "$team_id";
+ 				INFOPLIST_FILE = "$binary/$binary-Info.plist";
+                 $os_deployment_target

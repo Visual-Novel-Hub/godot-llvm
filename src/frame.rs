@@ -25,7 +25,13 @@ pub fn bitcode(m: &Module<'_>) -> Option<&'static [u8]> {
             }
         };
     }
-    Some(if t.contains("apple") {
+    Some(if arm && t.contains("-apple-ios") {
+        if t.ends_with("-simulator") {
+            include_bytes!(concat!(env!("OUT_DIR"), "/ios_sim_arm.bc")).as_slice()
+        } else {
+            include_bytes!(concat!(env!("OUT_DIR"), "/ios_arm.bc")).as_slice()
+        }
+    } else if t.contains("apple") {
         select!("apple")
     } else if t.contains("android") {
         select!("android")

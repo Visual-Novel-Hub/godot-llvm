@@ -1,6 +1,6 @@
 ---
 name: godot-llvm
-description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, environment variables, fast math, LTO, PGO, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android or Web.
+description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, environment variables, fast math, LTO, PGO, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android, iOS or Web.
 ---
 
 # Build a Godot game with godot-llvm
@@ -105,6 +105,7 @@ Keep the project settings unless the user requests a change.
 | Linux | Vulkan | OpenGL |
 | Windows | Vulkan, optional Direct3D 12 in source builds | OpenGL |
 | Android | Vulkan | OpenGL ES 3 |
+| iOS ARM64 | Metal on devices | OpenGL ES 3 on devices and Apple Silicon simulators |
 | Browser on any host | WebGPU | WebGL 2 |
 
 Check the required [renderer features](../../../docs/src/gpu.md#renderer-features).
@@ -124,7 +125,9 @@ Release editors include LLVM for GDScript. They omit the optional shader compile
 4. Set `GODOT_LLVM_SHADER_TRACE=1` to inspect uncached stages. Set `GODOT_LLVM_SHADER_DUMP` to an existing directory for intermediates. Use `GODOT_LLVM_SHADER_WORKER=0` for a macOS CLI comparison.
 5. Check the [target version](../../../docs/src/gpu.md#mlir-stages-and-limits) and any fallback or rejection.
 
-Desktop and mobile use SPIR-V 1.6 with Vulkan 1.3. WebGPU uses SPIR-V 1.3 with Vulkan 1.1 and Tint.
+For [Compatibility](../../../docs/src/gpu.md#bake-compatibility-shaders), use an MLIR editor with OpenGL and a RenderingDevice driver. The exporter packages GLSL pairs. Use `GODOT_LLVM_GLES3_PROFILE` to include recorded variants.
+
+Desktop and mobile RenderingDevice stages use SPIR-V 1.6 with Vulkan 1.3. WebGPU uses SPIR-V 1.3 with Vulkan 1.1 and Tint.
 Normal mode permits glslang fallback. Strict mode rejects unsupported stages.
 Use `GODOT_LLVM_SHADER_IR=off` for a glslang comparison in normal mode only.
 Keep strict mode when the user requires it.
@@ -182,7 +185,7 @@ Read only the relevant recipe. Use the paths above throughout the recipe.
 | Windows executable with PCK | [Windows](../../../docs/src/desktop.md#windows). Transfer the whole generated directory to the MSVC host with the matching checkout. |
 | Android APK or AAB | [Android](../../../docs/src/android.md). Match `gradle_build/min_sdk` to `ndk_platform=android-<API>`. Use API 24 or later. Link every selected ABI before Gradle packaging. |
 | Browser game | [Web](../../../docs/src/web.md). Use Emscripten for the template. Match `variant/thread_support`, `threads`, the directory and the custom ZIP. |
-| iOS | The exporter has no iOS target. Report the limitation and continue other requested builds. |
+| iOS Xcode project | [iOS](../../../docs/src/ios.md). Use a matching source editor and `scripts/export_ios.py` on macOS. Build separate ARM64 device and simulator libraries. Use Compatibility on the simulator. Sign for device deployment in Xcode. |
 
 ## Export a WebGPU game
 

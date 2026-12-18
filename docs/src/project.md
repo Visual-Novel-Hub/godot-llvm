@@ -49,9 +49,11 @@ Use its exact spelling in every export command.
 | macOS ARM64, Linux x86-64 | `macOS`, `Linux` | [Link a desktop executable](desktop.md) |
 | Windows x86-64 | Create a Windows Desktop preset | [Build on Windows](desktop.md#windows) |
 | Android | `Android` | [Build an APK](android.md) |
+| iOS ARM64, device and simulator | `iOS` | [Build an Xcode project](ios.md) |
 | WebAssembly | `Web`, `Web Threads` | [Build the browser package](web.md) |
 
 The export plugin enables AOT by default. It writes one directory per target architecture.
+On iOS, device and simulator builds use separate subdirectories even though both use ARM64.
 The first export uses `--export-pack`. It produces the object files before you build the template.
 
 > After changing scripts, the selected script set or the execution mode, export the pack again and relink each template.
