@@ -7,7 +7,8 @@ Use a host with a toolchain for the target. An LLVM backend alone can emit objec
 
 Check the [GPU table](gpu.md#platforms-and-drivers) before you select the template flags.
 On Apple Silicon, the example uses Metal. The Linux and Windows examples use Vulkan for RenderingDevice.
-Keep `opengl3=yes` for Compatibility. Use the same renderer for visual comparisons.
+Keep `opengl3=yes` for Compatibility. An MLIR editor can [bake GLSL 330](gpu.md#bake-compatibility-shaders)
+during export. Use the same renderer for visual comparisons.
 
 For an Intel Mac, use `arch=x86_64`. Enable Vulkan with MoltenVK for Forward+ or Mobile.
 Use Compatibility if the build includes only OpenGL.

@@ -2,6 +2,9 @@
 #include "backend.h"
 #include "compile.h"
 #include "../runtime.h"
+#ifdef GODOT_LLVM_GLES3_BAKER
+#include "../compatibility/bake.h"
+#endif
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -29,6 +32,9 @@ static bool valid_feature(const String &feature) {
 }
 
 void AotExportPlugin::_get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options) const {
+#ifdef GODOT_LLVM_GLES3_BAKER
+	r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::BOOL, "godot_llvm/compatibility_shaders"), true));
+#endif
 	for (const String &arch : architectures(p_platform->get_os_name().to_lower())) {
 		r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::STRING, "godot_llvm/" + arch + "/cpu"), "generic"));
 		r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::STRING, "godot_llvm/" + arch + "/features"), ""));
@@ -49,7 +55,19 @@ void AotExportPlugin::_export_begin(const HashSet<String> &p_features, bool p_de
 }
 
 Error AotExportPlugin::_export_paths(const HashSet<String> &p_features, bool p_debug, HashSet<String> &r_paths) {
-	if (status != OK || !bool(GLOBAL_GET(SETTING_ENABLED))) {
+	if (status != OK) {
+		return status;
+	}
+#ifdef GODOT_LLVM_GLES3_BAKER
+	if (bool(get_option("godot_llvm/compatibility_shaders")) &&
+			get_export_preset()->get_project_setting("rendering/renderer/rendering_method") == "gl_compatibility") {
+		const auto files = compatibility::bake(*get_export_preset().ptr(), get_export_platform()->get_os_name().to_lower(), r_paths);
+		for (const KeyValue<String, String> &file : files) {
+			add_file(file.key, file.value.to_utf8_buffer(), false);
+		}
+	}
+#endif
+	if (!bool(GLOBAL_GET(SETTING_ENABLED))) {
 		return status;
 	}
 	status = compile_targets(p_features, p_debug, r_paths);

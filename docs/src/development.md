@@ -92,6 +92,21 @@ The atomic operation uses the resulting pointer in the `Image` storage class.
 The Web importer can validate this SPIR-V even when WGSL lacks the image atomic
 operation required to run it.
 
+### Verify Compatibility shaders
+
+With an MLIR editor built with `opengl3=yes`, run the following in a graphics session.
+
+```sh
+python3 scripts/verify_compatibility.py "$editor"
+```
+
+The test exports all five Compatibility material types headlessly for desktop,
+Android and Web. It checks light blocks, particle uniforms, external textures
+and both GLSL profiles. On desktop it records and replays dynamic variants,
+then compares the canvas and 3D pixels with original and baked shaders.
+It also removes a pair and forces compile and link failures to test fallback.
+Run the game on a target device to check its OpenGL ES or WebGL driver.
+
 ## Shader optimization
 
 Set `GODOT_LLVM_OPT_LEVEL` at editor launch. Higher levels include the preceding levels.

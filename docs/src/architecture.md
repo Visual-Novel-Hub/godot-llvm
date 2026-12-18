@@ -52,12 +52,16 @@ flowchart TD
     D --> F["SPIR-V 1.3 · Vulkan 1.1"]
     E --> G["Desktop and mobile drivers"]
     F --> H["WebGPU resource adaptation"]
+    E --> L["SPIRV-Cross"]
+    F --> L
+    L --> M["Compatibility · GLSL 330 or GLSL ES 300"]
     H --> I["Tint · WGSL"]
     I --> J["WebGPU"]
 ```
 
 The [WebGPU baker](web.md#shader-conversion) packages WGSL. The browser uses
-glslang and Tint for missing variants. Compatibility uses the OpenGL shader path.
+glslang and Tint for missing variants. The [Compatibility baker](gpu.md#bake-compatibility-shaders)
+packages vertex and fragment GLSL together. The driver compiles and links each pair.
 
 ## How a function becomes native
 

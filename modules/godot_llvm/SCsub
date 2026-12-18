@@ -44,7 +44,10 @@ if env.editor_build:
                     env.File("#modules/gdscript/gdscript_codegen.h").abspath], check=True)
     if env["builtin_zstd"]:
         module.Prepend(CPPPATH=["#thirdparty/zstd"])
-    module.add_source_files(env.modules_sources, "editor/*.cpp")
+    editor = module.Clone()
+    if env["godot_llvm_shader_ir"] and env["opengl3"]:
+        editor.Append(CPPDEFINES=["GODOT_LLVM_GLES3_BAKER"])
+    editor.add_source_files(env.modules_sources, "editor/*.cpp")
     if env["godot_llvm_shader_ir"]:
         if not env["builtin_glslang"] or "glslang" not in env.module_list:
             fail("GODOT_LLVM_SHADER_IR=on requires the bundled glslang module")
@@ -95,6 +98,24 @@ if env.editor_build:
         for name in ("Serializer", "SerializeOps"):
             env.modules_sources.extend(shader.Object("shader/mlir_" + name, str(serializer / (name + ".cpp"))))
         shader.add_source_files(env.modules_sources, "shader/*.cpp")
+        if env["opengl3"]:
+            # Metal already links the GLSL backend. Other hosts need only the
+            # core and GLSL sources, with exceptions for unsupported shaders.
+            gl = module.Clone()
+            gl.Prepend(CPPPATH=["#thirdparty/glslang", "#thirdparty/spirv-headers/include/spirv/unified1",
+                                "#thirdparty/spirv-cross", "#thirdparty/spirv-cross/include"])
+            if env.msvc:
+                gl.AppendUnique(CXXFLAGS=["/EHsc"])
+            else:
+                if "-fno-exceptions" in gl["CXXFLAGS"]:
+                    gl["CXXFLAGS"].remove("-fno-exceptions")
+                gl.AppendUnique(CXXFLAGS=["-fexceptions"])
+            gl.add_source_files(env.modules_sources, "compatibility/*.cpp")
+            if not env["metal"]:
+                cross = gl.Clone()
+                cross.disable_warnings()
+                for source in ("spirv_cfg", "spirv_cross", "spirv_parser", "spirv_glsl", "spirv_cross_parsed_ir"):
+                    cross.add_source_files(env.modules_sources, "#thirdparty/spirv-cross/" + source + ".cpp")
 elif generated:
     directory = Path(generated).resolve()
     registry = directory / "bindings.gen.cpp"

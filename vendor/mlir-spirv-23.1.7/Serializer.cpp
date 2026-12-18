@@ -1761,6 +1761,8 @@ LogicalResult Serializer::processOperation(Operation *opInst) {
     return processOpWithoutGrammarAttr(opInst, {}, ::spv::OpCopyObject);
   if (name == "spirv.ImageSampleDrefImplicitLod")
     return processOpWithoutGrammarAttr(opInst, {}, ::spv::OpImageSampleDrefImplicitLod);
+  if (name == "spirv.ImageSampleProjDrefExplicitLod")
+    return processOpWithoutGrammarAttr(opInst, {}, ::spv::OpImageSampleProjDrefExplicitLod);
   if (name == "spirv.ImageSampleDrefExplicitLod")
     return processOpWithoutGrammarAttr(opInst, {}, ::spv::OpImageSampleDrefExplicitLod);
   if (name == "spirv.ImageGather")
@@ -1891,7 +1893,8 @@ LogicalResult Serializer::processOpWithoutGrammarAttr(Operation *op,
       op->getName().getStringRef() == "spirv.ImageFetchSample")
     operands.insert(operands.begin() + 4, static_cast<uint32_t>(
         spirv::ImageOperands::Sample));
-  if (op->getName().getStringRef() == "spirv.ImageSampleDrefExplicitLod")
+  if (op->getName().getStringRef() == "spirv.ImageSampleDrefExplicitLod" ||
+      op->getName().getStringRef() == "spirv.ImageSampleProjDrefExplicitLod")
     operands.insert(operands.begin() + 5, static_cast<uint32_t>(
         spirv::ImageOperands::Lod));
   // The combined Lod|ConstOffset literal precedes the two optional IDs.

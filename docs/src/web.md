@@ -14,6 +14,10 @@ too low or the browser cannot acquire a WebGPU device before startup, the defaul
 template starts Compatibility on WebGL 2. A lost device or a shader failure after startup
 does not trigger this switch.
 
+For a WebGL 2 game, use a Compatibility preset and a template with `webgpu=no opengl3=yes`.
+A source-built MLIR editor with OpenGL support can [bake Compatibility shaders](gpu.md#bake-compatibility-shaders)
+as GLSL ES 300. The WebGPU path uses WGSL.
+
 Use a game with an existing Web preset. The export script imports it, emits GDScript
 objects, links the template and runs the final export. It reads the threading and
 extension flags from the preset. It passes the matching template to the editor in

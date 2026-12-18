@@ -13,6 +13,10 @@ Check `rendering/renderer/rendering_method.mobile` before export.
 Keep `vulkan=yes` for RenderingDevice and `opengl3=yes` for Compatibility.
 The desktop editor can use a different [graphics driver](gpu.md#platforms-and-drivers).
 
+For Compatibility, an MLIR editor with OpenGL support can [bake GLSL ES 300](gpu.md#bake-compatibility-shaders).
+Set the mobile renderer to `gl_compatibility` and keep `godot_llvm/compatibility_shaders`
+enabled in the preset. The driver compiles the shaders on the device.
+
 To bake Vulkan shaders with the [experimental compiler](development.md#compile-shader-stages-with-mlir),
 build the editor with `vulkan=yes`, enable `shader_baker/enabled` in the Android preset and export in a graphics session.
 On Apple Silicon, `metal=yes vulkan=yes use_volk=yes` allows a Metal editor to bake Vulkan shaders.

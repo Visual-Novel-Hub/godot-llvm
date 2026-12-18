@@ -36,6 +36,14 @@ Godot loads linked classes and handles objects, signals and resources. The pack 
 By default the VM runs functions without a native binding.
 Use [full bytecode](settings.md#full-bytecode) to compare the same executable and pack with AOT on and off, or build a [strict template](settings.md#strict-mode) without the interpreter.
 
+## Compile shaders for Compatibility
+
+The [MLIR shader compiler](gpu.md#bake-compatibility-shaders) supports **Compatibility** alongside Forward+ and Mobile.
+A source-built editor can bake 2D and 3D shaders for OpenGL, OpenGL ES 3 and WebGL 2,
+even when GDScript AOT is off. [Record a playthrough](gpu.md#capture-dynamic-variants)
+to include runtime materials and lighting variants. The game uses Godot's original
+GLSL when a baked program is missing or fails to link.
+
 ## Choose a path
 
 - **Use a prebuilt editor.** [Install from a release](install.md) on Apple Silicon or Windows x86-64.

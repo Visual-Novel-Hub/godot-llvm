@@ -6,7 +6,10 @@
 |---|---|---|
 | Editor build | `webgpu=yes` | Adds the [WebGPU shader baker](web.md#bake-shaders-in-the-editor). |
 | Editor build | `GODOT_LLVM_SHADER_IR` | Defaults to `on` for editors with RenderingDevice. Use `off` to omit the [MLIR shader backend](gpu.md#mlir-stages-and-limits). |
-| Editor launch | `GODOT_LLVM_SHADER_IR` | `on` (default) uses MLIR when built in. `off` selects glslang in normal mode. Strict mode takes precedence. |
+| Editor launch | `GODOT_LLVM_SHADER_IR` | `on` (default) uses MLIR when built in. `off` selects glslang in normal mode. Strict mode takes precedence for RenderingDevice. |
+| Export preset | `godot_llvm/compatibility_shaders` | Bake [Compatibility GLSL](gpu.md#bake-compatibility-shaders) for matching targets. Enabled by default when the editor includes MLIR and OpenGL. |
+| Game launch | `GODOT_LLVM_GLES3_CAPTURE` | Write [Compatibility variants](gpu.md#capture-dynamic-variants) to an existing absolute directory outside the project. |
+| Editor export | `GODOT_LLVM_GLES3_PROFILE` | Include recorded shader pairs from an absolute capture directory. |
 | Editor launch | `GODOT_LLVM_SHADER_TRACE=1`, `GODOT_LLVM_SHADER_DUMP` | Trace shader compilation and write [stage files](development.md#shader-optimization) to an existing directory. |
 | Web template build | `webgpu=yes`, `opengl3=yes` | Include WebGPU and WebGL 2. Both default to on for Web. |
 | Web export | `--webgpu-method mobile` or `--webgpu-method forward_plus` | Select a renderer for [one export](web.md#choose-the-webgpu-renderer-for-one-export). |
@@ -89,9 +92,9 @@ export/strict=true
 The exporter stops if any function needs the VM. Look for its name, line and reason in the export log. Both typed and frame-based native bodies are valid. The template disables runtime compilation with `GDScript.reload()`. The editor still uses the VM.
 
 An editor built with `GODOT_LLVM_SHADER_IR=on` also applies this setting to [shader compilation](development.md#shader-optimization).
-In strict mode a failed shader stage returns a compilation error and no SPIR-V. The setting takes precedence over
+In strict mode a failed RenderingDevice shader stage returns a compilation error and no SPIR-V. The setting takes precedence over
 the diagnostic runtime override `GODOT_LLVM_SHADER_IR=off`. Editors built without the experimental backend
-and export templates retain their usual shader compiler.
+retain their usual shader compiler. [Compatibility](gpu.md#bake-compatibility-shaders) can use original GLSL for any missing or rejected pair.
 
 ## Full bytecode
 
@@ -153,7 +156,7 @@ The numeric switches in the diagnostic and profiling tables below still use `1` 
 A default RenderingDevice editor build needs bundled glslang, MLIR and SPIRV-Tools.
 Set `GODOT_LLVM_SHADER_IR=off` **when building** to omit these MLIR dependencies.
 Launching that editor with `on` cannot add the missing compiler. The release ZIPs and OpenGL-only builds omit it too.
-In an MLIR editor, set `off` **at launch** to compare with glslang. Strict export mode takes precedence at launch.
+In an MLIR editor, set `off` **at launch** to compare with glslang. Strict export mode takes precedence for RenderingDevice. For Compatibility, `off` skips baking at export or bypasses baked GLSL at game launch.
 
 | Variable | Purpose |
 |---|---|

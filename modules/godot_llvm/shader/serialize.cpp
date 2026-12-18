@@ -2037,13 +2037,18 @@ Value Lowering::eval(Value v) {
 		}
 		return {};
 	}
-	if (code == EOpTextureProj && stage.source.getStage() == EShLangFragment && a.size() == 2 && typed(arg(0))->getType().getSampler().shadow) {
+	if (((code == EOpTextureProj && stage.source.getStage() == EShLangFragment && a.size() == 2) ||
+				(code == EOpTextureProjLod && a.size() == 3)) &&
+			typed(arg(0))->getType().getSampler().shadow) {
 		auto vec = mlir::dyn_cast<VectorType>(a[1].getType());
 		if (!vec || vec.getNumElements() != 4) {
 			return {};
 		}
 		Value dref = sp::CompositeExtractOp::create(b, loc, a[1], llvm::ArrayRef<int32_t>{ 2 });
 		Value projected = sp::VectorShuffleOp::create(b, loc, vec, a[1], a[1], b.getI32ArrayAttr({ 0, 1, 3, 3 }));
+		if (code == EOpTextureProjLod) {
+			return extension("spirv.ImageSampleProjDrefExplicitLod", result, { x, projected, dref, a[2] });
+		}
 		return sp::ImageSampleProjDrefImplicitLodOp::create(b, loc, result, x, projected, dref, sp::ImageOperandsAttr(), ValueRange());
 	}
 	if (mlir::isa<sp::SampledImageType>(x.getType()) && typed(arg(0))->getType().getSampler().shadow) {

@@ -1,0 +1,13 @@
+[gd_scene load_steps=4 format=3]
+
+[ext_resource type="Shader" path="res://tint.gdshader" id="1"]
+[ext_resource type="Script" path="res://main.gd" id="2"]
+[sub_resource type="ShaderMaterial" id="3"]
+shader = ExtResource("1")
+shader_parameter/tint = Vector4(0.5, 0.75, 0.25, 1.0)
+
+[node name="Color" type="ColorRect"]
+material = SubResource("3")
+offset_right = 128.0
+offset_bottom = 128.0
+script = ExtResource("2")

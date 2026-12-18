@@ -1,0 +1,666 @@
+--- a/drivers/gles3/shader_gles3.h
++++ b/drivers/gles3/shader_gles3.h
+@@ -105,6 +105,14 @@
+ 		LocalVector<AHashMap<uint64_t, Specialization>> variants;
+ 	};
+ 
++	String capture_dir;
++	void _bind_feedback(GLuint p_program, uint64_t p_specialization);
++	bool _try_baked_program(GLuint &r_program, GLuint &r_vertex, GLuint &r_fragment, const String &p_key, uint64_t p_specialization);
++	bool has_baked_shaders = false;
++	bool offline = false;
++	bool bake_desktop = false;
++	bool bake_half = false;
++
+ 	void _get_uniform_locations(Version::Specialization &spec, Version *p_version);
+ 	void _compile_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization);
+ 
+@@ -151,7 +159,7 @@
+ 
+ 	StageTemplate stage_templates[STAGE_TYPE_MAX];
+ 
+-	void _build_variant_code(StringBuilder &p_builder, uint32_t p_variant, const Version *p_version, StageType p_stage_type, uint64_t p_specialization);
++	void _build_variant_code(StringBuilder &p_builder, uint32_t p_variant, const Version *p_version, StageType p_stage_type, uint64_t p_specialization, bool p_bake = false);
+ 
+ 	void _add_stage(const char *p_code, StageType p_stage_type);
+ 
+@@ -237,6 +245,15 @@
+ 	virtual void _init() = 0;
+ 
+ public:
++#ifdef TOOLS_ENABLED
++	void initialize_for_baking(const String &p_defines, bool p_desktop, bool p_half);
++	int get_variant_count() const { return variant_count; }
++	void get_bake_sources(RID p_version, uint32_t p_variant, uint64_t p_specialization, String &r_vertex, String &r_fragment);
++#endif
++	static String baked_key(const String &p_vertex, const String &p_fragment);
++	static constexpr const char *BAKE_ROOT = "res://.godot/godot-llvm/gles3/1";
++	static constexpr const char *STAGE_SEPARATOR = "\n// fragment\n";
++
+ 	RID version_create();
+ 
+ 	void version_set_code(RID p_version, const HashMap<String, String> &p_code, const String &p_uniforms, const String &p_vertex_globals, const String &p_fragment_globals, const Vector<String> &p_custom_defines, const LocalVector<ShaderGLES3::TextureUniformData> &p_texture_uniforms, bool p_initialize = false);
+--- a/drivers/gles3/shader_gles3.cpp
++++ b/drivers/gles3/shader_gles3.cpp
+@@ -34,13 +34,11 @@
+ 
+ #include "core/io/compression.h"
+ #include "core/io/dir_access.h"
++#include "core/io/file_access.h"
++#include "core/os/os.h"
+ #include "core/string/string_builder.h"
+ #include "drivers/gles3/rasterizer_util_gles3.h"
+ #include "drivers/gles3/storage/config.h"
+-
+-#ifndef WEB_ENABLED
+-#include "core/io/file_access.h"
+-#endif
+ 
+ static String _mkid(const String &p_id) {
+ 	String id = "m_" + p_id.replace("__", "_dus_");
+@@ -140,6 +138,10 @@
+ 	feedbacks = p_feedback;
+ 	feedback_count = p_feedback_count;
+ 
++	if (offline) {
++		return; // No GL context is required to assemble the export sources.
++	}
++
+ 	StringBuilder tohash;
+ 	tohash.append("[Vertex]");
+ 	tohash.append(p_vertex_code ? String::utf8(p_vertex_code) : "");
+@@ -154,6 +156,25 @@
+ 	const String &version = String::utf8((const char *)glGetString(GL_VERSION));
+ 	tohash.append(version.is_empty() ? "unknown" : version);
+ 
++	// Keep native program binaries separate across packs and compiler settings.
++	const String manifest = String(BAKE_ROOT) + ".digest";
++	capture_dir = OS::get_singleton()->get_environment("GODOT_LLVM_GLES3_CAPTURE");
++	if (!capture_dir.is_empty() && (!capture_dir.is_absolute_path() || !DirAccess::dir_exists_absolute(capture_dir))) {
++		WARN_PRINT_ONCE("GODOT_LLVM_GLES3_CAPTURE must point to an existing absolute directory.");
++		capture_dir = String();
++	}
++	if (FileAccess::exists(manifest) && OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_IR") != "off") {
++		const String digest = FileAccess::get_file_as_string(manifest);
++		has_baked_shaders = digest.length() == 64 && digest.is_valid_hex_number(false);
++		if (has_baked_shaders) {
++			tohash.append("[godot-llvm/glsl/1]");
++			tohash.append(digest);
++		}
++	}
++	if (has_baked_shaders || !capture_dir.is_empty()) {
++		bake_desktop = RasterizerUtilGLES3::is_gles_over_gl();
++		bake_half = GLES3::Config::get_singleton()->polyfill_half2float;
++	}
+ 	base_sha256 = tohash.as_string().sha256_text();
+ }
+ 
+@@ -165,21 +186,27 @@
+ 	return version_owner.make_rid(version);
+ }
+ 
+-void ShaderGLES3::_build_variant_code(StringBuilder &builder, uint32_t p_variant, const Version *p_version, StageType p_stage_type, uint64_t p_specialization) {
+-	if (RasterizerUtilGLES3::is_gles_over_gl()) {
++void ShaderGLES3::_build_variant_code(StringBuilder &builder, uint32_t p_variant, const Version *p_version, StageType p_stage_type, uint64_t p_specialization, bool p_bake) {
++	const bool desktop = p_bake ? bake_desktop : RasterizerUtilGLES3::is_gles_over_gl();
++	if (desktop) {
+ 		builder.append("#version 330\n");
+ 		builder.append("#define USE_GLES_OVER_GL\n");
+ 	} else {
+ 		builder.append("#version 300 es\n");
+ 	}
+ 
+-	if (GLES3::Config::get_singleton()->polyfill_half2float) {
++	if (p_bake ? bake_half : GLES3::Config::get_singleton()->polyfill_half2float) {
+ 		builder.append("#define USE_HALF2FLOAT\n");
+ 	}
+ 
++	bool multiview = false;
++	bool unlit = false;
+ 	for (int i = 0; i < specialization_count; i++) {
+ 		if (p_specialization & (uint64_t(1) << uint64_t(i))) {
+-			builder.append("#define " + String(specializations[i].name) + "\n");
++			const String define = specializations[i].name;
++			multiview |= define == "USE_MULTIVIEW";
++			unlit |= define == "DISABLE_LIGHTING";
++			builder.append("#define " + define + "\n");
+ 		}
+ 	}
+ 	if (p_version->uniforms.size()) {
+@@ -190,7 +217,13 @@
+ 	}
+ 
+ 	builder.append("\n"); //make sure defines begin at newline
+-	builder.append(general_defines.get_data());
++	// Unlit canvas variants never read the device's LightData block.
++	// Omit its device-dependent array bound in the portable bake key.
++	if (p_bake && name == "CanvasShaderGLES3" && unlit) {
++		builder.append(String::utf8(general_defines.get_data()).get_slice("#define MAX_LIGHTS ", 0));
++	} else {
++		builder.append(general_defines.get_data());
++	}
+ 	builder.append(variant_defines[p_variant]);
+ 	builder.append("\n");
+ 	for (int j = 0; j < p_version->custom_defines.size(); j++) {
+@@ -199,7 +232,7 @@
+ 	builder.append("\n"); //make sure defines begin at newline
+ 
+ 	// Optional support for external textures.
+-	if (GLES3::Config::get_singleton()->external_texture_supported) {
++	if (!p_bake && GLES3::Config::get_singleton()->external_texture_supported) {
+ 		builder.append("#extension GL_OES_EGL_image_external : enable\n");
+ 		builder.append("#extension GL_OES_EGL_image_external_essl3 : enable\n");
+ 	} else {
+@@ -209,7 +242,7 @@
+ 	// Insert multiview extension loading, because it needs to appear before
+ 	// any non-preprocessor code (like the "precision highp..." lines below).
+ 	builder.append("#ifdef USE_MULTIVIEW\n");
+-	if (GLES3::Config::get_singleton()->multiview_supported) {
++	if (!offline && (!p_bake || multiview) && GLES3::Config::get_singleton()->multiview_supported) {
+ 		builder.append("#if defined(GL_OVR_multiview2)\n");
+ 		builder.append("#extension GL_OVR_multiview2 : require\n");
+ 		builder.append("#elif defined(GL_OVR_multiview)\n");
+@@ -231,7 +264,7 @@
+ 	// Default to highp precision unless specified otherwise.
+ 	builder.append("precision highp float;\n");
+ 	builder.append("precision highp int;\n");
+-	if (!RasterizerUtilGLES3::is_gles_over_gl()) {
++	if (!desktop) {
+ 		builder.append("precision highp sampler2D;\n");
+ 		builder.append("precision highp samplerCube;\n");
+ 		builder.append("precision highp sampler2DArray;\n");
+@@ -317,7 +350,131 @@
+ 	glUseProgram(0);
+ }
+ 
++#ifdef TOOLS_ENABLED
++void ShaderGLES3::initialize_for_baking(const String &p_defines, bool p_desktop, bool p_half) {
++	offline = true;
++	bake_desktop = p_desktop;
++	bake_half = p_half;
++	general_defines = p_defines.utf8();
++	_init();
++}
++#endif
++
++String ShaderGLES3::baked_key(const String &p_vertex, const String &p_fragment) {
++	return (p_vertex.sha256_text() + p_fragment.sha256_text()).sha256_text();
++}
++
++#ifdef TOOLS_ENABLED
++void ShaderGLES3::get_bake_sources(RID p_version, uint32_t p_variant, uint64_t p_specialization, String &r_vertex, String &r_fragment) {
++	const Version *version = version_owner.get_or_null(p_version);
++	ERR_FAIL_NULL(version);
++	StringBuilder vertex, fragment;
++	_build_variant_code(vertex, p_variant, version, STAGE_TYPE_VERTEX, p_specialization, true);
++	_build_variant_code(fragment, p_variant, version, STAGE_TYPE_FRAGMENT, p_specialization, true);
++	r_vertex = vertex.as_string();
++	r_fragment = fragment.as_string();
++}
++#endif
++
++void ShaderGLES3::_bind_feedback(GLuint p_program, uint64_t p_specialization) {
++	// If feedback exists, set it up.
++
++	if (feedback_count) {
++		Vector<const char *> feedback;
++		for (int i = 0; i < feedback_count; i++) {
++			if (feedbacks[i].specialization == 0 || (feedbacks[i].specialization & p_specialization)) {
++				// Specialization for this feedback is enabled
++				feedback.push_back(feedbacks[i].name);
++			}
++		}
++
++		if (feedback.size()) {
++			glTransformFeedbackVaryings(p_program, feedback.size(), feedback.ptr(), GL_INTERLEAVED_ATTRIBS);
++		}
++	}
++}
++
++bool ShaderGLES3::_try_baked_program(GLuint &r_program, GLuint &r_vertex, GLuint &r_fragment, const String &p_key, uint64_t p_specialization) {
++	const String path = String(ShaderGLES3::BAKE_ROOT).path_join(p_key);
++	if (!FileAccess::exists(path)) {
++		return false;
++	}
++	const String pair = FileAccess::get_file_as_string(path);
++	const String separator = ShaderGLES3::STAGE_SEPARATOR;
++	const int split = pair.find(separator);
++	if (split <= 0) {
++		return false;
++	}
++	auto compile = [](GLenum p_kind, const String &p_code) -> GLuint {
++		GLuint shader = glCreateShader(p_kind);
++		// Disabled extensions can still be advertised by the driver.
++		const CharString bytes = (!GLES3::Config::get_singleton()->external_texture_supported && p_code.contains("samplerExternalOES") ?
++				p_code.replace_first("#ifdef GL_OES_EGL_image_external_essl3", "#if 0") : p_code).utf8();
++		const char *source = bytes.get_data();
++		glShaderSource(shader, 1, &source, nullptr);
++		glCompileShader(shader);
++		GLint ok = GL_FALSE;
++		glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++		if (!ok) {
++			glDeleteShader(shader);
++			return 0;
++		}
++		return shader;
++	};
++	const GLuint vertex = compile(GL_VERTEX_SHADER, pair.left(split));
++	const GLuint fragment = compile(GL_FRAGMENT_SHADER, pair.substr(split + separator.length()));
++	if (vertex && fragment) {
++		const GLuint program = glCreateProgram();
++		glAttachShader(program, vertex);
++		glAttachShader(program, fragment);
++		_bind_feedback(program, p_specialization);
++		glLinkProgram(program);
++		GLint ok = GL_FALSE;
++		glGetProgramiv(program, GL_LINK_STATUS, &ok);
++		if (ok) {
++			r_program = program;
++			r_vertex = vertex;
++			r_fragment = fragment;
++			return true;
++		}
++		glDeleteProgram(program);
++	}
++	if (vertex) {
++		glDeleteShader(vertex);
++	}
++	if (fragment) {
++		glDeleteShader(fragment);
++	}
++	print_verbose("godot-llvm GLES3 driver rejected " + p_key + ", using original GLSL");
++	return false;
++}
++
+ void ShaderGLES3::_compile_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization) {
++	if (has_baked_shaders || !capture_dir.is_empty()) {
++		StringBuilder vertex, fragment;
++		_build_variant_code(vertex, p_variant, p_version, STAGE_TYPE_VERTEX, p_specialization, true);
++		_build_variant_code(fragment, p_variant, p_version, STAGE_TYPE_FRAGMENT, p_specialization, true);
++		const String vs = vertex.as_string();
++		const String fs = fragment.as_string();
++		const String key = baked_key(vs, fs);
++		if (!capture_dir.is_empty()) {
++			const String path = capture_dir.path_join(key + ".glsl");
++			if (!FileAccess::exists(path)) {
++				Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE);
++				if (file.is_valid()) {
++					file->store_string(name + "\n" + vs + STAGE_SEPARATOR + fs);
++				} else {
++					WARN_PRINT_ONCE("Cannot write Compatibility shader profile.");
++				}
++			}
++		}
++		if (has_baked_shaders && _try_baked_program(spec.id, spec.vert_id, spec.frag_id, key, p_specialization)) {
++			_get_uniform_locations(spec, p_version);
++			spec.ok = true;
++			print_verbose("godot-llvm GLES3 loaded " + name + " " + key);
++			return;
++		}
++	}
+ 	spec.id = glCreateProgram();
+ 	spec.ok = false;
+ 	GLint status;
+@@ -421,22 +578,7 @@
+ 	glAttachShader(spec.id, spec.frag_id);
+ 	glAttachShader(spec.id, spec.vert_id);
+ 
+-	// If feedback exists, set it up.
+-
+-	if (feedback_count) {
+-		Vector<const char *> feedback;
+-		for (int i = 0; i < feedback_count; i++) {
+-			if (feedbacks[i].specialization == 0 || (feedbacks[i].specialization & p_specialization)) {
+-				// Specialization for this feedback is enabled
+-				feedback.push_back(feedbacks[i].name);
+-			}
+-		}
+-
+-		if (feedback.size()) {
+-			glTransformFeedbackVaryings(spec.id, feedback.size(), feedback.ptr(), GL_INTERLEAVED_ATTRIBS);
+-		}
+-	}
+-
++	_bind_feedback(spec.id, p_specialization);
+ 	glLinkProgram(spec.id);
+ 
+ 	glGetProgramiv(spec.id, GL_LINK_STATUS, &status);
+@@ -607,19 +749,7 @@
+ 			Version::Specialization specialization;
+ 
+ 			specialization.id = glCreateProgram();
+-			if (feedback_count) {
+-				Vector<const char *> feedback;
+-				for (int feedback_index = 0; feedback_index < feedback_count; feedback_index++) {
+-					if (feedbacks[feedback_index].specialization == 0 || (feedbacks[feedback_index].specialization & specialization_key)) {
+-						// Specialization for this feedback is enabled.
+-						feedback.push_back(feedbacks[feedback_index].name);
+-					}
+-				}
+-
+-				if (!feedback.is_empty()) {
+-					glTransformFeedbackVaryings(specialization.id, feedback.size(), feedback.ptr(), GL_INTERLEAVED_ATTRIBS);
+-				}
+-			}
++			_bind_feedback(specialization.id, specialization_key);
+ 			glProgramBinary(specialization.id, variant_format, variant_bytes.ptr(), variant_bytes.size());
+ 
+ 			GLint link_status = 0;
+@@ -715,7 +845,7 @@
+ 
+ void ShaderGLES3::_initialize_version(Version *p_version) {
+ 	ERR_FAIL_COND(p_version->variants.size() > 0);
+-	bool use_cache = shader_cache_dir_valid && !(feedback_count > 0 && GLES3::Config::get_singleton()->disable_transform_feedback_shader_cache);
++	bool use_cache = capture_dir.is_empty() && shader_cache_dir_valid && !(feedback_count > 0 && GLES3::Config::get_singleton()->disable_transform_feedback_shader_cache);
+ 	if (use_cache && _load_from_cache(p_version)) {
+ 		return;
+ 	}
+--- a/drivers/gles3/storage/material_storage.h
++++ b/drivers/gles3/storage/material_storage.h
+@@ -607,6 +607,12 @@
+ 		}
+ 	}
+ 
++	static void initialize_canvas_compiler(ShaderCompiler &r_compiler);
++	static void initialize_scene_compiler(ShaderCompiler &r_compiler, bool p_force_vertex_shading, bool p_xr, bool p_force_lambert);
++	static void initialize_particles_compiler(ShaderCompiler &r_compiler);
++	static void initialize_sky_compiler(ShaderCompiler &r_compiler);
++	static void initialize_tex_blit_compiler(ShaderCompiler &r_compiler);
++
+ 	struct Shaders {
+ 		CanvasShaderGLES3 canvas_shader;
+ 		SkyShaderGLES3 sky_shader;
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1144,50 +1144,9 @@
+ 	return singleton;
+ }
+ 
+-MaterialStorage::MaterialStorage() {
+-	singleton = this;
+-
+-	shader_data_request_func[RSE::SHADER_SPATIAL] = _create_scene_shader_func;
+-	shader_data_request_func[RSE::SHADER_CANVAS_ITEM] = _create_canvas_shader_func;
+-	shader_data_request_func[RSE::SHADER_PARTICLES] = _create_particles_shader_func;
+-	shader_data_request_func[RSE::SHADER_SKY] = _create_sky_shader_func;
+-	shader_data_request_func[RSE::SHADER_TEXTURE_BLIT] = _create_tex_blit_shader_func;
+-	shader_data_request_func[RSE::SHADER_FOG] = nullptr;
+-
+-	material_data_request_func[RSE::SHADER_SPATIAL] = _create_scene_material_func;
+-	material_data_request_func[RSE::SHADER_CANVAS_ITEM] = _create_canvas_material_func;
+-	material_data_request_func[RSE::SHADER_PARTICLES] = _create_particles_material_func;
+-	material_data_request_func[RSE::SHADER_SKY] = _create_sky_material_func;
+-	material_data_request_func[RSE::SHADER_TEXTURE_BLIT] = _create_tex_blit_material_func;
+-	material_data_request_func[RSE::SHADER_FOG] = nullptr;
+-
+-	static_assert(sizeof(GlobalShaderUniforms::Value) == 16);
+-
+-	global_shader_uniforms.buffer_size = MAX(GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE, (int)GLOBAL_GET("rendering/limits/global_shader_variables/buffer_size"));
+-	global_shader_uniforms.buffer_size = Math::division_round_up(global_shader_uniforms.buffer_size, uint32_t(GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE)) * GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE;
+-	uint32_t max_buffer_size = uint32_t(Config::get_singleton()->max_texture_size) * GlobalShaderUniforms::TEXTURE_WIDTH;
+-	if (global_shader_uniforms.buffer_size > max_buffer_size) {
+-		global_shader_uniforms.buffer_size = max_buffer_size;
+-	}
+-
+-	global_shader_uniforms.buffer_values = memnew_arr(GlobalShaderUniforms::Value, global_shader_uniforms.buffer_size);
+-	memset(global_shader_uniforms.buffer_values, 0, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size);
+-	global_shader_uniforms.buffer_usage = memnew_arr(GlobalShaderUniforms::ValueUsage, global_shader_uniforms.buffer_size);
+-	global_shader_uniforms.buffer_dirty_regions = memnew_arr(bool, global_shader_uniforms.buffer_size / GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE);
+-	memset(global_shader_uniforms.buffer_dirty_regions, 0, sizeof(bool) * (global_shader_uniforms.buffer_size / GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE));
+-
+-	glGenTextures(1, &global_shader_uniforms.texture);
+-	glBindTexture(GL_TEXTURE_2D, global_shader_uniforms.texture);
+-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, GlobalShaderUniforms::TEXTURE_WIDTH, global_shader_uniforms.buffer_size / GlobalShaderUniforms::TEXTURE_WIDTH, 0, GL_RGBA, GL_FLOAT, global_shader_uniforms.buffer_values);
+-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+-	glBindTexture(GL_TEXTURE_2D, 0);
+-	GLES3::Utilities::get_singleton()->texture_allocated_data(global_shader_uniforms.texture, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size, "Global shader uniform texture");
+-
++void MaterialStorage::initialize_canvas_compiler(ShaderCompiler &r_compiler) {
+ 	{
+-		// Setup CanvasItem compiler
++		// Shared with headless exports, where the active renderer may be the dummy backend.
+ 		ShaderCompiler::DefaultIdentifierActions actions;
+ 
+ 		actions.renames["VERTEX"] = "vertex";
+@@ -1257,12 +1216,62 @@
+ 		actions.global_buffer_array_is_texture = true;
+ 		actions.instance_uniform_index_variable = "read_draw_data_instance_offset";
+ 
+-		shaders.compiler_canvas.initialize(actions);
+-	}
+-
++		actions.force_glsl_es = true;
++		r_compiler.initialize(actions);
++	}
++}
++
++MaterialStorage::MaterialStorage() {
++	singleton = this;
++
++	shader_data_request_func[RSE::SHADER_SPATIAL] = _create_scene_shader_func;
++	shader_data_request_func[RSE::SHADER_CANVAS_ITEM] = _create_canvas_shader_func;
++	shader_data_request_func[RSE::SHADER_PARTICLES] = _create_particles_shader_func;
++	shader_data_request_func[RSE::SHADER_SKY] = _create_sky_shader_func;
++	shader_data_request_func[RSE::SHADER_TEXTURE_BLIT] = _create_tex_blit_shader_func;
++	shader_data_request_func[RSE::SHADER_FOG] = nullptr;
++
++	material_data_request_func[RSE::SHADER_SPATIAL] = _create_scene_material_func;
++	material_data_request_func[RSE::SHADER_CANVAS_ITEM] = _create_canvas_material_func;
++	material_data_request_func[RSE::SHADER_PARTICLES] = _create_particles_material_func;
++	material_data_request_func[RSE::SHADER_SKY] = _create_sky_material_func;
++	material_data_request_func[RSE::SHADER_TEXTURE_BLIT] = _create_tex_blit_material_func;
++	material_data_request_func[RSE::SHADER_FOG] = nullptr;
++
++	static_assert(sizeof(GlobalShaderUniforms::Value) == 16);
++
++	global_shader_uniforms.buffer_size = MAX(GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE, (int)GLOBAL_GET("rendering/limits/global_shader_variables/buffer_size"));
++	global_shader_uniforms.buffer_size = Math::division_round_up(global_shader_uniforms.buffer_size, uint32_t(GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE)) * GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE;
++	uint32_t max_buffer_size = uint32_t(Config::get_singleton()->max_texture_size) * GlobalShaderUniforms::TEXTURE_WIDTH;
++	if (global_shader_uniforms.buffer_size > max_buffer_size) {
++		global_shader_uniforms.buffer_size = max_buffer_size;
++	}
++
++	global_shader_uniforms.buffer_values = memnew_arr(GlobalShaderUniforms::Value, global_shader_uniforms.buffer_size);
++	memset(global_shader_uniforms.buffer_values, 0, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size);
++	global_shader_uniforms.buffer_usage = memnew_arr(GlobalShaderUniforms::ValueUsage, global_shader_uniforms.buffer_size);
++	global_shader_uniforms.buffer_dirty_regions = memnew_arr(bool, global_shader_uniforms.buffer_size / GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE);
++	memset(global_shader_uniforms.buffer_dirty_regions, 0, sizeof(bool) * (global_shader_uniforms.buffer_size / GlobalShaderUniforms::BUFFER_DIRTY_REGION_SIZE));
++
++	glGenTextures(1, &global_shader_uniforms.texture);
++	glBindTexture(GL_TEXTURE_2D, global_shader_uniforms.texture);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, GlobalShaderUniforms::TEXTURE_WIDTH, global_shader_uniforms.buffer_size / GlobalShaderUniforms::TEXTURE_WIDTH, 0, GL_RGBA, GL_FLOAT, global_shader_uniforms.buffer_values);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	GLES3::Utilities::get_singleton()->texture_allocated_data(global_shader_uniforms.texture, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size, "Global shader uniform texture");
++
++	initialize_canvas_compiler(shaders.compiler_canvas);
++	initialize_scene_compiler(shaders.compiler_scene, GLES3::Config::get_singleton()->force_vertex_shading, RasterizerGLES3::get_singleton()->is_xr_enabled(), GLOBAL_GET("rendering/shading/overrides/force_lambert_over_burley"));
++	initialize_particles_compiler(shaders.compiler_particles);
++	initialize_sky_compiler(shaders.compiler_sky);
++	initialize_tex_blit_compiler(shaders.compiler_tex_blit);
++}
++
++void MaterialStorage::initialize_scene_compiler(ShaderCompiler &r_compiler, bool p_force_vertex_shading, bool p_xr, bool p_force_lambert) {
+ 	{
+-		// Setup Scene compiler
+-
+ 		//shader compiler
+ 		ShaderCompiler::DefaultIdentifierActions actions;
+ 
+@@ -1427,9 +1436,8 @@
+ 		actions.render_mode_defines["particle_trails"] = "#define USE_PARTICLE_TRAILS\n";
+ 		actions.render_mode_defines["depth_prepass_alpha"] = "#define USE_OPAQUE_PREPASS\n";
+ 
+-		bool force_lambert = GLOBAL_GET("rendering/shading/overrides/force_lambert_over_burley");
+-
+-		if (!force_lambert) {
++
++		if (!p_force_lambert) {
+ 			actions.render_mode_defines["diffuse_burley"] = "#define DIFFUSE_BURLEY\n";
+ 		}
+ 
+@@ -1446,7 +1454,7 @@
+ 		actions.render_mode_defines["shadow_to_opacity"] = "#define USE_SHADOW_TO_OPACITY\n";
+ 		actions.render_mode_defines["unshaded"] = "#define MODE_UNSHADED\n";
+ 		actions.render_mode_defines["blend_mul"] = "#define BLEND_MUL\n";
+-		if (!GLES3::Config::get_singleton()->force_vertex_shading) {
++		if (!p_force_vertex_shading) {
+ 			// If forcing vertex shading, this will be defined already.
+ 			actions.render_mode_defines["vertex_lighting"] = "#define USE_VERTEX_LIGHTING\n";
+ 		}
+@@ -1458,17 +1466,18 @@
+ 		actions.default_repeat = ShaderLanguage::REPEAT_ENABLE;
+ 
+ 		actions.apply_luminance_multiplier = true; // apply luminance multiplier to screen texture
+-		actions.check_multiview_samplers = RasterizerGLES3::get_singleton()->is_xr_enabled();
++		actions.check_multiview_samplers = p_xr;
+ 		actions.global_buffer_array_variable = "global_shader_uniforms";
+ 		actions.global_buffer_array_is_texture = true;
+ 		actions.instance_uniform_index_variable = "instance_offset";
+ 
+-		shaders.compiler_scene.initialize(actions);
+-	}
+-
++		actions.force_glsl_es = true;
++		r_compiler.initialize(actions);
++	}
++}
++
++void MaterialStorage::initialize_particles_compiler(ShaderCompiler &r_compiler) {
+ 	{
+-		// Setup Particles compiler
+-
+ 		ShaderCompiler::DefaultIdentifierActions actions;
+ 
+ 		actions.renames["COLOR"] = "out_color";
+@@ -1527,11 +1536,13 @@
+ 		actions.global_buffer_array_variable = "global_shader_uniforms";
+ 		actions.global_buffer_array_is_texture = true;
+ 
+-		shaders.compiler_particles.initialize(actions);
+-	}
+-
++		actions.force_glsl_es = true;
++		r_compiler.initialize(actions);
++	}
++}
++
++void MaterialStorage::initialize_sky_compiler(ShaderCompiler &r_compiler) {
+ 	{
+-		// Setup Sky compiler
+ 		ShaderCompiler::DefaultIdentifierActions actions;
+ 
+ 		actions.renames["COLOR"] = "color";
+@@ -1583,11 +1594,13 @@
+ 		actions.global_buffer_array_variable = "global_shader_uniforms";
+ 		actions.global_buffer_array_is_texture = true;
+ 
+-		shaders.compiler_sky.initialize(actions);
+-	}
+-
++		actions.force_glsl_es = true;
++		r_compiler.initialize(actions);
++	}
++}
++
++void MaterialStorage::initialize_tex_blit_compiler(ShaderCompiler &r_compiler) {
+ 	{
+-		// Setup TextureBlit compiler
+ 		ShaderCompiler::DefaultIdentifierActions actions;
+ 
+ 		actions.renames["TIME"] = "time";
+@@ -1608,7 +1621,8 @@
+ 		actions.global_buffer_array_variable = "global_shader_uniforms";
+ 		actions.global_buffer_array_is_texture = true;
+ 
+-		shaders.compiler_tex_blit.initialize(actions);
++		actions.force_glsl_es = true;
++		r_compiler.initialize(actions);
+ 	}
+ }
+ 
+--- a/servers/rendering/shader_compiler.h
++++ b/servers/rendering/shader_compiler.h
+@@ -109,10 +109,13 @@
+ 		uint32_t base_varying_index = 0;
+ 		bool apply_luminance_multiplier = false;
+ 		bool check_multiview_samplers = false;
++		bool force_glsl_es = false;
+ 	};
+ 
+ private:
+ 	ShaderLanguage parser;
++	bool _uses_glsl_es() const;
++	String _typestr(ShaderLanguage::DataType p_type) const;
+ 
+ 	String _get_sampler_name(ShaderLanguage::TextureFilter p_filter, ShaderLanguage::TextureRepeat p_repeat);
+ 
+--- a/servers/rendering/shader_compiler.cpp
++++ b/servers/rendering/shader_compiler.cpp
+@@ -40,9 +40,13 @@
+ 	return String("\t").repeat(p_level);
+ }
+ 
+-static String _typestr(SL::DataType p_type) {
++bool ShaderCompiler::_uses_glsl_es() const {
++	return actions.force_glsl_es || RS::get_singleton()->is_low_end();
++}
++
++String ShaderCompiler::_typestr(SL::DataType p_type) const {
+ 	String type = ShaderLanguage::get_datatype_name(p_type);
+-	if (!RS::get_singleton()->is_low_end() && ShaderLanguage::is_sampler_type(p_type)) {
++	if (!_uses_glsl_es() && ShaderLanguage::is_sampler_type(p_type)) {
+ 		type = type.replace("sampler", "texture"); //we use textures instead of samplers in Vulkan GLSL
+ 	}
+ 	return type;
+@@ -604,7 +608,7 @@
+ 
+ 				if (SL::is_sampler_type(uniform.type)) {
+ 					// Texture layouts are different for OpenGL GLSL and Vulkan GLSL
+-					if (!RS::get_singleton()->is_low_end()) {
++					if (!_uses_glsl_es()) {
+ 						ucode = "layout(set = " + itos(actions.texture_layout_set) + ", binding = " + itos(actions.base_texture_binding_index + uniform.texture_binding) + ") ";
+ 					}
+ 					ucode += "uniform ";
+@@ -739,7 +743,7 @@
+ 
+ 				vcode += ";\n";
+ 				// GLSL ES 3.0 does not allow layout qualifiers for varyings
+-				if (!RS::get_singleton()->is_low_end()) {
++				if (!_uses_glsl_es()) {
+ 					r_gen_code.stage_globals[STAGE_VERTEX] += "layout(location=" + itos(index) + ") ";
+ 					r_gen_code.stage_globals[STAGE_FRAGMENT] += "layout(location=" + itos(index) + ") ";
+ 				}
+@@ -1319,7 +1323,7 @@
+ 									break;
+ 							}
+ 
+-							if (correct_texture_uniform && !RS::get_singleton()->is_low_end()) {
++							if (correct_texture_uniform && !_uses_glsl_es()) {
+ 								// Need to map from texture to sampler in order to sample when using Vulkan GLSL.
+ 								String sampler_name;
+ 								bool is_depth_texture = false;
+@@ -1388,7 +1392,7 @@
+ 								}
+ 
+ 								code += data_type_name + "(" + node_code + ", " + sampler_name + ")";
+-							} else if (correct_texture_uniform && RS::get_singleton()->is_low_end()) {
++							} else if (correct_texture_uniform && _uses_glsl_es()) {
+ 								// Texture function on low end hardware (i.e. OpenGL).
+ 
+ 								if (shader->uniforms.has(texture_uniform)) {
+@@ -1431,7 +1435,7 @@
+ 					}
+ 					code += ")";
+ 					if (is_screen_texture && !texture_func_returns_data && actions.apply_luminance_multiplier) {
+-						if (RS::get_singleton()->is_low_end()) {
++						if (_uses_glsl_es()) {
+ 							code = "(" + code + " / vec4(vec3(scene_data_block.data.luminance_multiplier), 1.0))";
+ 						} else {
+ 							code = "(" + code + " * vec4(vec3(sc_luminance_multiplier()), 1.0))";

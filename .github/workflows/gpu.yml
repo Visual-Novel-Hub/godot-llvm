@@ -47,7 +47,7 @@ jobs:
       - name: Build the Metal editor with MLIR shaders and Tint
         run: |
           python scripts/build.py cache_path="$PWD/.scons_cache" \
-            target=editor platform=macos arch=arm64 vulkan=yes use_volk=yes metal=yes webgpu=yes \
+            target=editor platform=macos arch=arm64 vulkan=yes use_volk=yes metal=yes webgpu=yes opengl3=yes \
             optimize=none debug_symbols=no modules_enabled_by_default=no \
             module_glslang_enabled=yes module_gdscript_enabled=yes module_svg_enabled=yes \
             module_freetype_enabled=yes module_text_server_fb_enabled=yes module_regex_enabled=yes \
@@ -71,6 +71,8 @@ jobs:
       - name: Bake Android Vulkan shaders from Metal and check cache reuse
         run: |
           python -u scripts/verify_shader_bake.py target/godot-*/bin/godot.macos.editor.arm64 --driver metal --profile
+      - name: Verify Compatibility shader exports and OpenGL fallback
+        run: python -u scripts/verify_compatibility.py target/godot-*/bin/godot.macos.editor.arm64
       - name: Save shader test logs
         if: always()
         uses: actions/upload-artifact@v7
@@ -80,4 +82,5 @@ jobs:
             target/shader-ir-*.log
             target/shader-ir-*/**/run.log
             target/shader-bake-*/*.log
+            target/compatibility-*/*.log
           retention-days: 7

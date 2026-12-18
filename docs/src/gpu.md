@@ -10,6 +10,11 @@ Choose a shader compiler for the editor only if you need custom shader compilati
 GDScript AOT produces CPU instructions or WebAssembly. It does not move GDScript loops to the GPU.
 Use a compute shader for parallel GPU work. Check [compute support](#compute-and-custom-shaders) before you choose a target.
 
+The MLIR compiler supports Forward+, Mobile and [Compatibility](#bake-compatibility-shaders).
+With Compatibility, the editor optimizes shaders during export and the device compiles
+the resulting GLSL. [Capture dynamic variants](#capture-dynamic-variants) to include
+the programs used in your scenes.
+
 ## Platforms and drivers
 
 The table describes the [release editors](install.md) and the target templates you can build from this tag.
@@ -77,7 +82,9 @@ Test custom shaders on every required browser and adapter.
 
 | Path | Selection | Result |
 |---|---|---|
-| Standard desktop or Android | Use the normal editor and target template. | Godot uses its graphics backend. Compatibility uses the OpenGL shader path. |
+| Standard desktop or Android | Use the normal editor and target template. | Godot uses its graphics backend. The [Compatibility baker](gpu.md#bake-compatibility-shaders)
+packages vertex and fragment GLSL together. The driver compiles and links each pair. |
+| [Compatibility baking](#bake-compatibility-shaders) | An MLIR editor with OpenGL and a Compatibility export preset. | The pack carries optimized GLSL for built-in effects, materials and recorded variants. |
 | Experimental MLIR | Enabled by default in source builds with RenderingDevice. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
 | WebGPU at startup | Use `scripts/export_web.py` with `--runtime`. | The Web template converts uncached stages to WGSL in the browser. |
 | WebGPU at export | Build the editor with `webgpu=yes`. Run the final export in a graphics session. | The baker stores WGSL in the pack. The browser can still compile missing variants. |
@@ -96,7 +103,7 @@ destination even when the editor uses a different graphics API.
 |---|---|---|---|
 | Desktop and mobile RenderingDevice | 1.6 | Vulkan 1.3 | Native driver backend, including Metal and Direct3D 12 |
 | WebGPU | 1.3 | Vulkan 1.1 | WebGPU resource adaptation and Tint conversion to WGSL |
-| OpenGL, OpenGL ES and WebGL 2 | — | — | Compatibility renderer |
+| Compatibility baker | 1.6 or 1.3 for fragment sources containing `discard` | Vulkan 1.3 or 1.1 | SPIRV-Cross emits GLSL 330 for desktop or GLSL ES 300 for Android and WebGL 2 |
 
 The editor reads the linked GLSL tree from glslang. It optimizes the shader graph,
 builds the MLIR SPIR-V dialect and serializes the module directly. The WebGPU
@@ -108,11 +115,66 @@ the project and rebuild its export templates when changing compiler versions.
 Check Vulkan 1.3 and SPIR-V 1.6 support on native Vulkan devices.
 Using the Mobile renderer in a browser still selects the Web target.
 
-Normal mode can fall back to glslang if MLIR compilation fails. In an MLIR editor,
+For RenderingDevice, normal mode can fall back to glslang if MLIR compilation fails. In an MLIR editor,
 [strict mode](settings.md#strict-mode) reports an error instead. It takes precedence
 over `GODOT_LLVM_SHADER_IR=off`, which selects glslang for comparison in normal mode.
 The [compiler reference](development.md#compile-shader-stages-with-mlir) covers the build,
 [optimization levels, profiles and dumps](development.md#shader-optimization).
+
+### Bake Compatibility shaders
+
+Build the [MLIR editor](development.md#compile-shader-stages-with-mlir) with `opengl3=yes` and a RenderingDevice driver such as Metal or Vulkan.
+Build the target template with OpenGL support from the same checkout. The template needs no MLIR libraries.
+Keep the target renderer set to `gl_compatibility`. The exporter respects the preset's platform overrides.
+It can run headlessly, including when GDScript AOT is disabled.
+
+The preset option `godot_llvm/compatibility_shaders` defaults to enabled in this editor.
+The exporter builds common variants for the five Compatibility shader types
+`canvas_item`, `spatial`, `sky`, `particles` and `texture_blit` from standalone
+`.gdshader` files selected for export. It also builds programs for canvas lighting,
+occlusion and signed distance fields, depth and shadow passes, instancing, skinning,
+particle transforms, camera feeds, copies, cubemap filtering, glow and post-processing.
+
+The compiler runs the MLIR shader passes and uses SPIRV-Cross to restore the
+OpenGL interface. It keeps buffer bindings separate even when the light blocks
+have identical layouts. The template sets up transform feedback for particles
+and skinning before linking. The pack stores vertex and fragment sources together
+under `res://.godot/godot-llvm/gles3/`. The device driver still compiles and links the GLSL.
+
+#### Capture dynamic variants
+
+The combinations of lights, shadows, materials and render passes depend on what
+the game draws. To include generated materials, embedded shaders or additional
+specializations, record a representative run with the patched editor or template.
+Use a fresh directory outside the project. It will contain the original GLSL sources.
+
+```sh
+profile="$(mktemp -d)"
+GODOT_LLVM_GLES3_CAPTURE="$profile" "$editor" --path "$project" \
+  --rendering-method gl_compatibility --rendering-driver opengl3
+GODOT_LLVM_GLES3_PROFILE="$profile" GODOT_LLVM_SHADER_TRACE=1 \
+  "$editor" --headless --path "$project" --export-pack "$preset" "$out/game.pck"
+```
+
+Play through the relevant scenes and quit before exporting. Multiple sessions can
+use the same directory. Capture bypasses Godot's driver program cache. The exporter
+checks each pair's source hash and adapts the GLSL header to the target. For a final
+package, set `GODOT_LLVM_GLES3_PROFILE` on the packaging export too.
+
+The runtime requires an exact match for both stages, including defines and profile.
+A desktop capture can miss different mobile settings, hardware multiview and
+platform-specific materials. Repeat capture on the target where possible.
+External textures and native multiview depend on the target's GL extensions.
+Unrecorded specializations outside the common set, unsupported operations and
+driver failures use Godot's original GLSL, even with strict GDScript export.
+Compatibility retains its usual rendering features and has no compute stage.
+
+Use `GODOT_LLVM_SHADER_TRACE=1` during export to see the baked keys and skipped stages.
+Run the game with `--verbose` to see which keys loaded or failed on the driver.
+An existing driver program cache can satisfy a request before the GLSL lookup.
+Set `GODOT_LLVM_SHADER_IR=off` when exporting to omit this cache or when running
+to bypass the packed GLSL. Use the same scene and device when comparing both paths.
+Disable capture and tracing before measuring frame times.
 
 ## Check the game
 

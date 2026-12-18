@@ -1,0 +1,14 @@
+config_version=5
+[application]
+config/name="GLES bake test"
+run/main_scene="res://main.tscn"
+[godot_llvm]
+export/enabled=false
+[display]
+window/size/viewport_width=128
+window/size/viewport_height=128
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+renderer/rendering_method.web="gl_compatibility"
+shader_compiler/shader_cache/enabled=false
