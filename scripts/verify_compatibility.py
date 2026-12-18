@@ -14,10 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE = ".godot/godot-llvm/gles3/1"
 
 
-def check(editor, work):
+def check(editor, work, angle=False):
     game = shutil.copytree(ROOT / "tests/compatibility", work / "game",
                            ignore=shutil.ignore_patterns(".godot", "*.uid"))
     desktop = {"darwin": "macOS", "win32": "Windows Desktop"}.get(sys.platform, "Linux")
+    # ANGLE and WebGL 2 both use GLSL ES 300 without the half-float polyfill.
+    runtime = "Web" if angle else desktop
+    driver = "opengl3_angle" if angle else "opengl3"
     presets = [desktop, "Android", "iOS", "Web"]
     (game / "export_presets.cfg").write_text("".join(
         f'''[preset.{n}]
@@ -39,14 +42,14 @@ godot_llvm/compatibility_shaders=true
             env["GODOT_LLVM_GLES3_CAPTURE"] = str(capture)
         if profile:
             env["GODOT_LLVM_GLES3_PROFILE"] = str(profile)
-        result = subprocess.run([editor, "--verbose", "--audio-driver", "Dummy", *args],
-                                cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                encoding="utf-8", errors="replace", timeout=120)
         log = work / (label + ".log")
-        log.write_text(result.stdout)
-        if result.returncode or "SCRIPT ERROR:" in result.stdout or "ERROR:" in result.stdout:
+        with log.open("wb") as output:
+            result = subprocess.run([editor, "--verbose", "--audio-driver", "Dummy", *args],
+                                    cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=120)
+        text = log.read_text(encoding="utf-8", errors="replace")
+        if result.returncode or "SCRIPT ERROR:" in text or "ERROR:" in text:
             raise RuntimeError(f"Godot failed, see {log}")
-        return result.stdout
+        return text
 
     run("import", "--headless", "--path", game, "--import")
     for preset in presets:
@@ -73,30 +76,30 @@ godot_llvm/compatibility_shaders=true
             if preset != desktop:
                 assert any(b"samplerExternalOES m_movie;" in z.read(k) for k in pairs)
             print(preset, len(pairs), "GLSL pairs")
-        if preset == desktop:
-            desktop_keys = keys
+        if preset == runtime:
+            runtime_keys = keys
 
     def draw(label, path, enabled=True, capture=None):
         text = run(label, "--main-pack", path, "--rendering-method", "gl_compatibility",
-                   "--rendering-driver", "opengl3", "--quit-after", "10", enabled=enabled, capture=capture)
+                   "--rendering-driver", driver, "--quit-after", "10", enabled=enabled, capture=capture)
         match = re.search(r"Compatibility readback ([0-9a-f]{64})", text)
         if not match:
             raise RuntimeError(f"Readback failed, see {work / (label + '.log')}")
         return match[1], text
 
-    pack = work / (desktop + ".zip")
+    pack = work / (runtime + ".zip")
     profile = work / "profile"
     profile.mkdir()
     reference, text = draw("stock", pack, enabled=False, capture=profile)
     assert "GLES3 loaded" not in text
     baked, text = draw("baked", pack)
     assert baked == reference and "driver rejected" not in text
-    key = next(k for k in desktop_keys if "GLES3 loaded CanvasShaderGLES3 " + k in text)
+    key = next(k for k in runtime_keys if "GLES3 loaded CanvasShaderGLES3 " + k in text)
     # Replay the engine's exact dynamic variants, including scene specializations.
     captured = {p.stem for p in profile.glob("*.glsl")}
     assert captured
     profiled = work / "profiled.zip"
-    run("profile", "--headless", "--path", game, "--export-pack", desktop, profiled, profile=profile)
+    run("profile", "--headless", "--path", game, "--export-pack", runtime, profiled, profile=profile)
     pixels, text = draw("replay", profiled)
     loaded = set(re.findall(r"GLES3 loaded \w+ ([0-9a-f]{64})", text))
     assert "GLES3 loaded SceneShaderGLES3" in text
@@ -111,8 +114,9 @@ godot_llvm/compatibility_shaders=true
                 if path == CACHE + "/" + key:
                     if label == "missing":
                         continue
+                    version = b"#version 300 es\nprecision highp float;\n" if angle else b"#version 330\n"
                     fragment = b"invalid GLSL" if label == "compile" else (
-                        b"#version 330\nin vec4 uv_interp; out vec4 col; void main(){col=uv_interp;}")
+                        version + b"in vec4 uv_interp; out vec4 col; void main(){col=uv_interp;}")
                     data = data.split(b"\n// fragment\n")[0] + b"\n// fragment\n" + fragment
                 target.writestr(path, data)
         pixels, text = draw(label, broken)
@@ -135,7 +139,8 @@ godot_llvm/compatibility_shaders=true
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("editor", type=Path)
+    parser.add_argument("--angle", action="store_true", help="Draw the Web pack with ANGLE instead of desktop OpenGL")
     args = parser.parse_args()
     base = ROOT / "target"
     base.mkdir(exist_ok=True)
-    check(args.editor.resolve(), Path(tempfile.mkdtemp(prefix="compatibility-", dir=base)))
+    check(args.editor.resolve(), Path(tempfile.mkdtemp(prefix="compatibility-", dir=base)), args.angle)

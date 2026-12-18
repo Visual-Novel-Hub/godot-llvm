@@ -37,6 +37,11 @@ jobs:
           rustup toolchain install stable --profile minimal
           xcode=$(xcodebuild -version | awk '/Build version/ {print $NF}')
           echo "toolchain=$xcode-$("$llvm/bin/llvm-config" --version)" >> "$GITHUB_OUTPUT"
+      - name: Install ANGLE for OpenGL ES on the macOS VM
+        run: |
+          curl -fsSL --retry 3 https://github.com/godotengine/godot-angle-static/releases/download/chromium/8118.1/godot-angle-static-arm64-macos-release.zip -o angle.zip
+          echo 'e04ab7af05995749ec66f363a720ec72071ff85df6996a36127a4770962ceb6a  angle.zip' | shasum -a 256 -c -
+          unzip -q angle.zip -d angle
       - name: Restore Godot build cache
         id: cache
         uses: actions/cache/restore@v6
@@ -48,6 +53,7 @@ jobs:
         run: |
           python scripts/build.py cache_path="$PWD/.scons_cache" \
             target=editor platform=macos arch=arm64 vulkan=yes use_volk=yes metal=yes webgpu=yes opengl3=yes \
+            angle=yes angle_libs="$PWD/angle" \
             optimize=none debug_symbols=no modules_enabled_by_default=no \
             module_glslang_enabled=yes module_gdscript_enabled=yes module_svg_enabled=yes \
             module_freetype_enabled=yes module_text_server_fb_enabled=yes module_regex_enabled=yes \
@@ -72,7 +78,7 @@ jobs:
         run: |
           python -u scripts/verify_shader_bake.py target/godot-*/bin/godot.macos.editor.arm64 --driver metal --profile
       - name: Verify Compatibility shader exports and OpenGL fallback
-        run: python -u scripts/verify_compatibility.py target/godot-*/bin/godot.macos.editor.arm64
+        run: python -u scripts/verify_compatibility.py target/godot-*/bin/godot.macos.editor.arm64 --angle
       - name: Save shader test logs
         if: always()
         uses: actions/upload-artifact@v7
