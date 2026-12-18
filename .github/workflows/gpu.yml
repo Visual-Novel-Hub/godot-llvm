@@ -55,7 +55,7 @@ jobs:
             target=editor platform=macos arch=arm64 vulkan=yes use_volk=yes metal=yes webgpu=yes opengl3=yes \
             angle=yes angle_libs="$PWD/angle" \
             optimize=none debug_symbols=no modules_enabled_by_default=no \
-            module_glslang_enabled=yes module_gdscript_enabled=yes module_svg_enabled=yes \
+            module_glslang_enabled=yes module_gdscript_enabled=yes module_svg_enabled=yes module_astcenc_enabled=yes \
             module_freetype_enabled=yes module_text_server_fb_enabled=yes module_regex_enabled=yes \
             module_jpg_enabled=yes module_mbedtls_enabled=yes module_zip_enabled=yes
       - name: Save Godot build cache
