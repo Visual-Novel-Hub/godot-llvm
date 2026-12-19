@@ -57,6 +57,8 @@ public:
 	void declare(GDScript *script, const Array &data);
 	static void bind_dispatch(GDScript *script);
 	void populate(GDScript *script, const Array &data);
+	static constexpr int MISSING = INT_MIN;
+	static int lookup(const GDScript *script, const StringName &name);
 
 public:
 	static Error activate();
@@ -69,5 +71,12 @@ public:
 		return !type.has_type() || type.is_type(arg, false);
 	}
 	static void init_temporaries(GDScriptFunction *fn, Variant *stack);
+	// Whether GDScriptInstance::get resolves the name through the dispatch
+	// index to a method or signal of the chain. UNRESOLVED leaves it to Object::get.
+	enum Reference { UNRESOLVED, METHOD, SIGNAL };
+	static Reference reference(const GDScript *script, const StringName &name);
+	// True only if every class in the chain proves through its dispatch index
+	// that GDScriptInstance::get or set cannot claim this name.
+	static bool declines(const GDScript *script, const StringName &name, bool write);
 #endif
 };

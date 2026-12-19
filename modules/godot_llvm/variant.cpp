@@ -1314,8 +1314,34 @@ extern "C" void *godot_llvm_rt_field_payload(Frame *f, Id base, Id name, Id expe
 	return value && uint32_t(value->get_type()) == tag ? math_payload(*value, tag) : nullptr;
 }
 
+// A GDScript receiver whose dispatch index rules out a script member reads
+// and writes the property like an object without a script.
+static bool plain_property(Object *obj, Id name, bool write) {
+	ScriptInstance *instance = obj->get_script_instance();
+	if (!instance) {
+		return true;
+	}
+	if (instance->is_placeholder() || instance->get_language() != GDScriptLanguage::get_singleton()) {
+		return false;
+	}
+	return GodotLLVMMetadata::declines(static_cast<GDScript *>(instance->get_script()), names[name], write);
+}
+
 extern "C" int32_t godot_llvm_rt_get_named(Frame *f, Id dst, Id base, Id name) {
 	const Variant &v = slot(f, base);
+	if (!base && f->instance) {
+		// A method or signal named on self reads like a property. Resolve it
+		// through the receiver's dispatch index, as GDScriptInstance::get does.
+		Object *owner = v.get_validated_object();
+		if (owner && owner->get_script_instance() == f->instance) {
+			const auto *script = static_cast<GDScript *>(f->instance->get_script());
+			switch (GodotLLVMMetadata::reference(script, names[name])) {
+				case GodotLLVMMetadata::METHOD: return store_owned(f, dst, Callable(owner, names[name]));
+				case GodotLLVMMetadata::SIGNAL: return store_owned(f, dst, Signal(owner, names[name]));
+				default: break;
+			}
+		}
+	}
 	const Resolved *r = site_for(name);
 	if (v.get_type() == Variant::DICTIONARY) {
 		if (const Variant *item = VariantInternal::get_dictionary(&v)->getptr(names[name])) {
@@ -1342,12 +1368,13 @@ extern "C" int32_t godot_llvm_rt_get_named(Frame *f, Id dst, Id base, Id name) {
 	}
 	if (v.get_type() == Variant::OBJECT) {
 		Object *obj = v.get_validated_object();
-		const Accessor *a = obj && (!obj->get_script_instance() || canvas_properties[name]) ? property(obj, name) : nullptr;
+		const bool plain = obj && plain_property(obj, name, false);
+		const Accessor *a = obj && (plain || canvas_properties[name]) ? property(obj, name) : nullptr;
 		if (a && a->read_type != Variant::NIL) {
-			ScriptInstance *script = obj->get_script_instance();
-			if (!script) {
+			if (plain) {
 				return a->read(f, dst, obj);
 			}
+			ScriptInstance *script = obj->get_script_instance();
 			// Preserve Object::get's script-first order. A script hook can
 			// evict the cache entry or even free the original receiver.
 			if (auto read = a->direct_get) {
@@ -1384,13 +1411,14 @@ extern "C" int32_t godot_llvm_rt_set_named(Frame *f, Id base, Id src, Id name) {
 	}
 	if (v.get_type() == Variant::OBJECT) {
 		Object *obj = v.get_validated_object();
-		const Accessor *a = obj && (!obj->get_script_instance() || canvas_properties[name]) ? property(obj, name) : nullptr;
+		const bool plain = obj && plain_property(obj, name, true);
+		const Accessor *a = obj && (plain || canvas_properties[name]) ? property(obj, name) : nullptr;
 		if (a && a->write_type != Variant::NIL && a->write_type == value->get_type()) {
-			ScriptInstance *script = obj->get_script_instance();
-			if (!script) {
+			if (plain) {
 				a->write(obj, value);
 				return 0;
 			}
+			ScriptInstance *script = obj->get_script_instance();
 			if (auto write = a->direct_set) {
 				const ObjectID id = obj->get_instance_id();
 				const Variant copy = *value;
@@ -2040,6 +2068,13 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 	Variant &target = slot(f, base);
 	const Resolved *r = site_for(method);
 	const MethodOp op = method_ops[method];
+	if (op == MethodOp::NEW && !n && target.get_type() == Variant::OBJECT && VariantInternal::get_object_id(&target).is_ref_counted()) {
+		// The slot holds a reference to the class constant. Object::callp would
+		// reach the same bound method through the class's member table.
+		if (auto *native = Object::cast_to<GDScriptNativeClass>(*VariantInternal::get_object(&target))) {
+			return store_owned(f, dst, native->_new());
+		}
+	}
 	// Longer calls keep the general argument buffer and Godot's vararg binding.
 	if (n <= 2 && (target.get_type() == Variant::OBJECT || target.get_type() == Variant::CALLABLE || target.get_type() == Variant::SIGNAL)) {
 		const Variant *values[2];
@@ -2069,6 +2104,15 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 			VariantInternal::get_signal(&target)->emit(values, n);
 		} else if (target.get_type() == Variant::SIGNAL && op == MethodOp::IS_CONNECTED && n == 1 && values[0]->get_type() == Variant::CALLABLE) {
 			return store_inline(f, dst, VariantInternal::get_signal(&target)->is_connected(*VariantInternal::get_callable(values[0])));
+		} else if (target.get_type() == Variant::SIGNAL && op == MethodOp::CONNECT && n >= 1 && values[0]->get_type() == Variant::CALLABLE &&
+				(n == 1 || values[1]->get_type() == Variant::INT)) {
+			const uint32_t flags = n == 2 ? uint32_t(*VariantInternal::get_int(values[1])) : 0;
+			return store_inline(f, dst, int64_t(VariantInternal::get_signal(&target)->connect(*VariantInternal::get_callable(values[0]), flags)));
+		} else if (target.get_type() == Variant::SIGNAL && op == MethodOp::DISCONNECT && n == 1 && values[0]->get_type() == Variant::CALLABLE) {
+			VariantInternal::get_signal(&target)->disconnect(*VariantInternal::get_callable(values[0]));
+		} else if (target.get_type() == Variant::CALLABLE && op == MethodOp::BIND) {
+			// The new Callable exists before the store replaces an aliasing slot.
+			return store_owned(f, dst, VariantInternal::get_callable(&target)->bindp(values, n));
 		} else {
 			// Object receivers keep Godot's normal script dispatch, including overrides.
 			target.callp(names[method], values, n, result, error);

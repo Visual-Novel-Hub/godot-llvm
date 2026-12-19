@@ -242,6 +242,7 @@ def check(profile):
     require(calls.count("transform_tree") == 8 and calls.count("transform_leaf") == 2 and calls.count("unwrap") == 6, native[-1000:])
     expected = {
         "check_dispatch_calls", "record_delivery", "dispatch_aZ",
+        "check_known_targets", "joined", "ping", "triple", "call_triple", "references", "virtual_offset",
         "inferred_card_value", "inferred_cards", "score", "@adjusted_score_getter",
         "inferred_square", "inferred_motion", "inferred_samples", "inferred_pairs", "inferred_partial", "inferred_loop", "inferred_containers",
         "shape_sum", "shape_array", "build_transform", "apply_transform", "shift_point", "shift_snapshot", "accumulate_shared", "update_children", "update_parent",
@@ -278,12 +279,13 @@ def check(profile):
     initializer_counts = {
         # Two runs each create an InferredCard and a BonusCard with a base initializer.
         # Changing a live receiver from Other to OverrideLeaf and back runs 1 + 2 + 1.
-        "@implicit_new": 17 + 2 * 3 + 4, "@implicit_ready": 4, "@static_initializer": 2,
+        # check_known_targets creates Referenced, Shadowing (2), OverrideLeaf (2), Other, Labelled and Intercepted.
+        "@implicit_new": 17 + 2 * 3 + 4 + 8, "@implicit_ready": 4, "@static_initializer": 2,
         "_static_init": 1, "_init": 2, "_ready": 3, "record_step": 10, "run_initializers": 1,
     }
     for method, count in initializer_counts.items():
         require(calls.count(method) == count, f"{method}: expected {count}, got {calls.count(method)}")
-    require(calls.count("<anonymous lambda>") == 4 and calls.count("change") == 3
+    require(calls.count("<anonymous lambda>") == 5 and calls.count("change") == 3
             and calls.count("classify") == 3 and calls.count("suspended") == 1 and calls.count("describe") == 2, native[-1500:])
     error = execute(profile + "-error", command + ["--", "test-division-error"],
                     expected_error="Division by zero error", GODOT_LLVM_DISABLE="0", GODOT_LLVM_TRACE="1")

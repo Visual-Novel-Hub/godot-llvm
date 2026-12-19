@@ -211,6 +211,102 @@ func check_dispatch_calls() -> bool:
 	record_delivery.call_deferred(4)
 	return deliveries == [1, 2]
 
+class Referenced:
+	signal pinged(value: int)
+	var pings := 0
+
+	static func joined(a: Variant, b: Variant) -> String:
+		return str(a) + str(b)
+
+	func ping(value: int) -> int:
+		pings += 1
+		return value + 1
+
+	func triple(a: Variant, b: Variant, c: Variant) -> Array:
+		return [a, b, c]
+
+	func call_triple() -> Variant:
+		return triple(1, "x", ping(1))
+
+	func references() -> Array:
+		return [ping, pinged]
+
+class Shadowing extends Referenced:
+	# Reached before the base class members, so it hides the inherited method.
+	func _get(property: StringName) -> Variant:
+		return 5 if property == &"ping" else null
+
+	func triple(a: Variant, b: Variant, c: Variant) -> Array:
+		return [c, b, a]
+
+class Intercepted extends Node:
+	var writes: Array[String] = []
+
+	func _get(property: StringName) -> Variant:
+		return "intercepted" if property == &"editor_description" else null
+
+	func _set(property: StringName, value: Variant) -> bool:
+		if property == &"process_priority":
+			writes.append(str(value))
+			return true
+		return false
+
+class Labelled extends Node:
+	var tag := 3
+
+func check_known_targets() -> bool:
+	# Calls on self, including overrides, and static calls through a class.
+	var plain := Referenced.new()
+	var shadow: Variant = Shadowing.new()
+	if plain.call_triple() != [1, "x", 2] or shadow.call_triple() != [2, "x", 1] or plain.pings != 1 or shadow.pings != 1:
+		return false
+	if Referenced.joined(1, "z") != "1z" or OverrideLeaf.new().virtual_offset(1) != 20 or Other.new().virtual_offset(1) != 8:
+		return false
+	# A method or signal named on self, unless a subclass _get claims it first.
+	var refs := plain.references()
+	var hidden: Array = shadow.references()
+	if not refs[0] is Callable or refs[0].call(4) != 5 or not refs[1] is Signal or hidden[0] != 5 or not hidden[1] is Signal:
+		return false
+	var heard: Array[int] = []
+	var listener := func(value: int) -> void: heard.append(value)
+	var signal_ref: Variant = refs[1]
+	if signal_ref.connect(listener, CONNECT_ONE_SHOT) != OK:
+		return false
+	plain.pinged.emit(1)
+	plain.pinged.emit(2)
+	signal_ref.connect(listener)
+	signal_ref.disconnect(listener)
+	plain.pinged.emit(3)
+	var bound: Variant = refs[0].bind(6)
+	if heard != [1] or bound.call() != 7 or signal_ref.is_connected(listener):
+		return false
+	# Engine classes and methods reached by name on untyped receivers.
+	var made: Array = [Node.new(), RefCounted.new(), Timer.new()]
+	var receiver: Variant = made[0]
+	var child: Variant = made[2]
+	receiver.set_name("engine")
+	receiver.add_child(child)
+	receiver.call("set_name", "called")
+	child.set_wait_time(0.25)
+	var engine_ok: bool = receiver.get_name() == &"called" and receiver.get_child_count() == 1 \
+			and child.get_wait_time() == 0.25 and made[1].get_class() == "RefCounted"
+	receiver.free()
+	if not engine_ok:
+		return false
+	# Native properties of scripted objects unless the script intercepts them.
+	var labelled: Variant = Labelled.new()
+	var intercepted: Variant = Intercepted.new()
+	labelled.process_priority = 4
+	labelled.tag = 9
+	labelled.editor_description = "plain"
+	intercepted.process_priority = 6
+	intercepted.editor_description = "kept"
+	var scripted_ok: bool = labelled.process_priority == 4 and labelled.tag == 9 and labelled.editor_description == "plain" \
+			and intercepted.process_priority == 0 and intercepted.writes == ["6"] and intercepted.editor_description == "intercepted"
+	labelled.free()
+	intercepted.free()
+	return scripted_ok
+
 func features(node: Node) -> bool:
 	if not fast_paths(1) or not check_compact() or not check_math() or not check_optimized():
 		return false
@@ -225,7 +321,7 @@ func features(node: Node) -> bool:
 		return false
 	if not script_types(self) or describe(" ok ") != "OK12":
 		return false
-	if not check_dispatch_calls():
+	if not check_dispatch_calls() or not check_known_targets():
 		return false
 	var resumed := await suspended(node.get_tree())
 	return resumed == 15 and deliveries == [1, 2, 3, 4]

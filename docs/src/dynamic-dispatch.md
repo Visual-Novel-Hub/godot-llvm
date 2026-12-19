@@ -44,6 +44,12 @@ flowchart TD
 
 The first matching method wins. If the script reports `CALL_ERROR_INVALID_METHOD`, Godot can try an engine method. An argument error ends the call. Godot does not retry it on a base class or engine method.
 
+### Signals, callables and native classes
+
+A few calls skip `Variant::callp` and its builtin method lookup because the receiver type fixes the target. `Signal.connect` with a `Callable` and optional integer flags, `Signal.disconnect` and `Callable.bind` call the engine's own methods. `Node.new()` and other native class constants without arguments call `GDScriptNativeClass::_new`, which instantiates the class through `ClassDB`. Other argument types and counts keep Godot's dispatch.
+
+Calls on `self`, static calls through a script class and `Script.new()` keep the path above.
+
 ### Choosing the function body
 
 The index returns a `GDScriptFunction *`. [GDScriptFunction::call](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/patches/0044-native-call-entry.patch) selects `call_impl<true>` for a native body. In a mixed build the same lookup can find a bytecode function and select `call_impl<false>`. Both paths share the thread's recursion counter and preserve argument checks, defaults and typed container validation.
@@ -66,6 +72,12 @@ Only the receiver's own member layout supplies field offsets. It includes inheri
 A missing entry can still name a constant, static variable, nested class or field whose getter needs ordinary lookup. Each such name sets bit `hash & 63` in the class's 64-bit `aot_slow_names` mask. A custom `_get` sets every bit because it can handle arbitrary names.
 
 On a miss, a set bit sends the read through ordinary GDScript lookup. A collision in this mask only adds a lookup. A clear bit lets the search continue to the base script. If all indexed classes decline the read, Godot can try an engine property. Encountering a class without a usable index also restores ordinary GDScript lookup.
+
+### Names on self and engine properties
+
+GDScript reads a method or signal named on `self`, such as `pressed.connect(_on_pressed)`, like a property. In a native frame the runtime walks the same index from the instance's current script and builds the `Callable` or `Signal` without going through `Object::get`. A miss with a set bit, a field entry or a class without an index sends the read through the ordinary path. So a subclass with `_get` still receives the name first, as it does in Godot.
+
+The same walk tells the runtime when a script cannot claim a name at all. If every class in the chain has an index, no entry for the name and a clear bit, the script instance would decline the read. A write also requires that no class declares `_set`. The runtime then uses the [cached engine accessor](runtime.md#properties) for the receiver's class, as it does for an object without a script.
 
 ## Probing the index
 

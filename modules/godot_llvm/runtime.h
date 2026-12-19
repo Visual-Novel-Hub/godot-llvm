@@ -62,7 +62,7 @@ extern LocalVector<SafeNumeric<uint32_t>> autoload_indices;
 enum class MethodOp : uint8_t {
 	OTHER, SIZE, EMPTY, MIN, MAX, APPEND, APPEND_ARRAY, ENCODE16, DUPLICATE,
 	FIND, KEYS, GET, MERGE, STRIP_EDGES, BEGINS_WITH, TRIM_PREFIX, PATH_JOIN, REPLACE,
-	CALL, CALL_DEFERRED, EMIT, IS_CONNECTED,
+	CALL, CALL_DEFERRED, EMIT, IS_CONNECTED, CONNECT, DISCONNECT, BIND, NEW,
 };
 extern LocalVector<MethodOp> method_ops;
 extern LocalVector<bool> canvas_properties;

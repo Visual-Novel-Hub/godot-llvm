@@ -170,6 +170,10 @@ static bool activate() {
 		{ SNAME("call_deferred"), MethodOp::CALL_DEFERRED },
 		{ SNAME("emit"), MethodOp::EMIT },
 		{ SNAME("is_connected"), MethodOp::IS_CONNECTED },
+		{ SNAME("connect"), MethodOp::CONNECT },
+		{ SNAME("disconnect"), MethodOp::DISCONNECT },
+		{ SNAME("bind"), MethodOp::BIND },
+		{ SNAME("new"), MethodOp::NEW },
 	};
 	for (const char *const *name = table.names; *name; ++name) {
 		names.push_back(StringName(String::utf8(*name)));

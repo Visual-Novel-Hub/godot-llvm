@@ -23,6 +23,65 @@ void GodotLLVMMetadata::init_temporaries(GDScriptFunction *fn, Variant *stack) {
 	}
 }
 
+// Same probe as GDScript::aot_lookup, which the engine keeps inline in its
+// own translation unit. Returns the member code, or MISSING for no entry.
+int GodotLLVMMetadata::lookup(const GDScript *script, const StringName &name) {
+	const uint32_t capacity = script->aot_tags.size();
+	const GDScript::AOTDispatch *entries = script->aot_dispatch.ptr();
+	const uint32_t hash = name.hash();
+	const void *key = name.data_unique_pointer();
+	const GDScript::AOTDispatch *entry = &entries[GodotLLVM::Swiss::home(capacity, hash)];
+	if (entry->key != key) {
+		if (!entry->key) {
+			return MISSING;
+		}
+		const uint32_t index = GodotLLVM::Swiss::find(script->aot_tags.ptr(), capacity, hash, key,
+				[entries](uint32_t i) { return entries[i].key; });
+		if (index >= capacity) {
+			return MISSING;
+		}
+		entry = entries + index;
+	}
+	return entry->member;
+}
+
+GodotLLVMMetadata::Reference GodotLLVMMetadata::reference(const GDScript *script, const StringName &name) {
+	const uint64_t bit = uint64_t(1) << (name.hash() & 63);
+	for (const GDScript *current = script; current; current = current->base.ptr()) {
+		if (!current->valid || current->aot_tags.is_empty()) {
+			break;
+		}
+		const int member = lookup(current, name);
+		if (member == GDScript::AOTDispatch::METHOD) {
+			return METHOD;
+		}
+		if (member == GDScript::AOTDispatch::SIGNAL) {
+			return SIGNAL;
+		}
+		if (member != MISSING || (current->aot_slow_names & bit)) {
+			break;
+		}
+	}
+	return UNRESOLVED;
+}
+
+bool GodotLLVMMetadata::declines(const GDScript *script, const StringName &name, bool write) {
+	const uint64_t bit = uint64_t(1) << (name.hash() & 63);
+	const StringName &hook = SNAME("_set");
+	for (const GDScript *current = script; current; current = current->base.ptr()) {
+		// Without a complete index GDScriptInstance uses its ordinary lookup.
+		// A set bit can name a constant, a static variable or a _get target.
+		if (!current->valid || current->aot_tags.is_empty() || (current->aot_slow_names & bit) ||
+				lookup(current, name) != MISSING) {
+			return false;
+		}
+		if (write && lookup(current, hook) == GDScript::AOTDispatch::METHOD) {
+			return false;
+		}
+	}
+	return true;
+}
+
 namespace {
 HashMap<String, PackedByteArray> records;
 GodotLLVM::Table table;
