@@ -2,6 +2,7 @@
 //! GDScript declaration, conversion, or the ABI of an exported method.
 mod calls;
 mod flow;
+mod join;
 mod transfer;
 mod types;
 
@@ -178,17 +179,19 @@ impl Program {
                 || analysis.inferred != 0
                 || native.versions != 0
                 || versions != 0
+                || native.tails != 0
                 || analysis.object_fields != 0
                 || analysis.method_results != 0
                 || analysis.named_results != 0
                 || native.collection_reads != 0)
         {
             return Ok(format!(
-                " inferred_operands={} numeric_copies={} specializations={} split_blocks={} frame_versions={versions} collection_reads={} object_fields={} method_results={} named_results={}",
+                " inferred_operands={} numeric_copies={} specializations={} split_blocks={} split_tails={} frame_versions={versions} collection_reads={} object_fields={} method_results={} named_results={}",
                 analysis.inferred,
                 forwarded,
                 native.versions,
                 native.splits,
+                native.tails,
                 native.collection_reads,
                 analysis.object_fields,
                 analysis.method_results,
@@ -256,56 +259,111 @@ impl Program {
         analysis: &mut Analysis,
         optimize: bool,
     ) -> Result<usize> {
+        // Training and operator profiling need one copy of each site.
+        let mut tails = if optimize && !native.profile.generate && !native.profile.binary {
+            self.tails(project, analysis, &native.profile)
+        } else {
+            HashMap::new()
+        };
+        // Each routed edge must know its copy before its source is emitted.
+        native.clear_routes();
+        let mut blocks = HashMap::new();
+        for (&start, tail) in &tails {
+            let copies = (0..tail.copies.len())
+                .map(|_| native.tail_block())
+                .collect::<Vec<_>>();
+            for (&source, &copy) in &tail.sources {
+                native.route(source, copies[copy]);
+            }
+            blocks.insert(start, copies);
+        }
         let mut forwarded = 0;
-        for (i, event) in self.events.iter().enumerate() {
-            if optimize
-                && !native.profile.generate
-                && let Event::Emit(name, fixed, _) = event
-                && name == "math_binary"
+        let mut merge = None;
+        for i in 0..self.events.len() {
+            if let Some((end, block)) = merge
+                && end == i
             {
-                native.pairs = analysis.split(i, fixed);
-            } else {
-                native.pairs.clear();
+                native.rejoin(block)?;
+                merge = None;
             }
-            native.inferred = analysis.hints.remove(&i).unwrap_or_default();
-            if let Event::Emit(name, fixed, args) = event {
-                if let Some(&access) = analysis.lookups.get(&i)
-                    && native.collection_read(name, fixed, args.as_deref(), access)?
-                {
-                    continue;
-                }
-                match (name.as_str(), fixed.as_slice()) {
-                    ("infer_call", &[dst, base, method, key, fixed]) => {
-                        let args = args.as_deref().unwrap_or_default();
-                        if optimize
-                            && fixed != 0
-                            && !native.profile.generate
-                            && let Some(kernel) = project.direct(key, args, &native.inferred)
-                        {
-                            native.specialized_call(dst, base, method, args, kernel)?;
-                        } else {
-                            native.emit("call", &[dst, base, method], Some(args))?;
-                        }
+            if let Some(tail) = tails.get_mut(&i) {
+                let saved = native.checkpoint();
+                let rejoin = (tail.exit == crate::native::Exit::Merge).then(|| native.tail_block());
+                for (copy, &block) in tail.copies.iter_mut().zip(&blocks[&i]) {
+                    native.enter_copy(block, &saved);
+                    for j in i..tail.end {
+                        self.replay_event(native, project, copy, j, optimize, &mut forwarded)?;
                     }
-                    ("assign", &[dst, src, 0])
-                        if optimize
-                            && dst >> 28 == function::LOCAL
-                            && let Some(&Hint { tag, .. }) = native.inferred.get(&src)
-                            && (matches!(tag, function::INT | function::FLOAT)
-                                || function::lanes(tag).is_some()) =>
-                    {
-                        // Only the fast path treats this as a numeric copy. The
-                        // slow path must use the original unconverted assign.
-                        forwarded += 1;
-                        native.emit("inferred_assign", &[dst, src, tag], None)?;
-                    }
-                    _ => event.replay(native)?,
+                    native.leave_copy(tail.exit, rejoin)?;
                 }
-            } else {
-                event.replay(native)?;
+                native.restore(saved);
+                native.tails += 1;
+                merge = rejoin.map(|block| (tail.end, block));
             }
+            self.replay_event(native, project, analysis, i, optimize, &mut forwarded)?;
+        }
+        if let Some((_, block)) = merge {
+            native.rejoin(block)?;
         }
         Ok(forwarded)
+    }
+
+    fn replay_event(
+        &self,
+        native: &mut Native<'_>,
+        project: &Project,
+        analysis: &mut Analysis,
+        i: usize,
+        optimize: bool,
+        forwarded: &mut usize,
+    ) -> Result<()> {
+        let event = &self.events[i];
+        native.event = i;
+        if optimize
+            && !native.profile.generate
+            && let Event::Emit(name, fixed, _) = event
+            && name == "math_binary"
+        {
+            native.pairs = analysis.split(i, fixed);
+        } else {
+            native.pairs.clear();
+        }
+        native.inferred = analysis.hints.remove(&i).unwrap_or_default();
+        let Event::Emit(name, fixed, args) = event else {
+            return event.replay(native);
+        };
+        if let Some(&access) = analysis.lookups.get(&i)
+            && native.collection_read(name, fixed, args.as_deref(), access)?
+        {
+            return Ok(());
+        }
+        match (name.as_str(), fixed.as_slice()) {
+            ("infer_call", &[dst, base, method, key, fixed]) => {
+                let args = args.as_deref().unwrap_or_default();
+                if optimize
+                    && fixed != 0
+                    && !native.profile.generate
+                    && let Some(kernel) = project.direct(key, args, &native.inferred)
+                {
+                    native.specialized_call(dst, base, method, args, kernel)
+                } else {
+                    native.emit("call", &[dst, base, method], Some(args))
+                }
+            }
+            ("assign", &[dst, src, 0])
+                if optimize
+                    && dst >> 28 == function::LOCAL
+                    && let Some(&Hint { tag, .. }) = native.inferred.get(&src)
+                    && (matches!(tag, function::INT | function::FLOAT)
+                        || function::lanes(tag).is_some()) =>
+            {
+                // Only the fast path treats this as a numeric copy. The
+                // slow path must use the original unconverted assign.
+                *forwarded += 1;
+                native.emit("inferred_assign", &[dst, src, tag], None)
+            }
+            _ => event.replay(native),
+        }
     }
 }
 
@@ -330,6 +388,8 @@ struct Analysis {
     method_results: usize,
     named_results: usize,
     inferred: usize,
+    // States per incoming edge of a join, keyed by the first event after it.
+    arrivals: HashMap<usize, Vec<(usize, transfer::State)>>,
 }
 
 #[derive(Clone, Copy)]

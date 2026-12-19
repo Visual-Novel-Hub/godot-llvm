@@ -134,6 +134,28 @@ The two branches supply the pairs `(Vector3, float)` and `(int, int)`.
 The compiler can keep those pairs across other blocks and loop iterations.
 If another state exceeds the limit, the compiler merges it into the last state.
 
+The compiler can also copy the code after the join for each branch.
+Each branch then enters its own copy of `a * b + a`.
+In each copy the operand types no longer depend on the branch, so LLVM can remove the checks.
+Every copy keeps its guards. The original code remains for other edges.
+The compiler records the types on each edge into the join, so this choice does not depend on the limit of three states.
+An `elif` chain or a `match` sends the edges of each inner branch directly to the copies.
+
+```mermaid
+%%{init: {"flowchart": {"rankSpacing": 25, "padding": 8}}}%%
+flowchart TD
+    A{"flag"} -->|true| B["a = Vector3.ONE, b = 2.5"]
+    A -->|false| C["a = 10, b = 20"]
+    B --> D["Copy: Vector3 arithmetic"]
+    C --> E["Copy: integer arithmetic"]
+    D --> F["return"]
+    E --> F
+```
+
+A copy starts after an `endif` or `endmatch` and ends at the next `return`, branch or loop.
+If no `return` follows, the copy ends after the last operator whose operand types differ between edges, and the copies rejoin there.
+The compiler skips functions with `await`, recursive frame calls or frozen tables.
+
 A loop can change the input to its own first block.
 The compiler revisits that block when the input changes.
 If an integer interval grows on the return edge, the compiler discards the interval.
@@ -210,6 +232,7 @@ The [specialization code](https://github.com/Visual-Novel-Hub/godot-llvm/blob/ma
 | Arithmetic chain | Up to four operations and three pairs of operand types. | The general path evaluates the original operators in order. |
 | Short function without branches | Up to two numeric versions. The body can contain up to 128 events and 24 numeric steps. | The next version or the original frame handles the call. |
 | Function with branches or loops | Two versions of the control flow graph for up to 256 events. The signatures must change an arithmetic prediction. | The entry check can select the second version. Checks inside a loop can use the general operation in the current iteration. |
+| Code after a join | Up to three copies of up to 64 events, and at most 192 copied events per join. The operand types of an arithmetic operator must differ between the incoming edges. | Each copy keeps its own guards and general operators. Edges without a copy use the original code. |
 
 A short numeric body can use copies, scalar literals, addition, subtraction and multiplication.
 An unused argument can keep its dynamic type.
@@ -223,6 +246,13 @@ The compiler also skips duplication during profile collection and operator traci
 [Profile data](optimization.md#train-a-release-build) can change the order of the candidates.
 The compiler gives less weight to small samples.
 It also considers the number of call sites, possible direct calls, guard costs and body size.
+
+A join can have more edge types than copies.
+With a profile, the compiler ranks the edges by how often the training run observed their operand types at the copied operators.
+Types that the training run never observed get no copy.
+Without a profile, vector operations rank above scalar operations, and earlier edges rank above later ones.
+Edges without numeric operators always use the original code.
+The profile never removes a guard.
 
 ## Read the export report
 
@@ -250,6 +280,7 @@ The same line can include counts for individual optimizations.
 | `numeric_copies` | Assignments that use a guard for a numeric copy |
 | `specializations` | Extra entry paths for short numeric functions |
 | `split_blocks` | Arithmetic chains with separate paths for different pairs of types |
+| `split_tails` | Joins with separate copies of the following code for different incoming types |
 | `frame_versions` | Complete bodies from graph duplication, either zero or two |
 | `collection_reads` | Numeric reads with guards for arrays or dictionaries |
 | `object_fields` | Named property reads with predictions from fields or getters |

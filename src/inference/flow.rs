@@ -1,6 +1,7 @@
 //! Resolve structured generator events to basic-block edges. Only block
 //! entries retain environments. A straight-line function needs one map.
 use super::{Analysis, Event, Program, Project, Types, transfer::State};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 enum Filter {
@@ -179,6 +180,22 @@ impl Program {
         // tags through nested branches and loop backedges. The last state
         // absorbs further shapes. Intervals still widen on every backedge.
         const LIMIT: usize = 3;
+        // A run of closing events ends in one join. Its inner joins are
+        // empty, so each edge into the run keeps its own state. The later
+        // copy selection does not depend on LIMIT or on the worklist order.
+        let mut joins = HashMap::new();
+        let mut i = 0;
+        while i < n {
+            let first = i;
+            while i < n && self.closes(i) {
+                i += 1;
+            }
+            for k in first..i {
+                joins.insert(k + 1, i);
+            }
+            i += usize::from(first == i);
+        }
+        let mut arrivals = HashMap::<usize, Vec<(usize, State)>>::new();
         let mut entries = vec![Vec::<State>::new(); n];
         entries[0].push(State::new(self, project, signature));
         let mut work = vec![(0, 0)];
@@ -206,6 +223,18 @@ impl Program {
                         continue;
                     }
                     incoming.truth = None;
+                    // An empty inner join only forwards its own inputs.
+                    if let Some(&join) = joins.get(&to)
+                        && !(i > 0 && self.closes(i) && self.closes(i - 1))
+                    {
+                        let list = arrivals.entry(join).or_default();
+                        match list.iter_mut().find(|(source, _)| *source == i) {
+                            Some((_, known)) => {
+                                known.merge(&incoming, false);
+                            }
+                            None => list.push((i, incoming.clone())),
+                        }
+                    }
                     let group = &mut entries[to];
                     let index = group
                         .iter()
@@ -225,7 +254,10 @@ impl Program {
                 break;
             }
         }
-        let mut result = Analysis::default();
+        let mut result = Analysis {
+            arrivals,
+            ..Analysis::default()
+        };
         for (start, mut group) in entries.into_iter().enumerate() {
             let Some(mut joined) = group.pop() else {
                 continue;
@@ -274,6 +306,12 @@ impl Program {
     }
 }
 
+impl Program {
+    pub(super) fn closes(&self, i: usize) -> bool {
+        matches!(&self.events[i], Event::Control(name, _) if name == "endif" || name == "endmatch")
+    }
+}
+
 impl Analysis {
     pub(super) fn split(&mut self, i: usize, fixed: &[u32]) -> Vec<(u32, u32)> {
         let &[_, op @ 6..=9, l, r, 0, left, right] = fixed else {
@@ -304,11 +342,13 @@ impl Analysis {
             }
         };
         let (a, b) = (mask(l, left), mask(r, right));
-        if a.0.count_ones() > 3
-            || b.0.count_ones() > 3
-            || (a.0 | b.0).count_ones() < 2
-            || a.0.count_ones() == 1 && b.0.count_ones() == 1
-        {
+        // Two proven tags leave one pair. The caller then needs no
+        // dispatch over other common pairs before the general operator.
+        if a.0.count_ones() == 1 && b.0.count_ones() == 1 {
+            let pair = (a.tag(), b.tag());
+            return if valid(pair) { vec![pair] } else { vec![] };
+        }
+        if a.0.count_ones() > 3 || b.0.count_ones() > 3 || (a.0 | b.0).count_ones() < 2 {
             return vec![];
         }
         let mut pairs = vec![];

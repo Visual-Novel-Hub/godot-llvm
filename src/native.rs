@@ -262,16 +262,36 @@ pub(crate) fn binary_type(op: u32, left: u32, right: u32) -> Option<u32> {
 type Locals<'c> = std::collections::BTreeMap<(u32, u32), (BasicValueEnum<'c>, IntValue<'c>)>;
 
 enum Scope<'c> {
+    // False target before else, join, locals and block of the other
+    // incoming edge, and the event that emits that edge.
     Branch(
         Option<BasicBlock<'c>>,
         BasicBlock<'c>,
         Locals<'c>,
         BasicBlock<'c>,
+        usize,
     ),
     Loop(BasicBlock<'c>, BasicBlock<'c>),
     For(BasicBlock<'c>, BasicBlock<'c>, BasicBlock<'c>),
     Logic(bool, BasicBlock<'c>),
     Match(Vec<BasicBlock<'c>>, BasicBlock<'c>),
+}
+
+// How a copy of the code after a join ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    // The copy ends with the original return.
+    Return,
+    // The copy reaches the end of the function.
+    Finish,
+    // The copy rejoins the general copy before the next event.
+    Merge,
+}
+
+pub(crate) struct Checkpoint<'c> {
+    block: BasicBlock<'c>,
+    locals: Locals<'c>,
+    ordinals: (u32, u32),
 }
 
 pub struct Native<'c> {
@@ -283,7 +303,13 @@ pub struct Native<'c> {
     pub versions: usize,
     pub pairs: Vec<(u32, u32)>,
     pub splits: usize,
+    pub tails: usize,
     pub collection_reads: usize,
+    // Index of the event being replayed. An edge from that event into a
+    // join can enter a copy of the join's tail instead.
+    pub event: usize,
+    targets: HashMap<usize, BasicBlock<'c>>,
+    arrivals: HashMap<BasicBlock<'c>, Vec<Locals<'c>>>,
     required: [Cell<u32>; 2],
     limits: Option<[u32; 2]>,
     branches: u32,
@@ -346,7 +372,11 @@ impl<'c> Native<'c> {
             versions: 0,
             pairs: vec![],
             splits: 0,
+            tails: 0,
             collection_reads: 0,
+            event: 0,
+            targets: HashMap::new(),
+            arrivals: HashMap::new(),
             required: Default::default(),
             limits: None,
             branches: 0,
@@ -1787,6 +1817,10 @@ impl<'c> Native<'c> {
             return Ok(());
         };
         let split = pairs.len() >= 2;
+        // The only possible pair is the primary one.
+        if pairs.len() == 1 {
+            return Ok(());
+        }
         if chain.len() > 4
             || (!split && chain.len() < 2)
             || !chain.iter().all(|e| {
@@ -2501,7 +2535,11 @@ impl<'c> Native<'c> {
                 .ok_or_else(|| fatal("invalid case index"))
         };
         let default = if fallback == arms {
-            exit
+            let target = self.targets.get(&self.event).copied();
+            if let Some(target) = target {
+                self.arrivals.entry(target).or_default().push(Locals::new());
+            }
+            target.unwrap_or(exit)
         } else {
             arm(fallback)?
         };
@@ -2655,6 +2693,90 @@ impl<'c> Native<'c> {
         Ok(())
     }
 
+    // Jump from the current block into a join, or into the tail copy that
+    // was selected for this edge. Returns whether the edge was routed.
+    fn leave(&mut self, source: usize, join: BasicBlock<'c>, locals: Locals<'c>) -> Result<bool> {
+        let target = self.targets.get(&source).copied();
+        if let Some(target) = target {
+            self.arrivals.entry(target).or_default().push(locals);
+        }
+        self.jump(target.unwrap_or(join))?;
+        Ok(target.is_some())
+    }
+
+    pub(crate) fn clear_routes(&mut self) {
+        self.targets.clear();
+        self.arrivals.clear();
+    }
+
+    pub(crate) fn tail_block(&self) -> BasicBlock<'c> {
+        self.block("tail")
+    }
+
+    pub(crate) fn route(&mut self, source: usize, block: BasicBlock<'c>) {
+        self.targets.insert(source, block);
+    }
+
+    pub(crate) fn checkpoint(&self) -> Checkpoint<'c> {
+        Checkpoint {
+            block: self.b.get_insert_block().unwrap(),
+            locals: self.locals.clone(),
+            ordinals: (self.branches, self.expressions),
+        }
+    }
+
+    // A copy starts with the typed locals of its only incoming edge. The
+    // profile numbering restarts so each copy reports the original sites.
+    pub(crate) fn enter_copy(&mut self, block: BasicBlock<'c>, saved: &Checkpoint<'c>) {
+        let mut incoming = self.arrivals.remove(&block).unwrap_or_default();
+        self.locals = match incoming.len() {
+            1 => incoming.pop().unwrap(),
+            _ => Locals::new(),
+        };
+        self.at(block);
+        (self.branches, self.expressions) = saved.ordinals;
+        self.stored = None;
+        self.recursive = None;
+    }
+
+    pub(crate) fn leave_copy(&mut self, exit: Exit, rejoin: Option<BasicBlock<'c>>) -> Result<()> {
+        match exit {
+            // The return already terminated this copy. Only an empty block
+            // without predecessors remains.
+            Exit::Return => {
+                self.b.build_unreachable()?;
+            }
+            Exit::Finish => {
+                self.flush(Sink::Slot)?;
+                self.b.build_return(Some(&self.int(0)))?;
+            }
+            Exit::Merge => {
+                self.flush(Sink::Slot)?;
+                self.jump(rejoin.ok_or_else(|| fatal("missing tail join"))?)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&mut self, saved: Checkpoint<'c>) {
+        self.at(saved.block);
+        self.locals = saved.locals;
+        (self.branches, self.expressions) = saved.ordinals;
+        self.stored = None;
+        self.recursive = None;
+    }
+
+    // Typed locals of a copy do not dominate the common block.
+    pub(crate) fn rejoin(&mut self, block: BasicBlock<'c>) -> Result<()> {
+        self.recursive = None;
+        self.flush(Sink::Slot)?;
+        self.jump(block)?;
+        self.at(block);
+        self.locals.clear();
+        self.stored = None;
+        Ok(())
+    }
+
     pub fn control(&mut self, action: &str, dst: u32) -> Result<()> {
         self.recursive = None;
         self.flush(Sink::Slot)?;
@@ -2674,16 +2796,17 @@ impl<'c> Native<'c> {
                 let Some(Scope::Match(blocks, exit)) = self.scopes.last() else {
                     return Err(bad());
                 };
+                let (exit, next) = (*exit, *blocks.get(dst as usize).ok_or_else(bad)?);
                 if dst != 0 {
-                    self.jump(*exit)?;
+                    self.leave(self.event, exit, Locals::new())?;
                 }
-                self.at(*blocks.get(dst as usize).ok_or_else(bad)?);
+                self.at(next);
             }
             "endmatch" => {
                 let Some(Scope::Match(_, exit)) = self.scopes.pop() else {
                     return Err(bad());
                 };
-                self.jump(exit)?;
+                self.leave(self.event, exit, Locals::new())?;
                 self.at(exit);
             }
             "if" | "unless" => {
@@ -2698,31 +2821,41 @@ impl<'c> Native<'c> {
                     self.block("join"),
                     self.locals.clone(),
                     no,
+                    self.event,
                 ));
                 self.at(yes);
             }
             "else" => {
-                let Some(Scope::Branch(Some(no), end, entry, _)) = self.scopes.pop() else {
+                let Some(Scope::Branch(Some(no), end, entry, ..)) = self.scopes.pop() else {
                     return Err(bad());
                 };
                 let from = self.b.get_insert_block().unwrap();
-                self.jump(end)?;
+                self.leave(self.event, end, self.locals.clone())?;
                 self.at(no);
                 let then = std::mem::replace(&mut self.locals, entry);
-                self.scopes.push(Scope::Branch(None, end, then, from));
+                self.scopes
+                    .push(Scope::Branch(None, end, then, from, self.event));
             }
             "endif" => {
-                let Some(Scope::Branch(no, end, other, from)) = self.scopes.pop() else {
+                let Some(Scope::Branch(no, end, other, from, source)) = self.scopes.pop() else {
                     return Err(bad());
                 };
                 let here = self.b.get_insert_block().unwrap();
-                self.jump(end)?;
+                let locals = std::mem::take(&mut self.locals);
+                let mut routed = self.leave(self.event, end, locals.clone())?;
                 if let Some(no) = no {
                     self.at(no);
-                    self.jump(end)?
+                    routed |= self.leave(source, end, other.clone())?;
+                } else {
+                    routed |= self.targets.contains_key(&source);
                 }
                 self.at(end);
-                for (key, (v, ok)) in std::mem::take(&mut self.locals) {
+                // A routed edge enters a tail copy. The join keeps only the
+                // general copy, so values from both branches cannot meet here.
+                if routed {
+                    return Ok(());
+                }
+                for (key, (v, ok)) in locals {
                     if let Some(&(alt, available)) = other.get(&key) {
                         let merged = self.b.build_phi(v.get_type(), "local.join")?;
                         merged.add_incoming(&[(&v, here), (&alt, from)]);

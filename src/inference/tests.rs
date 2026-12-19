@@ -1,9 +1,15 @@
 use super::*;
 use crate::{
-    function::{BOOL, FLOAT, INT, PARAMETER, VECTOR3},
+    function::{BOOL, FLOAT, INT, PARAMETER, VECTOR2, VECTOR3},
+    native::Exit,
     profile,
 };
-use inkwell::context::Context;
+use inkwell::{
+    OptimizationLevel,
+    context::Context,
+    passes::PassBuilderOptions,
+    targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetTriple},
+};
 
 const X: u32 = 0x50000003;
 const Y: u32 = 0x40000004;
@@ -48,17 +54,60 @@ impl Program {
         self.op("math_binary", &[TMP, 8, slot, slot, 0, 0, 0])
     }
     fn ir(&self, project: &Project) -> String {
+        self.lowered(project, profile::Profile::default(), false)
+    }
+    // With optimize, link the frame operations and run the O2 pipeline.
+    fn lowered(&self, project: &Project, feedback: profile::Profile, optimize: bool) -> String {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
+        let triple = TargetTriple::create("aarch64-linux-android24");
+        let machine = Target::from_triple(&triple)
+            .unwrap()
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Default,
+                RelocMode::PIC,
+                CodeModel::Default,
+            )
+            .unwrap();
         let ctx = Context::create();
-        let mut f = Native::new(&ctx, ctx.create_module("test"), self.symbol.clone()).unwrap();
+        let module = ctx.create_module("test");
+        if optimize {
+            module.set_triple(&triple);
+            module.set_data_layout(&machine.get_target_data().get_data_layout());
+        }
+        let mut f = Native::new(&ctx, module, self.symbol.clone()).unwrap();
         f.inline = true;
+        f.profile = feedback.into();
         for (&slot, &(tag, bits)) in &self.constants {
             f.constant(slot & 0x0fff_ffff, tag, bits);
         }
         self.lower(&mut f, project).unwrap();
         f.finish().unwrap();
         f.module.verify().unwrap();
+        if optimize {
+            crate::frame::link(&f.module).unwrap();
+            f.module
+                .run_passes("default<O2>", &machine, PassBuilderOptions::create())
+                .unwrap();
+            f.module.verify().unwrap();
+        }
         f.module.print_to_string().to_string()
     }
+    fn tails_with(&self, feedback: &profile::Profile) -> HashMap<usize, join::Tail> {
+        let project = resolved();
+        let a = self.analyze(&project, &[]);
+        self.tails(&project, &a, feedback)
+    }
+}
+
+// Joins whose predecessors were all routed into tail copies.
+fn unreachable_joins(ir: &str) -> usize {
+    ir.lines()
+        .filter(|l| l.starts_with("join") && l.contains("No predecessors"))
+        .count()
 }
 
 impl Analysis {
@@ -424,7 +473,15 @@ fn split_correlated_pairs_without_cross_product() {
             && ir.contains("fmul <3 x float>")
             && ir.contains("fadd <3 x float>")
     );
-    assert_eq!(ir.matches("call i32 @godot_llvm_rt_binary").count(), 2);
+    // Each branch enters its own copy of the chain. The general copy at the
+    // join keeps its operators but has no predecessor.
+    assert_eq!(unreachable_joins(&ir), 1, "{ir}");
+    assert_eq!(ir.matches("call i32 @godot_llvm_rt_binary").count(), 6);
+    let tails = p.tails_with(&profile::Profile::default());
+    let tail = &tails[&(i - 1)];
+    assert_eq!((tail.copies.len(), tail.exit), (2, Exit::Finish));
+    let optimized = p.lowered(&resolved(), profile::Profile::default(), true);
+    assert!(optimized.contains("fmul <3 x float>"), "{optimized}");
 }
 
 #[test]
@@ -958,4 +1015,204 @@ fn getter_summary_wins_over_the_backing_field_and_preserves_effects() {
     assert_eq!(a.tag(after, TMP), 0);
     assert_eq!(a.calls.len(), 1);
     assert_eq!(a.calls[0].callee, 2);
+}
+
+// An integer match on X selects one of four assignments to Y, then Y * 1.
+fn four_shapes() -> (Program, [usize; 5]) {
+    let mut p = program(5);
+    p.constant(2, VECTOR2, 0);
+    p.constant(3, VECTOR3, 0);
+    let switch = p.events.len();
+    let cases = (0..4)
+        .map(|arm| AotCase {
+            key: 100 + i64::from(arm),
+            arm,
+        })
+        .collect();
+    p.events.push(Event::Switch(X, cases, 4, 4));
+    let mut ends = [switch; 5];
+    for (arm, value) in [ONE, HALF, ONE + 2, ONE + 3].into_iter().enumerate() {
+        ends[arm] = p.events.len();
+        p.events.push(Event::Control("case".into(), arm as u32));
+        p.op("assign", &[Y, value, 0]);
+    }
+    ends[4] = p.events.len();
+    p.flow("endmatch");
+    p.op("math_binary", &[TMP + 1, 8, Y, ONE, 0, 0, INT]);
+    p.op("result", &[TMP + 1, 0]);
+    p.flow("return");
+    // Arm n ends at the label of arm n + 1. The last arm ends at endmatch.
+    (p, [ends[0], ends[1], ends[2], ends[3], ends[4]])
+}
+
+#[test]
+fn tail_copies_prefer_vectors_without_a_profile() {
+    let (p, ends) = four_shapes();
+    let tails = p.tails_with(&profile::Profile::default());
+    let tail = &tails[&(ends[4] + 1)];
+    assert_eq!(tail.exit, Exit::Return);
+    // Vector2 and Vector3 save more than scalars. Int precedes float in
+    // source order. Float and the unknown default edge stay general.
+    let expected = HashMap::from([(ends[3], 0), (ends[4], 1), (ends[1], 2)]);
+    assert_eq!(tail.sources, expected);
+    let ir = p.ir(&resolved());
+    let copies = ir
+        .lines()
+        .filter(|l| l.starts_with("tail") && l.contains("preds = %"));
+    assert_eq!(copies.count(), 3, "{ir}");
+    p.lowered(&resolved(), profile::Profile::default(), true);
+}
+
+#[test]
+fn tail_copies_follow_observed_operand_types() {
+    let (p, ends) = four_shapes();
+    let site = profile::site(&p.symbol, 0, false);
+    let text = format!(
+        "digest\n{site} {} 90\n{site} {} 10\n",
+        FLOAT << 8 | INT,
+        VECTOR3 << 8 | INT
+    );
+    let feedback = profile::Profile::parse("digest", &text).unwrap();
+    let tails = p.tails_with(&feedback);
+    // Shapes that the training run never observed get no copy.
+    let expected = HashMap::from([(ends[2], 0), (ends[4], 1)]);
+    assert_eq!(tails[&(ends[4] + 1)].sources, expected);
+    let ir = p.lowered(&resolved(), feedback, false);
+    assert!(ir.contains("fmul double"), "{ir}");
+}
+
+#[test]
+fn elif_chain_routes_inner_edges_to_the_outer_tail() {
+    let mut p = program(6);
+    p.constant(2, VECTOR3, 0);
+    p.op("truth", &[X]);
+    p.flow("if");
+    p.op("assign", &[Y, ONE, 0]);
+    let outer = p.events.len();
+    p.flow("else");
+    p.op("truth", &[X]);
+    p.flow("if");
+    p.op("assign", &[Y, HALF, 0]);
+    let inner = p.events.len();
+    p.flow("else");
+    p.op("assign", &[Y, ONE + 2, 0]);
+    let last = p.events.len();
+    p.flow("endif");
+    p.flow("endif");
+    let at = p.op("math_binary", &[TMP, 8, Y, Y + 1, 0, 0, INT]);
+    p.op("result", &[TMP, 0]);
+    p.flow("return");
+    let tails = p.tails_with(&profile::Profile::default());
+    let tail = &tails[&at];
+    // The inner join is empty. Its own edges enter the outer copies.
+    assert_eq!(tail.copies.len(), 3);
+    let mut sources = tail.sources.keys().copied().collect::<Vec<_>>();
+    sources.sort_unstable();
+    assert_eq!(sources, [outer, inner, last]);
+    let ir = p.ir(&resolved());
+    // Only the dead inner join can still enter the general copy.
+    assert_eq!(unreachable_joins(&ir), 1, "{ir}");
+    assert!(
+        ir.lines()
+            .any(|l| l.starts_with("join:") && l.ends_with("preds = %join13"))
+    );
+    p.lowered(&resolved(), profile::Profile::default(), true);
+}
+
+#[test]
+fn tail_inside_a_loop_rejoins_before_the_backedge() {
+    let mut p = program(7);
+    p.op("assign", &[Y + 1, ONE, 0]);
+    p.flow("loop");
+    p.op("truth", &[X]);
+    p.flow("body");
+    p.op("truth", &[X]);
+    p.flow("if");
+    p.op("assign", &[Y, ONE, 0]);
+    p.flow("else");
+    p.op("assign", &[Y, HALF, 0]);
+    p.flow("endif");
+    let at = p.op("math_binary", &[TMP, 6, Y, Y, 0, 0, 0]);
+    p.op("assign", &[Y + 1, TMP, 0]);
+    p.flow("endloop");
+    let tails = p.tails_with(&profile::Profile::default());
+    let tail = &tails[&at];
+    assert_eq!((tail.end, tail.exit), (at + 1, Exit::Merge));
+    let ir = p.ir(&resolved());
+    assert!(ir.contains("add i64") && ir.contains("fadd double"), "{ir}");
+    p.lowered(&resolved(), profile::Profile::default(), true);
+}
+
+#[test]
+fn tail_copies_keep_profile_numbering_of_later_sites() {
+    let mut p = program(8);
+    p.op("truth", &[X]);
+    p.flow("if");
+    p.op("assign", &[Y, ONE, 0]);
+    p.flow("else");
+    p.op("assign", &[Y, HALF, 0]);
+    p.flow("endif");
+    let first = p.op("math_binary", &[TMP, 8, Y, ONE, 0, 0, INT]);
+    p.op("truth", &[X]);
+    p.flow("if");
+    p.op("math_binary", &[TMP + 1, 6, X, X, 0, 0, 0]);
+    p.flow("endif");
+    // The second untyped operator is site 1 in the training build.
+    let site = profile::site(&p.symbol, 1, false);
+    let text = format!("digest\n{site} {} 5\n", INT << 8 | INT);
+    let feedback = profile::Profile::parse("digest", &text).unwrap();
+    assert_eq!(p.tails_with(&feedback)[&first].copies.len(), 2);
+    let ir = p.lowered(&resolved(), feedback, false);
+    // Without a profile the dynamic operands would be predicted as floats.
+    assert_eq!(ir.matches("add i64").count(), 1, "{ir}");
+}
+
+#[test]
+fn no_tail_without_different_numeric_operands() {
+    let build = |left: u32, right: u32, suspend: bool| {
+        let mut p = program(9);
+        if suspend {
+            p.flow("await");
+        }
+        p.op("truth", &[X]);
+        p.flow("if");
+        p.op("assign", &[Y, left, 0]);
+        p.flow("else");
+        p.op("assign", &[Y, right, 0]);
+        p.flow("endif");
+        p.mul(Y);
+        p.tails_with(&profile::Profile::default()).len()
+    };
+    assert_eq!(build(ONE, HALF, false), 1);
+    assert_eq!(build(ONE, ONE, false), 0);
+    assert_eq!(build(ONE, HALF, true), 0);
+}
+
+#[test]
+fn match_default_edge_enters_its_own_tail() {
+    let mut p = program(10);
+    p.constant(2, VECTOR3, 0);
+    p.op("assign", &[Y, ONE + 2, 0]);
+    let switch = p.events.len();
+    p.events
+        .push(Event::Switch(X, vec![AotCase { key: 1, arm: 0 }], 1, 1));
+    p.events.push(Event::Control("case".into(), 0));
+    p.op("assign", &[Y, HALF, 0]);
+    let last = p.events.len();
+    p.flow("endmatch");
+    let at = p.op("math_binary", &[TMP, 8, Y, ONE, 0, 0, INT]);
+    p.op("result", &[TMP, 0]);
+    p.flow("return");
+    // A key miss keeps the Vector3 from before the match.
+    let tails = p.tails_with(&profile::Profile::default());
+    let mut sources = tails[&at].sources.keys().copied().collect::<Vec<_>>();
+    sources.sort_unstable();
+    assert_eq!(sources, [switch, last]);
+    let ir = p.ir(&resolved());
+    assert!(
+        ir.lines()
+            .any(|l| l.starts_with("match.end") && l.contains("No predecessors")),
+        "{ir}"
+    );
+    p.lowered(&resolved(), profile::Profile::default(), true);
 }
