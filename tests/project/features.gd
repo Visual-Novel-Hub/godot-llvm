@@ -6,6 +6,8 @@ const META_CODES: Dictionary[String, int] = {"seed": 42}
 const Other = preload("res://fallback.gd")
 
 var total: int = 0
+var deliveries: Array[int] = []
+var dispatch_b9: int = 42
 static var shared_total: int = 1
 
 func change(amount: int = 2, extra: int = 3) -> void:
@@ -139,6 +141,76 @@ func fast_paths(n: int) -> bool:
 	var large := 9007199254740992 + n
 	return large > 9007199254740992 and n + 0.5 == 1.5 and n / 2.0 == 0.5
 
+func record_delivery(value: int) -> void:
+	deliveries.append(value)
+
+func dispatch_aZ() -> int:
+	return 41
+
+func check_dispatch_calls() -> bool:
+	# These distinct names have the same DJB2 hash, including the Swiss tag.
+	var target: Variant = self
+	if &"dispatch_aZ".hash() != &"dispatch_b9".hash():
+		return false
+	var method: Callable = target.dispatch_aZ
+	if target.dispatch_b9 != 42 or target.dispatch_aZ() != 41 or method.call() != 41:
+		return false
+	# Both the same call site and a saved Callable must see a replacement script.
+	var receiver: Variant = RefCounted.new()
+	receiver.set_script(Other)
+	var saved: Callable = receiver.offset_leaf
+	for implementation in [Other, OverrideLeaf, Other]:
+		if receiver.get_script() != implementation:
+			receiver.set_script(implementation)
+		var expected := 20 if implementation == OverrideLeaf else 8
+		if receiver.offset_leaf(1) != expected or saved.call(1) != expected:
+			return false
+	var other := RefCounted.new()
+	var items := [null, "a", other, self, self]
+	var typed: Array[RefCounted] = [other, self]
+	if items.find(self) != 3 or items.find(RefCounted.new()) != -1 or typed.find(self) != 1:
+		return false
+	var mapping := {"b": 1, "a": 2}
+	mapping.merge({"a": 3, "c": 4})
+	if mapping.get(&"a", 0) != 2 or mapping.get("missing", 5) != 5 or mapping.keys() != ["b", "a", "c"]:
+		return false
+	var text := "  λ-one λ-two  "
+	text = text.strip_edges().replace("-", "=")
+	if not text.begins_with("λ=") or text != "λ=one λ=two":
+		return false
+	if "res://".path_join(text.trim_prefix("λ=")) != "res://one λ=two":
+		return false
+	var first := RegEx.create_from_string("λ=(?<word>[a-z]+)")
+	var second := RegEx.create_from_string("λ=(?<word>[a-z]+)")
+	first.clear()
+	if first.is_valid() or not second.is_valid() or second.search(text).get_string("word") != "one":
+		return false
+	if first.compile("λ=(?<word>[a-z]+)") != OK or first.search_all(text).size() != 2:
+		return false
+	if first.compile("(", false) == OK or first.is_valid() or second.search(text, 5).get_string(1) != "two":
+		return false
+	var parent := Node.new()
+	var path := "child"
+	for i in 2:
+		var child := Node.new()
+		child.name = path
+		parent.add_child(child)
+		var found := parent.has_node(path) and parent.get_node(path) == child
+		child.free()
+		if not found or parent.get_node_or_null(path) != null:
+			parent.free()
+			return false
+	parent.free()
+	advanced.connect(record_delivery)
+	if not advanced.is_connected(record_delivery):
+		return false
+	advanced.emit(1)
+	if emit_signal("advanced", 2) != OK:
+		return false
+	call_deferred("record_delivery", 3)
+	record_delivery.call_deferred(4)
+	return deliveries == [1, 2]
+
 func features(node: Node) -> bool:
 	if not fast_paths(1) or not check_compact() or not check_math() or not check_optimized():
 		return false
@@ -153,8 +225,10 @@ func features(node: Node) -> bool:
 		return false
 	if not script_types(self) or describe(" ok ") != "OK12":
 		return false
+	if not check_dispatch_calls():
+		return false
 	var resumed := await suspended(node.get_tree())
-	return resumed == 15
+	return resumed == 15 and deliveries == [1, 2, 3, 4]
 
 enum Hue { RED, GREEN, BLUE }
 enum Offset { LOW = -128, HIGH = 127 }

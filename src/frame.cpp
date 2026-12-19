@@ -1,6 +1,8 @@
 // Freestanding bitcode linked into release script objects before LLVM optimization.
 // The template checks Variant size and offsets before providing these bases.
 // Only trivial inline payloads are ever modified. See payload.ll for raw copies.
+#include "../modules/godot_llvm/swiss.h"
+
 using Byte = unsigned char;
 using Id = unsigned;
 static_assert(sizeof(Id) == 4);
@@ -199,33 +201,12 @@ FRAME_OP int godot_llvm_inline_truth(void *frame, Byte *base, Id src) {
 
 // Immutable int -> int dictionaries. The exporter inserts into aligned
 // groups in the same triangular probe order. No tombstones or resizing.
-using Word = unsigned long long;
-using Group = Byte __attribute__((ext_vector_type(16)));
-using Mask = bool __attribute__((ext_vector_type(16)));
+using GodotLLVM::Swiss::Word;
 FRAME_OP const Byte *godot_llvm_inline_lookup(const Byte *table, Id capacity, Word key) {
-	Word hash = (key ^ (key >> 32)) * 0xd6e8feb86659fd93ULL;
-	hash ^= hash >> 32;
-	const Byte fingerprint = hash & 127;
-	const Id mask = capacity / 16 - 1;
-	Id group = (hash >> 7) & mask;
-	for (Id step = 1; step <= mask + 1; ++step) {
-		const Id offset = group * 16;
-		Group tags;
-		__builtin_memcpy(&tags, table + offset, 16);
-		unsigned matches = __builtin_bit_cast(unsigned short, __builtin_convertvector(tags == fingerprint, Mask));
-		while (matches) {
-			const Id index = offset + __builtin_ctz(matches);
-			Word stored;
-			__builtin_memcpy(&stored, table + capacity + index * 8, 8);
-			if (stored == key) {
-				return table + capacity * 9 + index * 8;
-			}
-			matches &= matches - 1;
-		}
-		if (__builtin_reduce_max(tags) == 128) {
-			break;
-		}
-		group = (group + step) & mask;
-	}
-	return nullptr;
+	const Id index = GodotLLVM::Swiss::find(table, capacity, GodotLLVM::Swiss::integer_hash(key), key, [&](Id i) {
+		Word stored;
+		__builtin_memcpy(&stored, table + capacity + i * 8, 8);
+		return stored;
+	});
+	return index == capacity ? nullptr : table + capacity * 9 + index * 8;
 }

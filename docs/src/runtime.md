@@ -12,6 +12,8 @@ Release builds use Godot's string operations directly for concatenation, equalit
 
 ## Calls
 
+When the target depends on the receiver, [dynamic dispatch](dynamic-dispatch.md) resolves the method against the object's current script. The compiler can bypass that lookup in the following cases.
+
 - Release builds can skip recursive calls that just return their argument. The compiler checks that the entire function consists of a single `match typeof(value)`, that the only parameter and the result accept any `Variant`, and that the final wildcard branch contains only `return value`. Each recursive call tests the argument type against the explicit integer cases. Explicit matches and traced calls retain normal dispatch. Instance calls also check that the receiver still has the exact declaring script so a subclass can override the method. Guards, duplicate labels and additional statements disable this shortcut.
 - For a release export the editor builds a graph of calls with exact argument and return types. The editor groups mutually recursive functions and checks callees before their callers. Unresolved calls, mutable state, recursion that needs a continuation and operations that require runtime checks stop propagation. Direct calls support `bool`, `int` and `float`. Single-precision builds also support `Vector2`, `Vector3`, `Vector4`, `Color`, `Rect2`, `Plane`, `Quaternion`, `AABB`, `Basis`, `Transform2D` and `Transform3D`.
 - Static calls and explicit `super` calls can target a known implementation directly. In [strict mode](settings.md#strict-mode) a function in the graph can also call a method on `self` directly if no exported subclass overrides it. Instance calls outside the [tail loops](#tail-recursion) below retain a receiver check when the target can change. They use Godot dispatch when the check fails or tracing is enabled. Calls that bypass the dispatcher produce no separate trace events.
@@ -75,6 +77,8 @@ The frame loop requires a known call on the declaring class or on `self`. It che
 
 ## Properties
 
+For a named read such as `target.score` on a scripted object, see [how the script resolves a property](dynamic-dispatch.md#reading-a-member).
+
 - Specialized property access covers `position`, `rotation`, `scale`, `basis`, `transform` and their global counterparts on `Node3D`, plus `velocity` on `CharacterBody3D`. The cache holds verified getters and setters for each concrete class. Reads of `Basis` and `Transform3D` can reuse result storage of the same type. Setters call the standard engine methods, including change notifications.
 - Native code reads instance fields directly from the frame. An [engine patch](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/patches/0010-member-lifetime.patch) updates a generation counter when Godot destroys an instance or replaces its field storage. The active frame then rechecks the owner, instance and storage before accessing a field.
 - `GET_MEMBER` and `SET_MEMBER` use `ClassDB` for built-in properties of `self`, as in the VM. For ordinary non-indexed core properties, the runtime checks accessor signatures and caches the getter and setter. Named access on arbitrary scripted objects preserves custom handlers.
@@ -105,3 +109,5 @@ Compiled code can call runtime functions without executing bytecode. The [integr
 The compiler propagates the key and value types of `Dictionary[K, V]` to indexing, `get`, `has`, `size` and `is_empty`. Reads of numbers and vectors can feed the next SSA expression directly. The compiler uses a slot pointer only until the next load. Mutable dictionaries use a single Godot backing store. Writes go through `Dictionary::set` and iteration uses `Dictionary::next`, preserving insertion order, shared references and class type checks.
 
 For read-only constants available at export time with 16–65,536 integer key-value pairs, [Rust](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/src/dictionary.rs) builds a SwissTable-style index. In release builds with frame bitcode, a lookup compares 16 seven-bit tags at once, checks the full key and probes the next group on collisions. Incompatible types and shared references use the standard path. The index increases object file size and serves only reads. The [dictionary benchmarks and separate hashbrown bitcode test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/dictionaries/README.md) describe these constraints.
+
+The [script dispatch index](dynamic-dispatch.md#probing-the-index) shares the same group lookup routine. It uses interned names as keys and builds the table when the script loads.

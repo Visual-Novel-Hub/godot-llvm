@@ -1,6 +1,7 @@
 #ifdef GODOT_LLVM_LINKED
 #include "metadata.h"
 #include "runtime.h"
+#include "swiss.h"
 
 #include "core/io/compression.h"
 #include "core/io/file_access_memory.h"
@@ -352,6 +353,80 @@ void GodotLLVMMetadata::declare(GDScript *script, const Array &data) {
 	}
 }
 
+// A negative lookup skips this class in callp. Publish only a complete
+// method index and keep ambiguous names on Godot's normal path.
+void GodotLLVMMetadata::bind_dispatch(GDScript *script) {
+	const uint32_t count = script->member_indices.size() + script->member_functions.size() + script->_signals.size();
+	if (!count) {
+		return;
+	}
+	const uint32_t size = MAX(GodotLLVM::Swiss::WIDTH, Math::next_power_of_2((count * 8 + 6) / 7));
+	Vector<uint8_t> control;
+	Vector<GDScript::AOTDispatch> table;
+	if (control.resize(size) != OK || table.resize(size) != OK) {
+		return;
+	}
+	control.fill(GodotLLVM::Swiss::EMPTY);
+	auto *entries = table.ptrw();
+	auto *tags = control.ptrw();
+
+	// A custom _get can handle any miss. For other dynamic lookups a
+	// matching bit only requests the normal GDScript resolution path.
+	script->aot_slow_names = script->member_functions.has(SNAME("_get")) ? UINT64_MAX : 0;
+	auto slow = [&](const StringName &name) {
+		script->aot_slow_names |= uint64_t(1) << (name.hash() & 63);
+	};
+	for (const auto &item : script->constants) {
+		slow(item.key);
+	}
+	for (const auto &item : script->static_variables_indices) {
+		slow(item.key);
+	}
+	for (const auto &item : script->subclasses) {
+		slow(item.key);
+	}
+
+	bool complete = true;
+	auto bind = [&](const StringName &name, GDScriptFunction *fn, int member) {
+		const void *key = name.data_unique_pointer();
+		const uint32_t index = GodotLLVM::Swiss::insert(tags, size, name.hash());
+		if (key && index < size) {
+			entries[index] = { key, fn, member };
+		} else {
+			complete = false;
+		}
+	};
+	for (const auto &method : script->member_functions) {
+		if (script->member_indices.has(method.key) || script->constants.has(method.key) ||
+				script->static_variables_indices.has(method.key) || script->_signals.has(method.key)) {
+			return;
+		}
+		bind(method.key, method.value, GDScript::AOTDispatch::METHOD);
+	}
+	for (const auto &signal : script->_signals) {
+		if (!script->member_indices.has(signal.key) && !script->constants.has(signal.key) &&
+				!script->static_variables_indices.has(signal.key)) {
+			bind(signal.key, nullptr, GDScript::AOTDispatch::SIGNAL);
+		}
+	}
+	for (const auto &item : script->member_indices) {
+		GDScriptFunction *getter = nullptr;
+		if (item.value.getter) {
+			auto *fn = script->member_functions.getptr(item.value.getter);
+			if (!fn || item.value.getter == SNAME("_ready")) {
+				slow(item.key);
+				continue;
+			}
+			getter = *fn;
+		}
+		bind(item.key, getter, item.value.index);
+	}
+	if (complete) {
+		script->aot_dispatch = std::move(table);
+		script->aot_tags = std::move(control);
+	}
+}
+
 void GodotLLVMMetadata::populate(GDScript *script, const Array &data) {
 	if (data[CLASS_BASE].get_type() != Variant::NIL) {
 		script->base = constant(data[CLASS_BASE]);
@@ -391,6 +466,9 @@ void GodotLLVMMetadata::populate(GDScript *script, const Array &data) {
 	const Array subclasses = data[CLASS_CHILDREN];
 	for (const Array sub : subclasses) {
 		populate(script->subclasses[sub[CLASS_LOCAL]].ptr(), sub);
+	}
+	if (!vm_only && error == OK) {
+		bind_dispatch(script);
 	}
 	script->_static_default_init();
 	script->valid = error == OK;

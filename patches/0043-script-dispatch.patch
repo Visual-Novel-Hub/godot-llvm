@@ -1,0 +1,129 @@
+--- a/modules/gdscript/gdscript.h
++++ b/modules/gdscript/gdscript.h
+@@ -97,6 +97,21 @@
+ 
+ 	HashMap<StringName, Variant> constants;
+ 	HashMap<StringName, GDScriptFunction *> member_functions;
++
++	// The linked script owns the interned keys and function pointers.
++	// Nonnegative indices are instance fields with an optional getter.
++	struct AOTDispatch {
++		const void *key = nullptr;
++		GDScriptFunction *function = nullptr;
++		enum { METHOD = -1, SIGNAL = -2 };
++		int member = METHOD;
++	};
++	// Misses can skip this class only if no unindexed name can match.
++	uint64_t aot_slow_names = 0;
++	Vector<uint8_t> aot_tags;
++	Vector<AOTDispatch> aot_dispatch;
++	const AOTDispatch *aot_lookup(const StringName &p_name) const;
++
+ 	HashMap<StringName, Ref<GDScript>> subclasses;
+ 	HashMap<StringName, MethodInfo> _signals;
+ 	Dictionary rpc_config;
+--- a/modules/gdscript/gdscript.cpp
++++ b/modules/gdscript/gdscript.cpp
+@@ -62,6 +62,11 @@
+ #include "scene/resources/packed_scene.h"
+ #include "scene/scene_string_names.h"
+ 
++#include "modules/modules_enabled.gen.h"
++#ifdef MODULE_GODOT_LLVM_ENABLED
++#include "godot_llvm/swiss.h"
++#endif
++
+ #ifdef TOOLS_ENABLED
+ #include "core/extension/gdextension_manager.h"
+ #include "editor/file_system/editor_paths.h"
+@@ -1453,6 +1458,8 @@
+ 		return;
+ 	}
+ 	clearing = true;
++	aot_tags.clear();
++	aot_dispatch.clear();
+ 	ERR_FAIL_NULL_MSG(GDScriptLanguage::singleton, vformat("GDScript bug (please report): GDScript '%s' was not cleared before language shutdown.", fully_qualified_name));
+ 
+ 	{
+@@ -1678,7 +1685,53 @@
+ 	return false;
+ }
+ 
++_FORCE_INLINE_ const GDScript::AOTDispatch *GDScript::aot_lookup(const StringName &p_name) const {
++#ifdef MODULE_GODOT_LLVM_ENABLED
++	if (valid && !aot_tags.is_empty()) {
++		const uint32_t capacity = aot_tags.size();
++		const AOTDispatch *entries = aot_dispatch.ptr();
++		const uint32_t hash = p_name.hash();
++		const void *key = p_name.data_unique_pointer();
++		const auto &first = entries[GodotLLVM::Swiss::home(capacity, hash)];
++		if (!first.key || first.key == key) {
++			return first.key ? &first : nullptr;
++		}
++		const uint32_t index = GodotLLVM::Swiss::find(aot_tags.ptr(), capacity, hash, key,
++				[entries](uint32_t i) { return entries[i].key; });
++		return index < capacity ? entries + index : nullptr;
++	}
++#endif
++	return nullptr;
++}
++
+ bool GDScriptInstance::get(const StringName &p_name, Variant &r_ret) const {
++	for (const GDScript *current = script.ptr(); current && current->valid && !current->aot_tags.is_empty(); current = current->base.ptr()) {
++		const auto *entry = current->aot_lookup(p_name);
++		if (!entry) {
++			if (current->aot_slow_names & (uint64_t(1) << (p_name.hash() & 63))) {
++				break;
++			}
++			if (current->base.is_null()) {
++				return false;
++			}
++			continue;
++		}
++		if (entry->member == GDScript::AOTDispatch::METHOD) {
++			r_ret = Callable(owner, p_name);
++		} else if (entry->member == GDScript::AOTDispatch::SIGNAL) {
++			r_ret = Signal(owner, p_name);
++		} else if (current != script.ptr()) {
++			// Only the receiver's member table defines its storage layout.
++			break;
++		} else if (entry->function) {
++			Callable::CallError err;
++			Variant ret = entry->function->call(const_cast<GDScriptInstance *>(this), nullptr, 0, err);
++			r_ret = err.error == Callable::CallError::CALL_OK ? std::move(ret) : Variant();
++		} else {
++			r_ret = members[entry->member];
++		}
++		return true;
++	}
+ #ifdef GODOT_LLVM_STRICT
+ 	AOTPlainMember &cached = AOTPlainMember::slot(p_name);
+ 	const ObjectID script_id = script->get_instance_id();
+@@ -2032,9 +2085,13 @@
+ 	}
+ 	while (sptr) {
+ 		if (likely(sptr->valid)) {
+-			HashMap<StringName, GDScriptFunction *>::Iterator E = sptr->member_functions.find(p_method);
+-			if (E) {
+-				return E->value->call(this, p_args, p_argcount, r_error);
++			if (!sptr->aot_tags.is_empty()) {
++				const auto *entry = sptr->aot_lookup(p_method);
++				if (entry && entry->member == GDScript::AOTDispatch::METHOD) {
++					return entry->function->call(this, p_args, p_argcount, r_error);
++				}
++			} else if (auto *fn = sptr->member_functions.getptr(p_method)) {
++				return (*fn)->call(this, p_args, p_argcount, r_error);
+ 			}
+ 		}
+ 		sptr = sptr->base.ptr();
+--- a/modules/gdscript/gdscript_compiler.cpp
++++ b/modules/gdscript/gdscript_compiler.cpp
+@@ -2753,6 +2753,8 @@
+ #endif // DEBUG_ENABLED
+ 
+ 	p_script->clearing = true;
++	p_script->aot_tags.clear();
++	p_script->aot_dispatch.clear();
+ 
+ 	p_script->cancel_pending_functions(true);
+ 

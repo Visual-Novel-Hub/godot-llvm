@@ -28,7 +28,7 @@ bool godot_llvm_startup_ok() {
 namespace GodotLLVM {
 LocalVector<StringName> names;
 LocalVector<SafeNumeric<uint32_t>> autoload_indices;
-LocalVector<ArrayOp> array_ops;
+LocalVector<MethodOp> method_ops;
 LocalVector<bool> canvas_properties;
 LocalVector<Resolved> resolved;
 HashMap<uint64_t, Resolved> builtin_methods;
@@ -146,19 +146,38 @@ static bool activate() {
 	inline_slots = supports_inline_slots();
 	ERR_FAIL_COND_V_MSG(!FileAccess::exists(fingerprint_path()) || FileAccess::get_file_as_string(fingerprint_path()) != table.digest,
 			false, "godot-llvm: fingerprint mismatch. Export the pack and relink the template.");
+	const HashMap<StringName, MethodOp> methods = {
+		{ SNAME("size"), MethodOp::SIZE },
+		{ SNAME("is_empty"), MethodOp::EMPTY },
+		{ SNAME("min"), MethodOp::MIN },
+		{ SNAME("max"), MethodOp::MAX },
+		{ SNAME("append"), MethodOp::APPEND },
+		{ SNAME("push_back"), MethodOp::APPEND },
+		{ SNAME("append_array"), MethodOp::APPEND_ARRAY },
+		{ SNAME("encode_s16"), MethodOp::ENCODE16 },
+		{ SNAME("encode_u16"), MethodOp::ENCODE16 },
+		{ SNAME("duplicate"), MethodOp::DUPLICATE },
+		{ SNAME("find"), MethodOp::FIND },
+		{ SNAME("keys"), MethodOp::KEYS },
+		{ SNAME("get"), MethodOp::GET },
+		{ SNAME("merge"), MethodOp::MERGE },
+		{ SNAME("strip_edges"), MethodOp::STRIP_EDGES },
+		{ SNAME("begins_with"), MethodOp::BEGINS_WITH },
+		{ SNAME("trim_prefix"), MethodOp::TRIM_PREFIX },
+		{ SNAME("path_join"), MethodOp::PATH_JOIN },
+		{ SNAME("replace"), MethodOp::REPLACE },
+		{ SNAME("call"), MethodOp::CALL },
+		{ SNAME("call_deferred"), MethodOp::CALL_DEFERRED },
+		{ SNAME("emit"), MethodOp::EMIT },
+		{ SNAME("is_connected"), MethodOp::IS_CONNECTED },
+	};
 	for (const char *const *name = table.names; *name; ++name) {
 		names.push_back(StringName(String::utf8(*name)));
 		const StringName &n = names[names.size() - 1];
 		canvas_properties.push_back(n == SNAME("visible") || n == SNAME("modulate") || n == SNAME("z_index") ||
 				n == SNAME("scale") || n == SNAME("rotation") || n == SNAME("position"));
-		array_ops.push_back(n == SNAME("size") ? ArrayOp::SIZE :
-				n == SNAME("is_empty") ? ArrayOp::EMPTY :
-				n == SNAME("min") ? ArrayOp::MIN :
-				n == SNAME("max") ? ArrayOp::MAX :
-				n == SNAME("append") || n == SNAME("push_back") ? ArrayOp::APPEND :
-				n == SNAME("append_array") ? ArrayOp::APPEND_ARRAY :
-				n == SNAME("encode_s16") || n == SNAME("encode_u16") ? ArrayOp::ENCODE16 :
-				n == SNAME("duplicate") ? ArrayOp::DUPLICATE : ArrayOp::OTHER);
+		const MethodOp *op = methods.getptr(n);
+		method_ops.push_back(op ? *op : MethodOp::OTHER);
 	}
 	autoload_indices.resize_initialized(names.size());
 	bind_dynamic_methods();
@@ -195,11 +214,12 @@ void uninitialize_godot_llvm_module(ModuleInitializationLevel level) {
 	if (level == MODULE_INITIALIZATION_LEVEL_SERVERS) {
 		GodotLLVMMetadata::clear();
 		GodotLLVM::save_profile();
+		GodotLLVM::clear_call_caches();
 		GodotLLVM::resolved.clear();
 		GodotLLVM::builtin_methods.clear();
 		GodotLLVM::autoload_indices.clear();
 		GodotLLVM::names.clear();
-		GodotLLVM::array_ops.clear();
+		GodotLLVM::method_ops.clear();
 		GodotLLVM::canvas_properties.clear();
 	}
 #endif

@@ -30,6 +30,7 @@
 - [Type inference](inference.md)
 - [Numeric operations](math.md)
 - [Calls and collections](runtime.md)
+- [Dynamic dispatch](dynamic-dispatch.md)
 - [Frames and the ABI](frames.md)
 
 # Reference

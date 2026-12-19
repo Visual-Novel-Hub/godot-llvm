@@ -51,6 +51,12 @@ def binary(kind):
     return ENGINE / f"bin/godot.{SYSTEM}.{kind}.{ARCH}"
 
 
+def check_swiss():
+    test = DEST / "swiss"
+    execute("build-swiss", ["c++", "-std=c++17", "-O2", ROOT / "tests/swiss.cpp", "-o", test])
+    execute("swiss", [test])
+
+
 def export(name, preset, debug=False):
     mode = "--export-pack-debug" if debug else "--export-pack"
     log = execute("export-" + name, [binary("editor"), "--headless", "--path", PROJECT, mode, preset, DEST / f"{name}.pck"])
@@ -235,6 +241,7 @@ def check(profile):
     require(calls.count("mul_add") == 344 and calls.count("probe") == 1 and calls.count("guarded") == 3, native[-1000:])
     require(calls.count("transform_tree") == 8 and calls.count("transform_leaf") == 2 and calls.count("unwrap") == 6, native[-1000:])
     expected = {
+        "check_dispatch_calls", "record_delivery", "dispatch_aZ",
         "inferred_card_value", "inferred_cards", "score", "@adjusted_score_getter",
         "inferred_square", "inferred_motion", "inferred_samples", "inferred_pairs", "inferred_partial", "inferred_loop", "inferred_containers",
         "shape_sum", "shape_array", "build_transform", "apply_transform", "shift_point", "shift_snapshot", "accumulate_shared", "update_children", "update_parent",
@@ -264,12 +271,14 @@ def check(profile):
         expected.update(("bump", "scale_leaf", "local_leaf", "linked_math"))
     require("godot-llvm unbound" not in native and calls.count("truncate_number") == 7, native[:1200])
     require(set(calls) == expected, f"unexpected native coverage: {set(calls) ^ expected}")
+    require(calls.count("record_delivery") == 4, "signal or deferred call lost or replayed")
     require(calls.count("@adjusted_score_getter") == calls.count("score") == 6, "replayed property or method")
     # Both Parent and Child initialize each instance and its @onready fields.
     # HookedCard also initializes one instance. Child and features.gd each have one class-level initializer.
     initializer_counts = {
         # Two runs each create an InferredCard and a BonusCard with a base initializer.
-        "@implicit_new": 17 + 2 * 3, "@implicit_ready": 4, "@static_initializer": 2,
+        # Changing a live receiver from Other to OverrideLeaf and back runs 1 + 2 + 1.
+        "@implicit_new": 17 + 2 * 3 + 4, "@implicit_ready": 4, "@static_initializer": 2,
         "_static_init": 1, "_init": 2, "_ready": 3, "record_step": 10, "run_initializers": 1,
     }
     for method, count in initializer_counts.items():
@@ -594,6 +603,7 @@ def main():
             "The example presets target Apple Silicon or Linux x86_64")
     prepare()
     (DEST / "home").mkdir(parents=True, exist_ok=True)
+    check_swiss()
     subprocess.run(["cargo", "test", "--offline", "--locked"], cwd=ROOT, check=True)
     build(*FLAGS, "target=editor")
     for profile in ("debug", "release"):

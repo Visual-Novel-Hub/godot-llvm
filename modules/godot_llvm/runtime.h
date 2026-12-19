@@ -59,8 +59,12 @@ Table linked_scripts();
 extern LocalVector<StringName> names;
 // Allocated once. Worker threads may resolve the same autoload concurrently.
 extern LocalVector<SafeNumeric<uint32_t>> autoload_indices;
-enum class ArrayOp : uint8_t { OTHER, SIZE, EMPTY, MIN, MAX, APPEND, APPEND_ARRAY, ENCODE16, DUPLICATE };
-extern LocalVector<ArrayOp> array_ops;
+enum class MethodOp : uint8_t {
+	OTHER, SIZE, EMPTY, MIN, MAX, APPEND, APPEND_ARRAY, ENCODE16, DUPLICATE,
+	FIND, KEYS, GET, MERGE, STRIP_EDGES, BEGINS_WITH, TRIM_PREFIX, PATH_JOIN, REPLACE,
+	CALL, CALL_DEFERRED, EMIT, IS_CONNECTED,
+};
+extern LocalVector<MethodOp> method_ops;
 extern LocalVector<bool> canvas_properties;
 
 struct Resolved {
@@ -105,6 +109,7 @@ struct Receiver {
 
 void trace(GDScriptFunction *fn, uint64_t count = 1);
 void save_profile();
+void clear_call_caches();
 
 using FrameBody = int32_t (*)(void *, uint32_t, void *, void *, int *);
 extern bool inline_slots;

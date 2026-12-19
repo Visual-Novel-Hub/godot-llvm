@@ -4,12 +4,14 @@
 
 #include "core/debugger/engine_debugger.h"
 #include "core/object/class_db.h"
-#include "core/os/os.h"
 #include "core/io/file_access.h"
 #include "core/io/image.h"
 #include "core/io/marshalls.h"
 #include "core/input/input.h"
+#include "core/object/message_queue.h"
 #include "core/os/mutex.h"
+#include "core/os/os.h"
+#include "core/string/regex.h"
 #include "core/variant/container_type_validate.h"
 #include "core/variant/variant_internal.h"
 #include "core/variant/variant_parser.h"
@@ -57,6 +59,20 @@ static Variant &invalid_slot(Frame *f) {
 	return f->result;
 }
 
+static _NO_INLINE_ Variant &indirect_slot(Frame *f, Id mode, int i) {
+	switch (mode) {
+		case 1: return f->stack[GDScriptFunction::ADDR_STACK_CLASS];
+		case 2: {
+			const uint64_t epoch = GDScriptFunction::aot_member_epoch.get();
+			if (i < f->member_count && (likely(f->member_epoch == epoch) || refresh_members(f, epoch))) {
+				return f->members[i];
+			}
+		} break;
+		case 7: return f->stack[GDScriptFunction::ADDR_STACK_NIL];
+	}
+	return invalid_slot(f);
+}
+
 // The high nibble is GDScriptCodeGenerator::AddressMode. Temporary offsets
 // become final only when the bytecode generator has seen every block.
 static _FORCE_INLINE_ Variant &slot(Frame *f, Id address) {
@@ -66,24 +82,14 @@ static _FORCE_INLINE_ Variant &slot(Frame *f, Id address) {
 		const int pos = i + (mode == 6 ? f->function->aot_temp_base() : 0);
 		return likely(pos < f->function->get_max_stack_size()) ? f->stack[pos] : invalid_slot(f);
 	}
-	switch (mode) {
-		case 0: return f->stack[GDScriptFunction::ADDR_STACK_SELF];
-		case 1: return f->stack[GDScriptFunction::ADDR_STACK_CLASS];
-		case 2: {
-			const uint64_t epoch = GDScriptFunction::aot_member_epoch.get();
-			if (i < f->member_count && (likely(f->member_epoch == epoch) || refresh_members(f, epoch))) {
-				return f->members[i];
-			}
-		} break;
-		case 3: {
-			Variant *value = f->function->aot_constant(i);
-			if (value) {
-				return *value;
-			}
-		} break;
-		case 7: return f->stack[GDScriptFunction::ADDR_STACK_NIL];
+	if (mode == 3) {
+		Variant *value = f->function->aot_constant(i);
+		return likely(value) ? *value : invalid_slot(f);
 	}
-	return invalid_slot(f);
+	if (!mode) {
+		return f->stack[GDScriptFunction::ADDR_STACK_SELF];
+	}
+	return indirect_slot(f, mode, i);
 }
 
 // Only instrumented objects call these counters. Protect training runs
@@ -256,7 +262,7 @@ extern "C" int32_t godot_llvm_rt_result(Frame *f, Id src, Id conversion) {
 		f->result = Variant();
 		return 0;
 	}
-	if (!expected.is_type(value, false) && expected.has_type()) {
+	if (expected.has_type() && !expected.is_type(value, false)) {
 		if (!expected.is_type(value, true)) {
 			return fail(f, "Invalid type returned from native function.");
 		}
@@ -1522,10 +1528,17 @@ static bool matches_object(Frame *f, const Variant &v, Id script, Id native) {
 	if (!script) {
 		return obj->is_class(names[native]);
 	}
-	GDScriptDataType type;
-	type.kind = GDScriptDataType::SCRIPT;
-	type.script_type = Object::cast_to<Script>(slot(f, script).get_validated_object());
-	return type.script_type && type.is_type(v);
+	// Follow GDScriptDataType::is_type's SCRIPT check on the already validated object.
+	Script *expected = Object::cast_to<Script>(slot(f, script).get_validated_object());
+	ScriptInstance *instance = obj->get_script_instance();
+	if (expected && instance) {
+		for (Script *base = instance->get_script(); base; base = base->get_base_script().ptr()) {
+			if (base == expected) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 extern "C" int32_t godot_llvm_rt_test(Frame *f, Id dst, Id src, Id type, Id script, Id native) {
@@ -1788,7 +1801,7 @@ struct Arguments {
 		}
 		VariantInternal::initialize(&result, site.result);
 		site.method(receiver, values, count, &result);
-		store(f, dst, result);
+		store_owned(f, dst, std::move(result));
 		return true;
 	}
 
@@ -1796,8 +1809,8 @@ struct Arguments {
 		return call_failure(f, method, error);
 	}
 
-	int32_t finish(Frame *f, Id dst, const StringName &method) const {
-		return error.error == Callable::CallError::CALL_OK ? store(f, dst, result) : failure(f, method);
+	int32_t finish(Frame *f, Id dst, const StringName &method) {
+		return error.error == Callable::CallError::CALL_OK ? store_owned(f, dst, std::move(result)) : failure(f, method);
 	}
 };
 
@@ -1839,7 +1852,7 @@ extern "C" int32_t godot_llvm_rt_construct(Frame *f, Id dst, Id type, const Id *
 	if (a.error.error != Callable::CallError::CALL_OK) {
 		return a.failure(f, Variant::get_type_name(Variant::Type(type)));
 	}
-	return store(f, dst, a.result);
+	return store_owned(f, dst, std::move(a.result));
 }
 // A subclass can override a method even when its declared receiver is
 // statically typed. Traced calls retain the normal adapter and its events.
@@ -1894,23 +1907,32 @@ static bool append_literal(Vector<T> &dst, const Array &src) {
 	return true;
 }
 
-extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, const Id *args, Id n) {
-	Variant &target = slot(f, base);
-	const Resolved *r = site_for(method);
-	// Script calls still dispatch through Godot, including overrides and
-	// tracing. Skip builtin method selection for object receivers.
-	if (target.get_type() == Variant::OBJECT) {
-		Arguments a(f, args, n);
-		target.callp(names[method], a.values, n, a.result, a.error);
-		return a.error.error == Callable::CallError::CALL_OK ? store_owned(f, dst, std::move(a.result)) : a.failure(f, names[method]);
-	}
-	if (packed(target)) {
-		const ArrayOp op = array_ops[method];
-		if (!n && (op == ArrayOp::SIZE || op == ArrayOp::EMPTY)) {
-			const int64_t size = with_packed(target, [](const auto &array) { return array.size(); });
-			return op == ArrayOp::SIZE ? store_inline(f, dst, size) : store_inline(f, dst, size == 0);
+static int64_t array_find(const Array &array, const Variant &needle) {
+	// A live RefCounted can only compare equal to the same instance. Its
+	// full ID includes the generation, so stale entries cannot match.
+	if (!array.is_typed() && needle.is_ref_counted() && needle.get_validated_object()) {
+		const ObjectID id = VariantInternal::get_object_id(&needle);
+		int index = 0;
+		for (const Variant &item : array) {
+			if (item.get_type() == Variant::OBJECT && VariantInternal::get_object_id(&item) == id) {
+				return index;
+			}
+			index++;
 		}
-		if (n == 2 && op == ArrayOp::ENCODE16 && target.get_type() == Variant::PACKED_BYTE_ARRAY) {
+		return -1;
+	}
+	return array.find(needle);
+}
+
+// Keep the large packed-array and math dispatch off the small-call path.
+static _NO_INLINE_ int32_t call_builtin(Frame *f, Id dst, Variant &target, Id method, const Resolved *r, const Id *args, Id n) {
+	if (packed(target)) {
+		const MethodOp op = method_ops[method];
+		if (!n && (op == MethodOp::SIZE || op == MethodOp::EMPTY)) {
+			const int64_t size = with_packed(target, [](const auto &array) { return array.size(); });
+			return op == MethodOp::SIZE ? store_inline(f, dst, size) : store_inline(f, dst, size == 0);
+		}
+		if (n == 2 && op == MethodOp::ENCODE16 && target.get_type() == Variant::PACKED_BYTE_ARRAY) {
 			const Variant &offset = slot(f, args[0]), &value = slot(f, args[1]);
 			if (offset.get_type() == Variant::INT && value.get_type() == Variant::INT) {
 				PackedByteArray &bytes = *VariantInternal::get_byte_array(&target);
@@ -1921,7 +1943,7 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 				}
 			}
 		}
-		if (n == 1 && op == ArrayOp::APPEND_ARRAY) {
+		if (n == 1 && op == MethodOp::APPEND_ARRAY) {
 			const Variant &src = slot(f, args[0]);
 			if (src.get_type() == Variant::ARRAY && with_packed(target, [&](auto &array) {
 				return append_literal(array, *VariantInternal::get_array(&src));
@@ -1929,7 +1951,7 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 				return store(f, dst, Variant());
 			}
 		}
-		if (n == 1 && op == ArrayOp::APPEND) {
+		if (n == 1 && op == MethodOp::APPEND) {
 			const Variant &item = slot(f, args[0]);
 			bool result = false;
 			const bool matched = with_packed(target, [&](auto &array) {
@@ -1962,24 +1984,26 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 	}
 	if (target.get_type() == Variant::ARRAY) {
 		Array &array = *VariantInternal::get_array(&target);
-		const ArrayOp op = array_ops[method];
+		const MethodOp op = method_ops[method];
 		if (n == 0) {
 			switch (op) {
-				case ArrayOp::SIZE: return store_inline(f, dst, int64_t(array.size()));
-				case ArrayOp::EMPTY: return store_inline(f, dst, array.is_empty());
-				case ArrayOp::DUPLICATE: return store(f, dst, array.duplicate());
-				case ArrayOp::MIN:
-				case ArrayOp::MAX:
+				case MethodOp::SIZE: return store_inline(f, dst, int64_t(array.size()));
+				case MethodOp::EMPTY: return store_inline(f, dst, array.is_empty());
+				case MethodOp::DUPLICATE: return store(f, dst, array.duplicate());
+				case MethodOp::MIN:
+				case MethodOp::MAX:
 					if (array.get_typed_builtin() == Variant::FLOAT) {
-						return extrema<double>(f, dst, array, op == ArrayOp::MAX);
+						return extrema<double>(f, dst, array, op == MethodOp::MAX);
 					}
 					if (array.get_typed_builtin() == Variant::INT) {
-						return extrema<int64_t>(f, dst, array, op == ArrayOp::MAX);
+						return extrema<int64_t>(f, dst, array, op == MethodOp::MAX);
 					}
 					break;
 				default: break;
 			}
-		} else if (op == ArrayOp::APPEND && n == 1 && !array.is_read_only()) {
+		} else if (op == MethodOp::FIND && n == 1) {
+			return store_inline(f, dst, array_find(array, slot(f, args[0])));
+		} else if (op == MethodOp::APPEND && n == 1 && !array.is_read_only()) {
 			const Variant &item = slot(f, args[0]);
 			// push_back performs the native class and script checks for Object elements.
 			if (!array.is_typed() || array.get_typed_builtin() == item.get_type()) {
@@ -1998,6 +2022,102 @@ extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, cons
 	const StringName &name = names[method];
 	target.callp(name, a.values, n, a.result, a.error);
 	return a.finish(f, dst, name);
+}
+
+// Compute the string before writing the destination, which may alias an operand.
+static int32_t store_string(Frame *f, Id dst, String value) {
+	if (dst >> 28 != 7) {
+		Variant &out = slot(f, dst);
+		if (out.get_type() != Variant::STRING) {
+			VariantInternal::initialize(&out, Variant::STRING);
+		}
+		*VariantInternal::get_string(&out) = std::move(value);
+	}
+	return f->error.is_empty() ? 0 : -1;
+}
+
+extern "C" int32_t godot_llvm_rt_call(Frame *f, Id dst, Id base, Id method, const Id *args, Id n) {
+	Variant &target = slot(f, base);
+	const Resolved *r = site_for(method);
+	const MethodOp op = method_ops[method];
+	// Longer calls keep the general argument buffer and Godot's vararg binding.
+	if (n <= 2 && (target.get_type() == Variant::OBJECT || target.get_type() == Variant::CALLABLE || target.get_type() == Variant::SIGNAL)) {
+		const Variant *values[2];
+		if (n > 0) {
+			values[0] = &slot(f, args[0]);
+		}
+		if (n > 1) {
+			values[1] = &slot(f, args[1]);
+		}
+		Callable::CallError error;
+#ifndef DEBUG_ENABLED
+		// Leave debug lifetime checks to Variant::callp. Release can pass the
+		// receiver directly to Object's virtual call, including overrides.
+		if (target.get_type() == Variant::OBJECT) {
+			if (Object *obj = *VariantInternal::get_object(&target)) {
+				Variant result = obj->callp(names[method], values, n, error);
+				return error.error == Callable::CallError::CALL_OK ? store_owned(f, dst, std::move(result)) : call_failure(f, names[method], error);
+			}
+		}
+#endif
+		Variant result;
+		if (target.get_type() == Variant::CALLABLE && op == MethodOp::CALL) {
+			VariantInternal::get_callable(&target)->callp(values, n, result, error);
+		} else if (target.get_type() == Variant::CALLABLE && op == MethodOp::CALL_DEFERRED) {
+			VariantInternal::get_callable(&target)->call_deferredp(values, n);
+		} else if (target.get_type() == Variant::SIGNAL && op == MethodOp::EMIT) {
+			VariantInternal::get_signal(&target)->emit(values, n);
+		} else if (target.get_type() == Variant::SIGNAL && op == MethodOp::IS_CONNECTED && n == 1 && values[0]->get_type() == Variant::CALLABLE) {
+			return store_inline(f, dst, VariantInternal::get_signal(&target)->is_connected(*VariantInternal::get_callable(values[0])));
+		} else {
+			// Object receivers keep Godot's normal script dispatch, including overrides.
+			target.callp(names[method], values, n, result, error);
+		}
+		return error.error == Callable::CallError::CALL_OK ? store_owned(f, dst, std::move(result)) : call_failure(f, names[method], error);
+	}
+	if (target.get_type() == Variant::STRING) {
+		const String &text = *VariantInternal::get_string(&target);
+		if (!n) {
+			if (op == MethodOp::STRIP_EDGES) {
+				return store_string(f, dst, text.strip_edges());
+			}
+			if (op == MethodOp::EMPTY) {
+				return store_inline(f, dst, text.is_empty());
+			}
+		} else if (n == 1) {
+			const Variant &arg = slot(f, args[0]);
+			if (arg.get_type() == Variant::STRING) {
+				const String &value = *VariantInternal::get_string(&arg);
+				switch (op) {
+					case MethodOp::BEGINS_WITH: return store_inline(f, dst, text.begins_with(value));
+					case MethodOp::TRIM_PREFIX: return store_string(f, dst, text.trim_prefix(value));
+					case MethodOp::PATH_JOIN: return store_string(f, dst, text.path_join(value));
+					default: break;
+				}
+			}
+		} else if (op == MethodOp::REPLACE && n == 2) {
+			const Variant &from = slot(f, args[0]), &to = slot(f, args[1]);
+			if (from.get_type() == Variant::STRING && to.get_type() == Variant::STRING) {
+				return store_string(f, dst, text.replace(*VariantInternal::get_string(&from), *VariantInternal::get_string(&to)));
+			}
+		}
+	} else if (target.get_type() == Variant::DICTIONARY) {
+		Dictionary &map = *VariantInternal::get_dictionary(&target);
+		if (!n && op == MethodOp::KEYS) {
+			return store_owned(f, dst, map.keys());
+		}
+		if (n == 2 && op == MethodOp::GET) {
+			return store_owned(f, dst, map.get(slot(f, args[0]), slot(f, args[1])));
+		}
+		if (n == 1 && op == MethodOp::MERGE && !map.is_read_only()) {
+			const Variant &other = slot(f, args[0]);
+			if (other.get_type() == Variant::DICTIONARY) {
+				map.merge(*VariantInternal::get_dictionary(&other));
+				return store(f, dst, Variant());
+			}
+		}
+	}
+	return call_builtin(f, dst, target, method, r, args, n);
 }
 
 // A recursive edge yields to run_recursive after publishing all LLVM locals.
@@ -2263,6 +2383,48 @@ extern "C" int32_t godot_llvm_rt_theme_font(Frame *f, Id dst, Id base, Id key, I
 				: store_owned(f, dst, control->get_theme_font(names[key]));
 }
 
+// Cache only the conversion, never a Node. Always resolve against the current
+// tree. Return by value so callbacks can replace a cache entry during lookup.
+struct PathEntry {
+	String text;
+	NodePath path;
+};
+static std::array<PathEntry, 64> node_paths;
+
+// Only immutable script literals on the main thread use the cache. PCRE2
+// programs are copied, so clear() and compile() affect only their receiver.
+static RegEx::CompiledPattern *patterns = nullptr;
+static constexpr uint32_t PATTERN_COUNT = 32;
+
+static Error compile_pattern(RegEx &regex, Id address, const String &pattern) {
+	if (address >> 28 != 3 || pattern.length() > 1024 || !Thread::is_main_thread()) {
+		return regex.compile(pattern);
+	}
+	if (!patterns) {
+		patterns = memnew_arr(RegEx::CompiledPattern, PATTERN_COUNT);
+	}
+	return regex.compile_cached(pattern, patterns[pattern.hash() % PATTERN_COUNT]);
+}
+
+void clear_call_caches() {
+	if (patterns) {
+		memdelete_arr(patterns);
+		patterns = nullptr;
+	}
+	node_paths = {};
+}
+
+static NodePath node_path(const String &text) {
+	if (!Thread::is_main_thread() || text.length() > 128 || text.contains_char(':')) {
+		return NodePath(text);
+	}
+	PathEntry &entry = node_paths[text.hash() % node_paths.size()];
+	if (entry.text != text) {
+		entry = { text, NodePath(text) };
+	}
+	return entry.path;
+}
+
 extern "C" int32_t godot_llvm_rt_bound(Frame *f, Id dst, Id base, Id cls, Id method, Id kind, const Id *args, Id n) {
 	const Variant &target = slot(f, base);
 	if (!n && names[method] == SNAME("get_instance_id") && names[cls] == Object::get_class_static() && target.get_type() == Variant::OBJECT) {
@@ -2275,6 +2437,52 @@ extern "C" int32_t godot_llvm_rt_bound(Frame *f, Id dst, Id base, Id cls, Id met
 		return store_inline(f, dst, int64_t(id));
 	}
 	Object *receiver = target.get_validated_object();
+	if (n == 1) {
+		const Variant &arg = slot(f, args[0]);
+		if (names[cls] == Node::get_class_static() && arg.get_type() == Variant::STRING &&
+				(names[method] == SNAME("get_node") || names[method] == SNAME("has_node") || names[method] == SNAME("get_node_or_null"))) {
+			if (Node *node = Object::cast_to<Node>(receiver)) {
+				const NodePath path = node_path(*VariantInternal::get_string(&arg));
+				if (names[method] == SNAME("has_node")) {
+					return store_inline(f, dst, node->has_node(path));
+				}
+				return store_owned(f, dst, names[method] == SNAME("get_node") ? node->get_node(path) : node->get_node_or_null(path));
+			}
+		}
+		if (names[cls] == RegEx::get_class_static() && arg.get_type() == Variant::STRING) {
+			if (RegEx *regex = Object::cast_to<RegEx>(receiver)) {
+				const String &text = *VariantInternal::get_string(&arg);
+				if (names[method] == SNAME("compile")) {
+					return store_inline(f, dst, int64_t(compile_pattern(*regex, args[0], text)));
+				}
+				if (names[method] == SNAME("search_all")) {
+					return store_owned(f, dst, regex->search_all(text));
+				}
+				if (names[method] == SNAME("search")) {
+					return store_owned(f, dst, regex->search(text));
+				}
+			}
+		}
+		if (names[cls] == RegExMatch::get_class_static() && names[method] == SNAME("get_string")) {
+			if (RegExMatch *match = Object::cast_to<RegExMatch>(receiver)) {
+				return store_string(f, dst, match->get_string(arg));
+			}
+		}
+	}
+	if (n && receiver && names[cls] == Object::get_class_static() &&
+			(method_ops[method] == MethodOp::CALL_DEFERRED || names[method] == SNAME("emit_signal"))) {
+		const Variant &arg = slot(f, args[0]);
+		if (arg.is_string()) {
+			const StringName name = arg;
+			Arguments rest(f, args + 1, n - 1);
+			if (method_ops[method] == MethodOp::CALL_DEFERRED) {
+				// Match Object::_call_deferred_bind, including reporting errors at delivery.
+				MessageQueue::get_singleton()->push_callp(receiver->get_instance_id(), name, rest.values, n - 1, true);
+				return store(f, dst, Variant());
+			}
+			return store_inline(f, dst, int64_t(receiver->emit_signalp(name, n == 1 ? nullptr : rest.values, n - 1)));
+		}
+	}
 	const BoundCall call = BoundCall(kind);
 	switch (call) {
 		case BoundCall::STRING_SIZE: {
@@ -2435,9 +2643,18 @@ extern "C" int32_t godot_llvm_rt_bound(Frame *f, Id dst, Id base, Id cls, Id met
 	if (a.error.error != Callable::CallError::CALL_OK) {
 		return a.failure(f, String(names[cls]) + "|" + String(names[method]));
 	}
-	return store(f, dst, a.result);
+	return store_owned(f, dst, std::move(a.result));
 }
 extern "C" int32_t godot_llvm_rt_native_static(Frame *f, Id dst, Id cls, Id method, Id validated, const Id *args, Id n) {
+	if (n == 1 && names[cls] == RegEx::get_class_static() && names[method] == SNAME("create_from_string")) {
+		const Variant &pattern = slot(f, args[0]);
+		if (pattern.get_type() == Variant::STRING) {
+			Ref<RegEx> regex;
+			regex.instantiate();
+			compile_pattern(*regex.ptr(), args[0], *VariantInternal::get_string(&pattern));
+			return store_owned(f, dst, regex);
+		}
+	}
 	const MethodBind *bind = cached_method(cls, method);
 	if (!bind || !bind->is_static()) {
 		return fail(f, "Missing static method " + String(names[cls]) + "|" + String(names[method]));
@@ -2461,7 +2678,7 @@ extern "C" int32_t godot_llvm_rt_utility(Frame *f, Id dst, Id method, const Id *
 	if (r && r->utility && a.exact(*r, n)) {
 		VariantInternal::initialize(&a.result, r->result);
 		r->utility(&a.result, a.values, n);
-		return store(f, dst, a.result);
+		return store_owned(f, dst, std::move(a.result));
 	}
 	const StringName &name = names[method];
 	Variant::call_utility_function(name, &a.result, a.values, n, a.error);

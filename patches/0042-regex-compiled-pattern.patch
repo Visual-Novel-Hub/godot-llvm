@@ -1,0 +1,62 @@
+--- a/core/string/regex.h
++++ b/core/string/regex.h
+@@ -89,6 +89,21 @@
+ #endif
+ 
+ public:
++	// One successful compilation, owned by the linked script runtime.
++	// Keep the cached program separate from mutable RegEx instances.
++	class CompiledPattern {
++		friend class RegEx;
++		String pattern;
++		void *code = nullptr;
++
++	public:
++		CompiledPattern() = default;
++		CompiledPattern(const CompiledPattern &) = delete;
++		CompiledPattern &operator=(const CompiledPattern &) = delete;
++		~CompiledPattern();
++	};
++
++	Error compile_cached(const String &p_pattern, CompiledPattern &r_cache);
+ 	static Ref<RegEx> create_from_string(const String &p_pattern, bool p_show_error = true);
+ 
+ 	void clear();
+--- a/core/string/regex.cpp
++++ b/core/string/regex.cpp
+@@ -183,6 +183,35 @@
+ 	}
+ }
+ 
++RegEx::CompiledPattern::~CompiledPattern() {
++	pcre2_code_free_32((pcre2_code_32 *)code);
++}
++
++Error RegEx::compile_cached(const String &p_pattern, CompiledPattern &r_cache) {
++	if (r_cache.code && r_cache.pattern == p_pattern) {
++		if (pcre2_code_32 *copy = pcre2_code_copy_32((const pcre2_code_32 *)r_cache.code)) {
++			clear();
++			pattern = p_pattern;
++			code = copy;
++			return OK;
++		}
++	}
++	const Error err = compile(p_pattern);
++	if (err == OK) {
++		// A short pattern can expand to a much larger compiled program.
++		PCRE2_SIZE size = 0;
++		_pattern_info(PCRE2_INFO_SIZE, &size);
++		if (size <= 64 * 1024) {
++			if (pcre2_code_32 *copy = pcre2_code_copy_32((const pcre2_code_32 *)code)) {
++				pcre2_code_free_32((pcre2_code_32 *)r_cache.code);
++				r_cache.code = copy;
++				r_cache.pattern = pattern;
++			}
++		}
++	}
++	return err;
++}
++
+ Error RegEx::compile(const String &p_pattern, bool p_show_error) {
+ 	pattern = p_pattern;
+ 	clear();

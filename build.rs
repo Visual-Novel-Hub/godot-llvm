@@ -4,6 +4,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/frame.cpp");
+    println!("cargo:rerun-if-changed=modules/godot_llvm/swiss.h");
     println!("cargo:rerun-if-env-changed=LLVM_SYS_231_PREFIX");
     println!("cargo:rerun-if-env-changed=GODOT_LLVM_CLANG");
     let clang = env::var_os("GODOT_LLVM_CLANG")

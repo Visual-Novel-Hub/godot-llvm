@@ -55,6 +55,7 @@ public:
 	GDScriptFunction *function(GDScript *script, const Array &data);
 	void members(GDScript *script, const Array &fields, bool shared);
 	void declare(GDScript *script, const Array &data);
+	static void bind_dispatch(GDScript *script);
 	void populate(GDScript *script, const Array &data);
 
 public:
