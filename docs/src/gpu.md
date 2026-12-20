@@ -102,7 +102,8 @@ destination even when the editor uses a different graphics API.
 
 | Destination | SPIR-V | Validation environment | Next step |
 |---|---|---|---|
-| Desktop and mobile RenderingDevice | 1.6 | Vulkan 1.3 | Native driver backend, including Metal and Direct3D 12 |
+| Vulkan RenderingDevice | 1.6 by default, [configurable](#select-the-vulkan-target) from 1.3 | Vulkan 1.3 by default, or 1.1 or 1.2 | Native Vulkan driver |
+| Metal and Direct3D 12 RenderingDevice | 1.6 | Vulkan 1.3 | Native driver backend |
 | WebGPU | 1.3 | Vulkan 1.1 | WebGPU resource adaptation and Tint conversion to WGSL |
 | Compatibility baker | 1.6 or 1.3 for fragment sources containing `discard` | Vulkan 1.3 or 1.1 | SPIRV-Cross emits GLSL 330 for desktop or GLSL ES 300 for Android, iOS and WebGL 2 |
 
@@ -113,7 +114,7 @@ preserving literals such as GLSL instruction numbers.
 
 Imported `.glsl` resources carry separate PC, mobile and Web variants. Reimport
 the project and rebuild its export templates when changing compiler versions.
-Check Vulkan 1.3 and SPIR-V 1.6 support on native Vulkan devices.
+Check that native Vulkan devices support the [selected target](#select-the-vulkan-target).
 Using the Mobile renderer in a browser still selects the Web target.
 
 For RenderingDevice, normal mode can fall back to glslang if MLIR compilation fails. In an MLIR editor,
@@ -121,6 +122,40 @@ For RenderingDevice, normal mode can fall back to glslang if MLIR compilation fa
 over `GODOT_LLVM_SHADER_IR=off`, which selects glslang for comparison in normal mode.
 The [compiler reference](development.md#compile-shader-stages-with-mlir) covers the build,
 [optimization levels, profiles and dumps](development.md#shader-optimization).
+
+### Select the Vulkan target
+
+The Vulkan driver uses Vulkan 1.3 and SPIR-V 1.6 by default. For older devices, select an earlier
+Vulkan version in the project settings. The SPIR-V version defaults to `auto`, the highest version for that Vulkan version.
+
+```ini
+[godot_llvm]
+shader/vulkan_version="1.1"
+shader/spirv_version="auto"
+```
+
+| Vulkan | SPIR-V | SPIRV-Tools environment |
+|---|---|---|
+| `1.3` | `auto` (1.6), `1.3`, `1.4`, `1.5` or `1.6` | `vulkan1.3` |
+| `1.2` | `auto` (1.5), `1.3`, `1.4` or `1.5` | `vulkan1.2` |
+| `1.1` | `auto` (1.3) or `1.4` | `vulkan1.1` or `vulkan1.1spv1.4` |
+
+`GODOT_LLVM_VULKAN_VERSION` and `GODOT_LLVM_SPIRV_VERSION` replace the project settings for one process.
+The settings apply to the Vulkan driver, its shader cache, Vulkan exports and imported `.glsl` resources.
+Metal, Direct3D 12 and WebGPU keep their own targets.
+
+The editor bakes Vulkan exports with the value it reads and the exported game reads the same project setting.
+Feature tags such as `.android` do not apply. Set an environment variable for both the export and the game, or the game
+recompiles the shaders with glslang. Restart the editor after changing a value. The shader cache and imported `.glsl`
+resources follow the new target.
+
+At startup the driver requires the selected Vulkan version. SPIR-V 1.4 on a Vulkan 1.1 device also needs `VK_KHR_spirv_1_4`.
+An invalid value or combination stops the Vulkan driver with an error.
+
+Below SPIR-V 1.6, MLIR lowers `discard` to `OpKill` and specialized workgroup sizes to the `WorkgroupSize` built-in,
+as glslang does. Stages with integer dot products, `demote` or `terminateInvocation` fall back to glslang in normal
+mode and fail in strict mode. Below SPIR-V 1.5, the module declares `SPV_EXT_descriptor_indexing` and `SPV_KHR_8bit_storage`
+when it uses them.
 
 ### Bake Compatibility shaders
 

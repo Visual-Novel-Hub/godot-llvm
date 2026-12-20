@@ -531,7 +531,8 @@ struct Lowering {
 			var->setAttr("non_readable", b.getUnitAttr());
 		}
 		globals[id] = var;
-		if (stage.version == EShTargetSpv_1_6 || storage == SC::Input || storage == SC::Output) {
+		// SPIR-V 1.4 lists every global the entry point uses.
+		if (stage.version >= EShTargetSpv_1_4 || storage == SC::Input || storage == SC::Output) {
 			interface.push_back(mlir::FlatSymbolRefAttr::get(var));
 		}
 		return var;
@@ -1788,7 +1789,7 @@ Value Lowering::eval(Value v) {
 	if (op->getNumRegions() || code == EOpNull) {
 		return {};
 	}
-	if (code == EOpIsHelperInvocation && stage.version == EShTargetSpv_1_6) {
+	if (code == EOpIsHelperInvocation && stage.version >= EShTargetSpv_1_6) {
 		capability(Cap::DemoteToHelperInvocation);
 		return extension("spirv.IsHelperInvocation", result, {});
 	}
@@ -1921,7 +1922,7 @@ Value Lowering::eval(Value v) {
 		return sp::BitcastOp::create(b, loc, result, x);
 	}
 	if ((code == EOpDot && component(x.getType()).isIntOrIndex()) || code == EOpDotAccSatEXT || code == EOpDotPackedEXT || code == EOpDotPackedAccSatEXT) {
-		if (stage.version != EShTargetSpv_1_6) {
+		if (stage.version < EShTargetSpv_1_6) {
 			return {};
 		}
 		capability(Cap::DotProduct);
@@ -2545,13 +2546,14 @@ bool Lowering::statement(Value v) {
 			return true;
 		}
 		if (branch->getFlowOp() == EOpTerminateInvocation) {
-			return stage.version == EShTargetSpv_1_6 && exitRegion("terminate");
+			return stage.version >= EShTargetSpv_1_6 && exitRegion("terminate");
 		}
-		if (branch->getFlowOp() == EOpKill && stage.version == EShTargetSpv_1_3) {
+		// Like glslang, demote discarded fragments only from SPIR-V 1.6.
+		if (branch->getFlowOp() == EOpKill && stage.version < EShTargetSpv_1_6) {
 			return exitRegion("kill");
 		}
 		if (branch->getFlowOp() == EOpKill || branch->getFlowOp() == EOpDemote) {
-			if (stage.version != EShTargetSpv_1_6) {
+			if (stage.version < EShTargetSpv_1_6) {
 				return false;
 			}
 			capability(Cap::DemoteToHelperInvocation);
@@ -2761,7 +2763,8 @@ bool Lowering::run(Value root, std::vector<uint32_t> &words, bool capture) {
 			}
 			workgroupSize = sp::SpecConstantCompositeOp::create(b, loc, VectorType::get({ 3 }, b.getI32Type()),
 					"gl_WorkGroupSize", b.getArrayAttr(dimensions));
-			if (stage.version == EShTargetSpv_1_3) {
+			// Vulkan accepts LocalSizeId only with maintenance4 (core in 1.3).
+			if (stage.version < EShTargetSpv_1_6) {
 				workgroupSize->setAttr("built_in", b.getStringAttr("WorkgroupSize"));
 				extended = true;
 			}
@@ -2823,7 +2826,7 @@ bool Lowering::run(Value root, std::vector<uint32_t> &words, bool capture) {
 	fn = declarations.lookup(entry);
 	b.setInsertionPointToEnd(mod->getBody());
 	sp::EntryPointOp::create(b, loc, model, fn, interface);
-	if (!dimensions.empty() && stage.version == EShTargetSpv_1_6) {
+	if (!dimensions.empty() && stage.version >= EShTargetSpv_1_6) {
 		sp::ExecutionModeIdOp::create(b, loc, fn, sp::ExecutionMode::LocalSizeId, dimensions);
 	} else if (stageKind == EShLangCompute) {
 		llvm::SmallVector<int32_t> sizes;
@@ -2845,10 +2848,18 @@ bool Lowering::run(Value root, std::vector<uint32_t> &words, bool capture) {
 	for (auto constant : llvm::make_early_inc_range(mod->getBody()->getOps<sp::SpecConstantOp>())) {
 		constant->moveBefore(mod->getBody(), mod->getBody()->begin());
 	}
-	auto version = stage.version == EShTargetSpv_1_6 ? sp::Version::V_1_6 : sp::Version::V_1_3;
+	// optimize.cpp only accepts SPIR-V 1.3 through 1.6.
+	auto version = sp::Version((stage.version >> 8) & 0xff);
 	llvm::SmallVector<sp::Extension> extensions;
-	if (version == sp::Version::V_1_3 && llvm::is_contained(caps, Cap::ShaderNonUniform)) {
-		extensions.push_back(sp::Extension::SPV_EXT_descriptor_indexing);
+	// SPIR-V 1.5 made descriptor indexing and 8-bit storage core. Every
+	// non-uniform array indexing capability comes with ShaderNonUniform.
+	if (stage.version < EShTargetSpv_1_5) {
+		if (llvm::is_contained(caps, Cap::ShaderNonUniform)) {
+			extensions.push_back(sp::Extension::SPV_EXT_descriptor_indexing);
+		}
+		if (llvm::is_contained(caps, Cap::StorageBuffer8BitAccess) || llvm::is_contained(caps, Cap::UniformAndStorageBuffer8BitAccess)) {
+			extensions.push_back(sp::Extension::SPV_KHR_8bit_storage);
+		}
 	}
 	stage.has_float16 = llvm::is_contained(caps, Cap::Float16);
 	auto triple = sp::VerCapExtAttr::get(version, caps, extensions, b.getContext());

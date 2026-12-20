@@ -166,6 +166,76 @@ func _initialize():
 """
 
 
+# Below SPIR-V 1.6 a discard lowers to OpKill instead of a demote.
+DISCARD = """#[vertex]
+#version 450
+void main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }
+#[fragment]
+#version 450
+layout(location = 0) out vec4 color;
+layout(set = 0, binding = 0) uniform sampler2D discard_tex;
+void main() {
+    vec4 c = texture(discard_tex, gl_FragCoord.xy);
+    if (c.a < 0.5) discard;
+    color = c;
+}
+"""
+
+# GODOT_LLVM_VULKAN_VERSION and GODOT_LLVM_SPIRV_VERSION select the native
+# target. WebGPU keeps SPIR-V 1.3 with Vulkan 1.1.
+LEGACY_TARGETS = (("1.1", "auto", "vulkan1.1", 0x10300), ("1.1", "1.4", "vulkan1.1spv1.4", 0x10400),
+                  ("1.2", "auto", "vulkan1.2", 0x10500), ("1.2", "1.3", "vulkan1.2", 0x10300))
+
+
+def check_legacy_targets(editor):
+    for vulkan, spirv, environment, expected in LEGACY_TARGETS:
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            root = Path(directory)
+            (root / "project.godot").write_text("config_version=5\n[godot_llvm]\nexport/strict=true\n")
+            (root / "check.glsl").write_text(SHADER)
+            (root / "specialized.glsl").write_text(SPECIALIZED)
+            (root / "discard.glsl").write_text(DISCARD)
+            (root / "read.gd").write_text(READBACK)
+            env = dict(os.environ, GODOT_LLVM_SHADER_TRACE="1", GODOT_LLVM_SHADER_DUMP=directory,
+                       GODOT_LLVM_OPT_LEVEL="2", GODOT_LLVM_PROFILE_USE="", GODOT_LLVM_PROFILE_GENERATE="0",
+                       GODOT_LLVM_VULKAN_VERSION=vulkan, GODOT_LLVM_SPIRV_VERSION=spirv)
+            cmd = [editor, "--headless", "--path", root]
+            result = subprocess.run([*cmd, "--import"], env=env, text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, check=True, timeout=180)
+            label = f"Vulkan {vulkan} with SPIR-V {spirv}"
+            for kind in ("compute", "pixel"):
+                if f"{kind} direct {environment}" not in result.stdout:
+                    raise RuntimeError(f"No MLIR {kind} stage for {label}\n{result.stdout[-3000:]}")
+            if " rejected " in result.stdout or " fallback " in result.stdout:
+                raise RuntimeError(result.stdout[-3000:])
+            subprocess.run([*cmd, "--script", "read.gd"], env=env, check=True, timeout=30)
+            for target in ("pc", "mobile"):
+                if struct.unpack_from("<II", (root / f"{target}.spv").read_bytes()) != (0x07230203, expected):
+                    raise RuntimeError(f"Incorrect {target} SPIR-V version for {label}")
+            seen = set()
+            for path in root.glob("*.spirv.mlir"):
+                module = path.read_text()
+                binary = (root / (path.name.split(".")[0] + ".spv")).read_bytes()
+                version = struct.unpack_from("<I", binary, 4)[0]
+                if version != expected:
+                    continue
+                code = list(instructions(binary, version))
+                ops = [op for op, _ in code]
+                if "@spec_data" in module:
+                    # LocalSizeId needs maintenance4, so older targets
+                    # decorate the specialized size as WorkgroupSize.
+                    seen.add("spec")
+                    if 331 in ops or not any(op == 71 and args[1:] == (11, 25) for op, args in code):
+                        raise RuntimeError(f"Expected a WorkgroupSize built-in for {label}")
+                elif "@discard_tex" in module and "spirv.EntryPoint \"Fragment\"" in module:
+                    seen.add("discard")
+                    if 252 not in ops or 5380 in ops:
+                        raise RuntimeError(f"Expected OpKill without demotion for {label}")
+            if seen != {"spec", "discard"}:
+                raise RuntimeError(f"Missing SPIR-V {expected:#x} stages for {label}: {seen}")
+    print("Verified Vulkan 1.1 and 1.2 targets with SPIR-V 1.3, 1.4 and 1.5.")
+
+
 def check_tint_fixtures(cli, root):
     # ID 13 and the literal for GLSL.std.450 Sin have the same value.
     # A literal rewrite can still yield valid WGSL with a different function.
@@ -266,6 +336,7 @@ def check(editor, cli):
                 raise RuntimeError("The material graph must sample the texture exactly once")
             print("Tint preserved workgroup memory, synchronization, matrix math and one texture sample.")
         print("Verified native and Web SPIR-V targets in the imported resources.")
+    check_legacy_targets(editor)
 
 
 if __name__ == "__main__":

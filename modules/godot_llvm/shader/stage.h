@@ -17,6 +17,8 @@ struct Stage {
 	unsigned folded = 0;
 	unsigned shared = 0;
 	const char *backend = "none";
+	// Tint consumes the module, not a Vulkan driver.
+	bool webgpu = false;
 	std::string local_ir, ssa_ir, spirv_ir;
 	int level = 0;
 	bool scalar_layout = false;

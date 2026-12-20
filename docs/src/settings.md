@@ -10,6 +10,7 @@
 | Export preset | `godot_llvm/compatibility_shaders` | Bake [Compatibility GLSL](gpu.md#bake-compatibility-shaders) for matching targets. Enabled by default when the editor includes MLIR and OpenGL. |
 | Game launch | `GODOT_LLVM_GLES3_CAPTURE` | Write [Compatibility variants](gpu.md#capture-dynamic-variants) to an existing absolute directory outside the project. |
 | Editor export | `GODOT_LLVM_GLES3_PROFILE` | Include recorded shader pairs from an absolute capture directory. |
+| Editor and game launch | `GODOT_LLVM_VULKAN_VERSION`, `GODOT_LLVM_SPIRV_VERSION` | Replace the [Vulkan target](gpu.md#select-the-vulkan-target) settings for one process. |
 | Editor launch | `GODOT_LLVM_SHADER_TRACE=1`, `GODOT_LLVM_SHADER_DUMP` | Trace shader compilation and write [stage files](development.md#shader-optimization) to an existing directory. |
 | Web template build | `webgpu=yes`, `opengl3=yes` | Include WebGPU and WebGL 2. Both default to on for Web. |
 | Web export | `--webgpu-method mobile` or `--webgpu-method forward_plus` | Select a renderer for [one export](web.md#choose-the-webgpu-renderer-for-one-export). |
@@ -36,6 +37,8 @@ Keep the export command, generated directory and SCons target consistent.
 | `godot_llvm/export/full_bytecode` | `false` | Keeps every VM body for comparisons with native execution. |
 | `godot_llvm/export/strict` | `false` | Requires native functions and removes the GDScript interpreter from the template. |
 | `godot_llvm/export/generated_directory` | `res://.godot/godot-llvm` | The exporter stores link inputs here. |
+| `godot_llvm/shader/vulkan_version` | `1.3` | The Vulkan driver compiles shaders for Vulkan `1.1`, `1.2` or `1.3` and requires that version on the device. See [Select the Vulkan target](gpu.md#select-the-vulkan-target). |
+| `godot_llvm/shader/spirv_version` | `auto` | Selects SPIR-V `1.3` to `1.6` within the Vulkan version. `auto` uses 1.3, 1.5 or 1.6. |
 | `godot_llvm/ios_simulator` | `true` | The [iOS preset](ios.md) builds a separate ARM64 simulator library alongside the device library. |
 | `godot_llvm/<arch>/cpu` | `generic` | The preset selects an explicit LLVM CPU. Empty names and `native` cause errors. |
 | `godot_llvm/<arch>/features` | Empty | The preset provides LLVM target features. |

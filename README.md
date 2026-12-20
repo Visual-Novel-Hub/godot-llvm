@@ -28,7 +28,7 @@ Use a [source build](docs/src/build-from-source.md) for the WGSL baker or the ex
 
 Keep `.godot/exported` between exports to reuse unchanged Vulkan shader groups.
 For Forward+, the baker includes both FSR 1 precision groups so the device can select one at startup.
-The compiler targets SPIR-V 1.6 and Vulkan 1.3 for desktop and mobile. WebGPU uses SPIR-V 1.3 and Vulkan 1.1 with Tint for WGSL conversion.
+The compiler targets SPIR-V 1.6 and Vulkan 1.3 for desktop and mobile by default. Vulkan exports can [select](docs/src/gpu.md#select-the-vulkan-target) Vulkan 1.1 or 1.2 and SPIR-V 1.3 to 1.5 for older devices. WebGPU uses SPIR-V 1.3 and Vulkan 1.1 with Tint for WGSL conversion.
 The editor can bake these shaders on a Mac running Metal. Follow the [Android guide](docs/src/android.md#graphics-drivers) to package the cache and check it against the device log.
 
 ### Export a WebGPU game

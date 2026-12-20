@@ -199,6 +199,8 @@ void initialize_godot_llvm_module(ModuleInitializationLevel level) {
 	}
 	GLOBAL_DEF(GodotLLVM::SETTING_STRICT, false);
 	GLOBAL_DEF(GodotLLVM::SETTING_FULL_BYTECODE, false);
+	GLOBAL_DEF_RST(PropertyInfo(Variant::STRING, GodotLLVM::SETTING_VULKAN_VERSION, PROPERTY_HINT_ENUM, "1.1,1.2,1.3"), "1.3");
+	GLOBAL_DEF_RST(PropertyInfo(Variant::STRING, GodotLLVM::SETTING_SPIRV_VERSION, PROPERTY_HINT_ENUM, "auto,1.3,1.4,1.5,1.6"), "auto");
 #ifdef TOOLS_ENABLED
 	GLOBAL_DEF(AotExportPlugin::SETTING_ENABLED, true);
 	GLOBAL_DEF(AotExportPlugin::SETTING_GENERATED_DIRECTORY, "res://.godot/godot-llvm");

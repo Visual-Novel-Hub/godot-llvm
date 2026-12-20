@@ -36,6 +36,32 @@ void dump_ir(const String &path, const std::string &text) {
 	}
 }
 
+// SPIRV-Tools environment for glslang's client and SPIR-V versions, or null
+// for a combination outside the Vulkan or WebGPU targets.
+const char *environment(const glslang::TIntermediate &ir, bool webgpu) {
+	const auto spv = ir.getSpv().spv;
+	const auto vulkan = ir.getSpv().vulkan;
+	if (webgpu) {
+		return vulkan == glslang::EShTargetVulkan_1_1 && spv == glslang::EShTargetSpv_1_3 ? "vulkan1.1" : nullptr;
+	}
+	if (spv < glslang::EShTargetSpv_1_3 || spv > glslang::EShTargetSpv_1_6) {
+		return nullptr;
+	}
+	switch (vulkan) {
+		case glslang::EShTargetVulkan_1_1:
+			if (spv == glslang::EShTargetSpv_1_4) {
+				return "vulkan1.1spv1.4";
+			}
+			return spv == glslang::EShTargetSpv_1_3 ? "vulkan1.1" : nullptr;
+		case glslang::EShTargetVulkan_1_2:
+			return spv <= glslang::EShTargetSpv_1_5 ? "vulkan1.2" : nullptr;
+		case glslang::EShTargetVulkan_1_3:
+			return "vulkan1.3";
+		default:
+			return nullptr;
+	}
+}
+
 struct Plan {
 	String key;
 	int64_t binds = -1;
@@ -122,7 +148,7 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 				}
 				// Tint can lose the scope of a loop result at a break after
 				// promotion or CFG merging (e.g. SdfgiDebugShaderRD).
-				if (stage.version == glslang::EShTargetSpv_1_3 && stage.loop_break &&
+				if (stage.webgpu && stage.loop_break &&
 						(strcmp(pass, "--ssa-rewrite") == 0 || strcmp(pass, "--merge-blocks") == 0)) {
 					continue;
 				}
@@ -161,7 +187,7 @@ bool godot_llvm_shader_cache_key(String &key) {
 	if (!config.error.is_empty()) {
 		return false;
 	}
-	key = vformat("[godot-llvm/mlir-19/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
+	key = vformat("[godot-llvm/mlir-20/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
 	// Training must visit each stage, but exported groups still need the
 	// identity of the compiler that produced their (unprofiled) bytecode.
 	return !config.training;
@@ -182,8 +208,9 @@ Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> 
 		return ERR_INVALID_PARAMETER;
 	}
 	Plan plan;
-	shader_ir::Stage stage{ ir, webgpu ? "vulkan1.1" : "vulkan1.3",
-		webgpu ? glslang::EShTargetSpv_1_3 : glslang::EShTargetSpv_1_6, {} };
+	const char *target = environment(ir, webgpu);
+	shader_ir::Stage stage{ ir, target ? target : "unsupported", ir.getSpv().spv, {} };
+	stage.webgpu = webgpu;
 	static std::atomic_uint id{ 0 };
 	auto n = id++;
 	String dump;
@@ -193,8 +220,8 @@ Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> 
 	bool ok = false;
 	if (!ir.getTreeRoot()) {
 		stage.error = "missing intermediate tree";
-	} else if (ir.getSpv().spv != stage.version || ir.getSpv().vulkan != (webgpu ? glslang::EShTargetVulkan_1_1 : glslang::EShTargetVulkan_1_3)) {
-		stage.error = "inconsistent shader target";
+	} else if (!target) {
+		stage.error = "unsupported shader target";
 	} else {
 		ok = compile(stage, out, dump, plan);
 	}

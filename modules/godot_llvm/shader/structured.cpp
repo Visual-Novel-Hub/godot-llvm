@@ -655,7 +655,7 @@ bool lowerStructured(Stage &stage, Operation *module, bool capture) {
 		module->walk<WalkOrder::PreOrder>([&](Block *block) {
 			shareExpressions(*block);
 			if (stage.math == MathMode::Fast) {
-				if (stage.has_float16 && stage.version == glslang::EShTargetSpv_1_6) {
+				if (stage.has_float16 && !stage.webgpu) {
 					narrowChains(*block, stage);
 				}
 				fuseProducts(*block, stage);

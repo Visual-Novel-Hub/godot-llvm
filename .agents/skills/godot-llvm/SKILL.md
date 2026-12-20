@@ -128,6 +128,7 @@ Release editors include LLVM for GDScript. They omit the optional shader compile
 For [Compatibility](../../../docs/src/gpu.md#bake-compatibility-shaders), use an MLIR editor with OpenGL and a RenderingDevice driver. The exporter packages GLSL pairs. Use `GODOT_LLVM_GLES3_PROFILE` to include recorded variants.
 
 Desktop and mobile RenderingDevice stages use SPIR-V 1.6 with Vulkan 1.3. WebGPU uses SPIR-V 1.3 with Vulkan 1.1 and Tint.
+For older Vulkan devices, set `godot_llvm/shader/vulkan_version` (`1.1`, `1.2` or `1.3`) and `godot_llvm/shader/spirv_version` (`auto` or `1.3` to `1.6`) in the project, or `GODOT_LLVM_VULKAN_VERSION` and `GODOT_LLVM_SPIRV_VERSION` for both the export and the game. The driver stops on an unsupported device or combination.
 Normal mode permits glslang fallback. Strict mode rejects unsupported stages.
 Use `GODOT_LLVM_SHADER_IR=off` for a glslang comparison in normal mode only.
 Keep strict mode when the user requires it.

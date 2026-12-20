@@ -48,7 +48,7 @@ flowchart TD
     B --> C["Material graph and loop optimizations"]
     C --> K["MLIR · spirv.module"]
     K --> D["MLIR SPIR-V serializer"]
-    D --> E["SPIR-V 1.6 · Vulkan 1.3"]
+    D --> E["SPIR-V 1.3–1.6 · Vulkan 1.1–1.3"]
     D --> F["SPIR-V 1.3 · Vulkan 1.1"]
     E --> G["Desktop and mobile drivers"]
     F --> H["WebGPU resource adaptation"]

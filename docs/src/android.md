@@ -19,7 +19,8 @@ enabled in the preset. The driver compiles the shaders on the device.
 To bake Vulkan shaders with the [experimental compiler](development.md#compile-shader-stages-with-mlir),
 build the editor with `vulkan=yes`, enable `shader_baker/enabled` in the Android preset and export in a graphics session.
 On Apple Silicon, `metal=yes vulkan=yes use_volk=yes` allows a Metal editor to bake Vulkan shaders.
-Native Vulkan devices need Vulkan 1.3. Use Compatibility for older Android devices.
+Native Vulkan devices need Vulkan 1.3 by default. For Vulkan 1.1 or 1.2 devices, [select an earlier target](gpu.md#select-the-vulkan-target)
+in the project settings before baking. Use Compatibility for devices without Vulkan 1.1.
 Use a template built with the same patches. The exporter includes `vulkan.compiler`
 in the shader cache so the template can reproduce the editor's group hashes.
 For Forward+, the baker uses the preset's sky reflection settings for the scene,

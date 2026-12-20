@@ -59,6 +59,9 @@ and SPIR-V version for each target, follows a gather through an atomic image upd
 and translates the workgroup, matrix and loop examples to WGSL with Tint.
 The binding test uses `spirv-as` from SPIRV-Tools to check that an array ID can
 share its numeric value with a GLSL instruction without changing the WGSL.
+It then imports again for [older Vulkan targets](gpu.md#select-the-vulkan-target), Vulkan 1.1 with SPIR-V 1.3 and 1.4
+and Vulkan 1.2 with SPIR-V 1.3 and 1.5. It checks the SPIR-V version, `OpKill` for `discard` and the
+`WorkgroupSize` built-in for a specialized workgroup size.
 The second test needs a graphics session.
 It compares GPU readbacks with glslang and CPU results, checks matrix and resource layouts,
 shared memory, barriers and atomics, and inspects the MLIR and SPIR-V for each stage.
