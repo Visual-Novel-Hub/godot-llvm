@@ -152,6 +152,14 @@ resources follow the new target.
 At startup the driver requires the selected Vulkan version. SPIR-V 1.4 on a Vulkan 1.1 device also needs `VK_KHR_spirv_1_4`.
 An invalid value or combination stops the Vulkan driver with an error.
 
+On Android the check happens before the renderer is chosen. The game compares the device's
+`android.hardware.vulkan.version` with `shader/vulkan_version`. A device with an earlier version
+uses Compatibility when `rendering/rendering_device/fallback_to_opengl3` is enabled, which is the default.
+With the fallback disabled, the export requires that Vulkan version in the manifest,
+so Google Play does not offer the game to those devices. The manifest uses the project setting,
+not the environment variable. A device that reports the version but fails to create
+the device, for example because `VK_KHR_spirv_1_4` is missing, still stops with an error.
+
 Below SPIR-V 1.6, MLIR lowers `discard` to `OpKill` and specialized workgroup sizes to the `WorkgroupSize` built-in,
 as glslang does. Stages with integer dot products, `demote` or `terminateInvocation` fall back to glslang in normal
 mode and fail in strict mode. Below SPIR-V 1.5, the module declares `SPV_EXT_descriptor_indexing` and `SPV_KHR_8bit_storage`

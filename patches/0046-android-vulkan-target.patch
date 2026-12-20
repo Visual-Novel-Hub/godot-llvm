@@ -1,0 +1,156 @@
+--- a/platform/android/export/export_plugin.cpp
++++ b/platform/android/export/export_plugin.cpp
+@@ -53,6 +53,7 @@
+ #include "editor/settings/editor_settings.h"
+ #include "editor/themes/editor_scale.h"
+ #include "scene/resources/image_texture.h"
++#include "servers/rendering/rendering_device_commons.h"
+ 
+ #include "modules/modules_enabled.gen.h" // IWYU pragma: keep. For mono.
+ #include "modules/svg/image_loader_svg.h"
+@@ -951,12 +952,13 @@ void EditorExportPlatformAndroid::_get_manifest_info(const Ref<EditorExportPrese
+ 		};
+ 		r_features.append(vulkan_level);
+ 
+-		// Require vulkan version 1.1 if fallback_to_opengl3 is disabled.
+-		bool vulkan_1_1_required = !GLOBAL_GET("rendering/rendering_device/fallback_to_opengl3");
++		// Require the Vulkan version that the game's shaders target
++		// (godot_llvm/shader/vulkan_version) if fallback_to_opengl3 is disabled.
++		bool vulkan_version_required = !GLOBAL_GET("rendering/rendering_device/fallback_to_opengl3");
+ 		FeatureInfo vulkan_version = {
+ 			"android.hardware.vulkan.version", // name
+-			vulkan_1_1_required, // required
+-			"0x401000" // version - Encoded value for api version 1.1
++			vulkan_version_required, // required
++			vformat("0x%x", uint32_t(RenderingDeviceCommons::get_project_vulkan_shader_target().language)) // version - Encoded like VK_MAKE_API_VERSION
+ 		};
+ 		r_features.append(vulkan_version);
+ 	}
+--- a/platform/android/java/lib/src/main/java/org/godotengine/godot/Godot.kt
++++ b/platform/android/java/lib/src/main/java/org/godotengine/godot/Godot.kt
+@@ -1029,8 +1029,13 @@ class Godot private constructor(val context: Context) {
+ 			Log.w(TAG, "The vulkan hardware level does not meet the minimum requirement: 1")
+ 		}
+ 
+-		// Check for api version 1.1
+-		return packageManager.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000)
++		// Check for the Vulkan version that the shaders target (godot_llvm/shader/vulkan_version).
++		val requiredVersion = GodotLib.getRequiredVulkanVersion()
++		if (!packageManager.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, requiredVersion)) {
++			Log.w(TAG, "The device does not support Vulkan ${requiredVersion shr 22}.${(requiredVersion shr 12) and 0x3ff}, which the shaders target")
++			return false
++		}
++		return true
+ 	}
+ 
+ 	internal fun setKeepScreenOn(enabled: Boolean) {
+--- a/platform/android/java/lib/src/main/java/org/godotengine/godot/GodotLib.java
++++ b/platform/android/java/lib/src/main/java/org/godotengine/godot/GodotLib.java
+@@ -223,6 +223,12 @@ public class GodotLib {
+ 	 */
+ 	public static native String[] getRendererInfo(boolean p_vulkan_requirements_met);
+ 
++	/**
++	 * Returns the Vulkan version that the shaders target, from godot_llvm/shader/vulkan_version,
++	 * encoded like android.hardware.vulkan.version (0x403000 for Vulkan 1.3).
++	 */
++	public static native int getRequiredVulkanVersion();
++
+ 	/**
+ 	 * Used to access Godot's editor settings.
+ 	 * @param settingKey Setting key
+--- a/platform/android/java_godot_lib_jni.cpp
++++ b/platform/android/java_godot_lib_jni.cpp
+@@ -57,6 +57,7 @@
+ #include "servers/audio/audio_server.h"
+ #include "servers/camera/camera_server.h"
+ #include "servers/display/accessibility_server.h"
++#include "servers/rendering/rendering_device_commons.h"
+ #include "servers/rendering/rendering_server.h"
+ 
+ #ifndef XR_DISABLED
+@@ -582,6 +583,12 @@ JNIEXPORT jstring JNICALL Java_org_godotengine_godot_GodotLib_getGlobal(JNIEnv *
+ 	return env->NewStringUTF(setting_value.utf8().get_data());
+ }
+ 
++// Vulkan version that the shaders target, encoded like
++// android.hardware.vulkan.version (VK_MAKE_API_VERSION).
++JNIEXPORT jint JNICALL Java_org_godotengine_godot_GodotLib_getRequiredVulkanVersion(JNIEnv *env, jclass clazz) {
++	return jint(RenderingDeviceCommons::get_vulkan_shader_target().language);
++}
++
+ JNIEXPORT jobjectArray JNICALL Java_org_godotengine_godot_GodotLib_getRendererInfo(JNIEnv *env, jclass clazz, jboolean p_vulkan_requirements_met) {
+ 	String rendering_driver_original = RenderingServer::get_singleton()->get_current_rendering_driver_name();
+ 	String rendering_driver_chosen = rendering_driver_original;
+--- a/platform/android/java_godot_lib_jni.h
++++ b/platform/android/java_godot_lib_jni.h
+@@ -68,6 +68,7 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_focusin(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_focusout(JNIEnv *env, jclass clazz);
+ JNIEXPORT jstring JNICALL Java_org_godotengine_godot_GodotLib_getGlobal(JNIEnv *env, jclass clazz, jstring path);
+ JNIEXPORT jobjectArray JNICALL Java_org_godotengine_godot_GodotLib_getRendererInfo(JNIEnv *env, jclass clazz, jboolean p_vulkan_requirements_met);
++JNIEXPORT jint JNICALL Java_org_godotengine_godot_GodotLib_getRequiredVulkanVersion(JNIEnv *env, jclass clazz);
+ JNIEXPORT jstring JNICALL Java_org_godotengine_godot_GodotLib_getEditorSetting(JNIEnv *env, jclass clazz, jstring p_setting_key);
+ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_setEditorSetting(JNIEnv *env, jclass clazz, jstring p_key, jobject p_data);
+ JNIEXPORT jobject JNICALL Java_org_godotengine_godot_GodotLib_getEditorProjectMetadata(JNIEnv *env, jclass clazz, jstring p_section, jstring p_key, jobject p_default_value);
+--- a/servers/rendering/rendering_device_commons.cpp
++++ b/servers/rendering/rendering_device_commons.cpp
+@@ -55,10 +55,10 @@ static String _vulkan_shader_target_value(const char *p_environment, const char
+ 	return settings ? String(settings->get_setting(p_setting, p_default)).strip_edges() : String(p_default);
+ }
+ 
+-static RenderingDeviceCommons::VulkanShaderTarget _resolve_vulkan_shader_target() {
+-	RenderingDeviceCommons::VulkanShaderTarget target;
+-	const String vulkan = _vulkan_shader_target_value("GODOT_LLVM_VULKAN_VERSION", "godot_llvm/shader/vulkan_version", "1.3");
+-	const String spirv = _vulkan_shader_target_value("GODOT_LLVM_SPIRV_VERSION", "godot_llvm/shader/spirv_version", "auto");
++RenderingDeviceCommons::VulkanShaderTarget RenderingDeviceCommons::parse_vulkan_shader_target(const String &p_vulkan, const String &p_spirv) {
++	VulkanShaderTarget target;
++	const String vulkan = p_vulkan.strip_edges();
++	const String spirv = p_spirv.strip_edges();
+ 	// Vulkan 1.1 accepts SPIR-V 1.4 with VK_KHR_spirv_1_4, 1.2 accepts 1.5
+ 	// and 1.3 accepts 1.6. SPIR-V 1.3 is the minimum for every renderer.
+ 	uint32_t ceiling = 0;
+@@ -88,17 +88,27 @@ static RenderingDeviceCommons::VulkanShaderTarget _resolve_vulkan_shader_target(
+ 	}
+ 	target.vulkan_minor = vulkan[2] - '0';
+ 	target.spirv_minor = minor;
+-	target.language = RenderingDeviceCommons::ShaderLanguageVersion((1 << 22) | (target.vulkan_minor << 12));
+-	target.spirv = RenderingDeviceCommons::ShaderSpirvVersion((1 << 16) | (minor << 8));
++	target.language = ShaderLanguageVersion((1 << 22) | (target.vulkan_minor << 12));
++	target.spirv = ShaderSpirvVersion((1 << 16) | (minor << 8));
+ 	target.name = vformat("vulkan1.%d-spirv1.%d", target.vulkan_minor, minor);
+ 	return target;
+ }
+ 
+ const RenderingDeviceCommons::VulkanShaderTarget &RenderingDeviceCommons::get_vulkan_shader_target() {
+-	static const VulkanShaderTarget target = _resolve_vulkan_shader_target();
++	static const VulkanShaderTarget target = parse_vulkan_shader_target(
++			_vulkan_shader_target_value("GODOT_LLVM_VULKAN_VERSION", "godot_llvm/shader/vulkan_version", "1.3"),
++			_vulkan_shader_target_value("GODOT_LLVM_SPIRV_VERSION", "godot_llvm/shader/spirv_version", "auto"));
+ 	return target;
+ }
+ 
++RenderingDeviceCommons::VulkanShaderTarget RenderingDeviceCommons::get_project_vulkan_shader_target() {
++	ProjectSettings *settings = ProjectSettings::get_singleton();
++	if (!settings) {
++		return VulkanShaderTarget();
++	}
++	return parse_vulkan_shader_target(settings->get_setting("godot_llvm/shader/vulkan_version", "1.3"), settings->get_setting("godot_llvm/shader/spirv_version", "auto"));
++}
++
+ /*****************/
+ /**** GENERIC ****/
+ /*****************/
+--- a/servers/rendering/rendering_device_commons.h
++++ b/servers/rendering/rendering_device_commons.h
+@@ -665,6 +665,11 @@ public:
+ 	};
+ 
+ 	static const VulkanShaderTarget &get_vulkan_shader_target();
++	// Parses a Vulkan and SPIR-V version pair; sets error on an invalid pair.
++	static VulkanShaderTarget parse_vulkan_shader_target(const String &p_vulkan, const String &p_spirv);
++	// The target an exported game resolves from the project settings alone,
++	// without the environment overrides of the exporting editor.
++	static VulkanShaderTarget get_project_vulkan_shader_target();
+ 
+ 	/*********************/
+ 	/**** UNIFORM SET ****/
