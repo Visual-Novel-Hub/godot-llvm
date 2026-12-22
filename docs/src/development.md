@@ -85,7 +85,10 @@ The test exports all five Compatibility material types headlessly for desktop,
 Android, iOS and Web. It checks light blocks, particle uniforms, external textures
 and both GLSL profiles. On desktop it records and replays dynamic variants,
 then compares the canvas and 3D pixels with original and baked shaders.
-It also removes a pair and forces compile and link failures to test fallback.
+It checks that a recorded session limits the pack to the recorded variants and that
+lit canvas variants need a 2D light in the project.
+It also removes a pair, damages the shader file and forces compile and link failures to test fallback.
+The script needs Python 3.14 for Zstandard.
 Run the game on a target device to check its OpenGL ES or WebGL driver.
 
 ## Run the pathfinding test

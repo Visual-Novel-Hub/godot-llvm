@@ -1,8 +1,10 @@
 #include "bake.h"
 #include "../shader/profile.h"
 
+#include "core/crypto/crypto_core.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/io/marshalls.h"
 #include "core/os/os.h"
 #include "drivers/gles3/shaders/canvas_occlusion.glsl.gen.h"
 #include "drivers/gles3/shaders/canvas_sdf.glsl.gen.h"
@@ -16,6 +18,8 @@
 #include "drivers/gles3/storage/material_storage.h"
 #include "editor/export/editor_export_preset.h"
 #include "servers/rendering/shader_preprocessor.h"
+
+#include <zstd.h>
 
 namespace compatibility {
 namespace {
@@ -41,15 +45,61 @@ String retarget(String stage, bool desktop, bool half) {
 	return (desktop ? gl : es) + (half ? polyfill : String()) + stage;
 }
 
+// Specialization defines end at the first blank line and unlit variants omit
+// the light limit. The rest of the source is the same for one material.
+String material_of(const String &fragment) {
+	const int start = MAX(fragment.find("\n\n"), 0);
+	const int limit = fragment.find("#define MAX_LIGHTS ", start);
+	if (limit < 0) {
+		return fragment.substr(start).sha256_text();
+	}
+	return (fragment.substr(start, limit - start) + fragment.substr(fragment.find("\n", limit) + 1)).sha256_text();
+}
+
+// Without a recorded session, look for 2D lights in scenes and scripts.
+// A wrong guess costs size or falls back to Godot's GLSL at runtime.
+bool uses_canvas_lights(const HashSet<String> &paths) {
+	constexpr char name[] = "Light2D";
+	constexpr int length = sizeof(name) - 1;
+	for (const String &path : paths) {
+		const String type = path.get_extension().to_lower();
+		if (type != "tscn" && type != "tres" && type != "scn" && type != "res" && type != "gd" && type != "cs") {
+			continue;
+		}
+		const Vector<uint8_t> data = FileAccess::get_file_as_bytes(path);
+		if (data.size() >= 4 && memcmp(data.ptr(), "RSCC", 4) == 0) {
+			return true; // Compressed resource.
+		}
+		for (int64_t i = 0; i + length <= data.size(); ++i) {
+			const void *next = memchr(data.ptr() + i, name[0], data.size() - length + 1 - i);
+			if (!next) {
+				break;
+			}
+			i = (const uint8_t *)next - data.ptr();
+			if (memcmp(next, name, length) == 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 // A shader can appear in many materials and several specializations share
 // one stage. Cache failures too, but never mix profiles or export sessions.
 struct Baker {
 	bool desktop;
 	bool trace;
 	HashMap<String, String> stages;
-	HashMap<String, String> files;
+	bool lights = true;
+	struct Pair {
+		String key;
+		String vertex;
+		String fragment;
+	};
+	// Insertion order keeps the output reproducible.
+	HashMap<String, LocalVector<Pair>> materials;
+	uint32_t baked = 0;
 	HashSet<String> seen;
-	String digest;
 
 	bool stage(const String &source, bool vertex, String &output) {
 		const String key = (vertex ? "v" : "f") + source.sha256_text();
@@ -71,13 +121,19 @@ struct Baker {
 	void pair(ShaderGLES3 &shader, RID version, int variant, uint64_t mask, const String &label) {
 		String vs, fs;
 		shader.get_bake_sources(version, variant, mask, vs, fs);
+		limits(vs, fs, label);
+	}
+
+	void limits(const String &vs, const String &fs, const String &label) {
 		sources(vs, fs, label);
 		// RasterizerCanvasGLES3 chooses between these two limits based on
 		// the device UBO size. Unlit variants omit the define altogether.
-		const String lights = "#define MAX_LIGHTS 256\n";
-		if (vs.contains(lights) && fs.contains(lights)) {
-			const String compact = "#define MAX_LIGHTS 64\n";
-			sources(vs.replace_first(lights, compact), fs.replace_first(lights, compact), label);
+		const String large = "#define MAX_LIGHTS 256\n";
+		const String compact = "#define MAX_LIGHTS 64\n";
+		if (vs.contains(large) && fs.contains(large)) {
+			sources(vs.replace_first(large, compact), fs.replace_first(large, compact), label);
+		} else if (vs.contains(compact) && fs.contains(compact)) {
+			sources(vs.replace_first(compact, large), fs.replace_first(compact, large), label);
 		}
 	}
 
@@ -94,9 +150,8 @@ struct Baker {
 			}
 			return;
 		}
-		const String pair = vertex + ShaderGLES3::STAGE_SEPARATOR + fragment;
-		files.insert(String(ShaderGLES3::BAKE_ROOT).path_join(key), pair);
-		digest += key + pair.sha256_text();
+		materials[material_of(fs)].push_back({ key, vertex, fragment });
+		++baked;
 		if (trace) {
 			print_line("godot-llvm GLES3 baked " + label + " " + key);
 		}
@@ -129,15 +184,102 @@ struct Baker {
 				code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], code.defines, {});
 		for (uint64_t command : { 0, int(C::USE_NINEPATCH), int(C::USE_PRIMITIVE), int(C::USE_ATTRIBUTES), int(C::USE_ATTRIBUTES | C::USE_INSTANCING) }) {
 			pair(shader, version, C::MODE_DEFAULT, command | C::DISABLE_LIGHTING, label);
+			if (!lights) {
+				continue;
+			}
 			pair(shader, version, C::MODE_DEFAULT, command, label);
 			pair(shader, version, C::MODE_DEFAULT, command | C::USE_RGBA_SHADOWS, label);
 		}
 		shader.version_free(version);
 	}
+
+	// See ShaderGLES3::BAKE_FILE for the layout.
+	Vector<uint8_t> pack() const {
+		constexpr uint32_t block_size = 512 << 10;
+		LocalVector<uint8_t> sizes, index, blocks, raw;
+		HashMap<String, uint32_t> offsets;
+		uint32_t block_count = 0;
+		const auto put = [](LocalVector<uint8_t> &out, uint32_t value) {
+			uint8_t bytes[4];
+			encode_uint32(value, bytes);
+			for (uint8_t byte : bytes) {
+				out.push_back(byte);
+			}
+		};
+		const auto append = [](LocalVector<uint8_t> &out, const uint8_t *data, uint32_t size) {
+			const uint32_t start = out.size();
+			out.resize(start + size);
+			memcpy(out.ptr() + start, data, size);
+		};
+		const auto flush = [&]() {
+			if (raw.is_empty()) {
+				return true;
+			}
+			LocalVector<uint8_t> packed;
+			packed.resize(ZSTD_compressBound(raw.size()));
+			const size_t size = ZSTD_compress(packed.ptr(), packed.size(), raw.ptr(), raw.size(), 19);
+			ERR_FAIL_COND_V_MSG(ZSTD_isError(size), false, ZSTD_getErrorName(size));
+			put(sizes, size);
+			put(sizes, raw.size());
+			append(blocks, packed.ptr(), size);
+			raw.clear();
+			offsets.clear();
+			++block_count;
+			return true;
+		};
+		const auto stage = [&](const String &source) {
+			const CharString text = source.utf8();
+			const uint32_t *hit = offsets.getptr(source);
+			const uint32_t offset = hit ? *hit : raw.size();
+			if (!hit) {
+				offsets.insert(source, offset);
+				append(raw, (const uint8_t *)text.get_data(), text.length());
+			}
+			put(index, offset);
+			put(index, text.length());
+		};
+		for (const KeyValue<String, LocalVector<Pair>> &material : materials) {
+			for (const Pair &pair : material.value) {
+				if (raw.size() >= block_size && !flush()) {
+					return {};
+				}
+				const Vector<uint8_t> key = pair.key.hex_decode();
+				append(index, key.ptr(), key.size());
+				put(index, block_count);
+				stage(pair.vertex);
+				stage(pair.fragment);
+			}
+		}
+		if (!flush()) {
+			return {};
+		}
+		LocalVector<uint8_t> body;
+		put(body, block_count);
+		put(body, baked);
+		for (const LocalVector<uint8_t> *part : { &sizes, &index, &blocks }) {
+			append(body, part->ptr(), part->size());
+		}
+		uint8_t hash[32];
+		CryptoCore::sha256(body.ptr(), body.size(), hash);
+		LocalVector<uint8_t> file;
+		put(file, ShaderGLES3::BAKE_MAGIC);
+		append(file, hash, sizeof(hash));
+		append(file, body.ptr(), body.size());
+		return Vector<uint8_t>(file);
+	}
+
+	Vector<uint8_t> finish(const String &selection) const {
+		const Vector<uint8_t> file = baked ? pack() : Vector<uint8_t>();
+		print_verbose(vformat("godot-llvm GLES3 baked %d/%d pairs for %s, %s, %d bytes", baked, seen.size(),
+				desktop ? "GLSL 330" : "GLSL ES 300", selection, file.size()));
+		return file;
+	}
 };
 } // namespace
 
-HashMap<String, String> bake(EditorExportPreset &preset, const String &os, const HashSet<String> &paths) {
+const char *const FILE_PATH = ShaderGLES3::BAKE_FILE;
+
+Vector<uint8_t> bake(EditorExportPreset &preset, const String &os, const HashSet<String> &paths) {
 	const auto &options = shader_profile::options();
 	if (!options.enabled || !options.error.is_empty()) {
 		return {};
@@ -149,7 +291,9 @@ HashMap<String, String> bake(EditorExportPreset &preset, const String &os, const
 	if (!profile.is_empty() && (!profile.is_absolute_path() || !DirAccess::dir_exists_absolute(profile))) {
 		WARN_PRINT("GODOT_LLVM_GLES3_PROFILE must point to an existing absolute directory.");
 	} else if (!profile.is_empty()) {
-		for (const String &entry : DirAccess::get_files_at(profile)) {
+		PackedStringArray entries = DirAccess::get_files_at(profile);
+		entries.sort();
+		for (const String &entry : entries) {
 			if (!entry.has_extension("glsl") || entry.get_basename().length() != 64) {
 				continue;
 			}
@@ -166,11 +310,19 @@ HashMap<String, String> bake(EditorExportPreset &preset, const String &os, const
 				const String vertex = retarget(vs, desktop, half);
 				const String fragment = retarget(fs, desktop, half);
 				if (!vertex.is_empty() && !fragment.is_empty()) {
-					baker.sources(vertex, fragment, "profile/" + file.left(header));
+					baker.limits(vertex, fragment, "profile/" + file.left(header));
 				}
 			}
 		}
 	}
+	// The recorded session lists the variants that the game draws.
+	if (baker.baked) {
+		return baker.finish("recorded variants");
+	}
+	if (!profile.is_empty()) {
+		WARN_PRINT("GODOT_LLVM_GLES3_PROFILE has no usable shaders. Baking common variants instead.");
+	}
+	baker.lights = uses_canvas_lights(paths);
 	baker.builtin<CopyShaderGLES3>("copy", half, { 0, CopyShaderGLES3::CONVERT_LINEAR_TO_SRGB });
 	baker.builtin<GlowShaderGLES3>("glow", half);
 	baker.builtin<PostShaderGLES3>("post", half, { 0, PostShaderGLES3::USE_GLOW, PostShaderGLES3::USE_LUMINANCE_MULTIPLIER,
@@ -287,10 +439,6 @@ HashMap<String, String> bake(EditorExportPreset &preset, const String &os, const
 			baker.variants(blit, path, { 0, 1, 2, 3, 4, 5, 6, 7 }, code);
 		}
 	}
-	print_verbose(vformat("godot-llvm GLES3 baked %d/%d pairs for %s", baker.files.size(), baker.seen.size(), desktop ? "GLSL 330" : "GLSL ES 300"));
-	if (!baker.files.is_empty()) {
-		baker.files.insert(String(ShaderGLES3::BAKE_ROOT) + ".digest", baker.digest.sha256_text());
-	}
-	return std::move(baker.files);
+	return baker.finish(baker.lights ? "common variants" : "common variants without 2D lights");
 }
 } // namespace compatibility

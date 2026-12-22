@@ -11,7 +11,7 @@ The settings control two compilers. The [GDScript compiler](gdscript.md) uses LL
 | Editor launch | `GODOT_LLVM_SHADER_IR` | `on` (default) uses MLIR when built in. `off` selects glslang in normal mode. Strict mode takes precedence for RenderingDevice. |
 | Export preset | `godot_llvm/compatibility_shaders` | Bake [Compatibility GLSL](gpu.md#bake-compatibility-shaders) for matching targets. Enabled by default when the editor includes MLIR and OpenGL. |
 | Game launch | `GODOT_LLVM_GLES3_CAPTURE` | Write [Compatibility variants](gpu.md#capture-dynamic-variants) to an existing absolute directory outside the project. |
-| Editor export | `GODOT_LLVM_GLES3_PROFILE` | Include recorded shader pairs from an absolute capture directory. |
+| Editor export | `GODOT_LLVM_GLES3_PROFILE` | Bake only the shader pairs [recorded](gpu.md#capture-dynamic-variants) in an absolute capture directory. |
 | Editor and game launch | `GODOT_LLVM_VULKAN_VERSION`, `GODOT_LLVM_SPIRV_VERSION` | Replace the [Vulkan target](gpu.md#select-the-vulkan-target) settings for one process. |
 | Editor launch | `GODOT_LLVM_SHADER_TRACE=1`, `GODOT_LLVM_SHADER_DUMP` | Trace shader compilation and write [stage files](shader-optimization.md#trace-a-stage) to an existing directory. |
 | Web template build | `webgpu=yes`, `opengl3=yes` | Include WebGPU and WebGL 2. Both default to on for Web. |

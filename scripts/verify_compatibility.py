@@ -1,17 +1,61 @@
 #!/usr/bin/env python3
 """Exercise the headless GLSL baker and the Compatibility renderer in a graphics session."""
 import argparse
+from compression import zstd
+import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = ".godot/godot-llvm/gles3/1"
+CACHE = ".godot/godot-llvm/gles3/2.bin"
+
+
+def unpack(data):
+    """Read the layout documented at ShaderGLES3::BAKE_FILE."""
+    magic, digest, blocks, count = struct.unpack_from("<4s32sII", data)
+    assert magic == b"GLP2" and digest == hashlib.sha256(data[36:]).digest()
+    sizes = [struct.unpack_from("<II", data, 44 + 8 * n) for n in range(blocks)]
+    index = 44 + 8 * blocks
+    offset = index + 52 * count
+    text = []
+    for packed, raw in sizes:
+        text.append(zstd.decompress(data[offset:offset + packed]))
+        assert len(text[-1]) == raw
+        offset += packed
+    assert offset == len(data)
+    pairs = {}
+    for n in range(count):
+        key, block, vs, vs_size, fs, fs_size = struct.unpack_from("<32s5I", data, index + 52 * n)
+        pairs[key.hex()] = text[block][vs:vs + vs_size], text[block][fs:fs + fs_size]
+    assert len(pairs) == count
+    return pairs
+
+
+def repack(pairs):
+    text = b"".join(vertex + fragment for vertex, fragment in pairs.values())
+    block = zstd.compress(text)
+    index = b""
+    offset = 0
+    for key, (vertex, fragment) in pairs.items():
+        middle = offset + len(vertex)
+        index += struct.pack("<32s5I", bytes.fromhex(key), 0, offset, len(vertex), middle, len(fragment))
+        offset = middle + len(fragment)
+    body = struct.pack("<IIII", 1, len(pairs), len(block), len(text)) + index + block
+    return b"GLP2" + hashlib.sha256(body).digest() + body
+
+
+def rewrite(source, target, change):
+    with zipfile.ZipFile(source) as old, zipfile.ZipFile(target, "w") as new:
+        for path in old.namelist():
+            data = old.read(path)
+            new.writestr(path, change(data) if path == CACHE else data)
 
 
 def check(editor, work, angle=False):
@@ -59,23 +103,27 @@ godot_llvm/compatibility_shaders=true
         if not keys or "direct vulkan1.3" not in text:
             raise RuntimeError(f"Missing MLIR stages or canvas pairs for {preset}")
         with zipfile.ZipFile(pack) as z:
-            assert len(z.read(CACHE + ".digest")) == 64
-            pairs = [p for p in z.namelist() if p.startswith(CACHE + "/")]
+            packed = z.read(CACHE)
+            pairs = unpack(packed)
+            stages = [stage for pair in pairs.values() for stage in pair]
+            # Variants of one material must share a compressed block.
+            assert len(packed) * 8 < sum(map(len, stages)), (len(packed), sum(map(len, stages)))
             version = b"#version 330\n" if preset == desktop else b"#version 300 es\n"
-            for path in pairs:
-                vertex, fragment = z.read(path).split(b"\n// fragment\n")
-                for stage in (vertex, fragment):
-                    assert stage.startswith(version) and b"godotLoose" not in stage, path
-            assert any(b"uniform MaterialUniforms" in z.read(CACHE + "/" + k) for k in keys)
-            assert any(b"uniform vec2 pixel_size;" in z.read(k) for k in pairs)
+            for stage in stages:
+                assert stage.startswith(version) and b"godotLoose" not in stage
+            # The project has no 2D lights.
+            assert "common variants without 2D lights" in text and len(keys) == 5, len(keys)
+            assert not any(b"uniform LightData" in stage for stage in stages)
+            assert any(b"uniform MaterialUniforms" in stage for k in keys for stage in pairs[k])
+            assert any(b"uniform vec2 pixel_size;" in stage for stage in stages)
             for material in ("surface", "sky", "particles", "blit", "external"):
                 assert f"GLES3 baked res://{material}.gdshader " in text, material
-            assert any(b"uniform bool clear;" in z.read(k) for k in pairs)
-            assert any(b"uniform AreaLightData" in z.read(k) and b"uniform OmniLightData" in z.read(k)
-                       and b"uniform SpotLightData" in z.read(k) for k in pairs)
+            assert any(b"uniform bool clear;" in stage for stage in stages)
+            assert any(b"uniform AreaLightData" in stage and b"uniform OmniLightData" in stage
+                       and b"uniform SpotLightData" in stage for stage in stages)
             if preset != desktop:
-                assert any(b"samplerExternalOES m_movie;" in z.read(k) for k in pairs)
-            print(preset, len(pairs), "GLSL pairs")
+                assert any(b"samplerExternalOES m_movie;" in stage for stage in stages)
+            print(preset, len(pairs), "GLSL pairs in", len(packed), "bytes")
         if preset == runtime:
             runtime_keys = keys
 
@@ -99,7 +147,14 @@ godot_llvm/compatibility_shaders=true
     captured = {p.stem for p in profile.glob("*.glsl")}
     assert captured
     profiled = work / "profiled.zip"
-    run("profile", "--headless", "--path", game, "--export-pack", runtime, profiled, profile=profile)
+    text = run("profile", "--headless", "--path", game, "--export-pack", runtime, profiled, profile=profile)
+    assert "recorded variants" in text
+    with zipfile.ZipFile(profiled) as z:
+        recorded = unpack(z.read(CACHE))
+    # Lit canvas programs are packed for both sizes of the light buffer.
+    lit = {p.stem for p in profile.glob("*.glsl") if "#define MAX_LIGHTS " in p.read_text(encoding="utf-8")
+           and p.read_text(encoding="utf-8").startswith("CanvasShaderGLES3")}
+    assert captured <= set(recorded) and len(recorded) == len(captured) + len(lit)
     pixels, text = draw("replay", profiled)
     loaded = set(re.findall(r"GLES3 loaded \w+ ([0-9a-f]{64})", text))
     assert "GLES3 loaded SceneShaderGLES3" in text
@@ -108,31 +163,48 @@ godot_llvm/compatibility_shaders=true
     # Force both a stage compilation failure and a program link failure.
     for label in ("compile", "link", "missing"):
         broken = work / (label + ".zip")
-        with zipfile.ZipFile(pack) as source, zipfile.ZipFile(broken, "w") as target:
-            for path in source.namelist():
-                data = source.read(path)
-                if path == CACHE + "/" + key:
-                    if label == "missing":
-                        continue
-                    version = b"#version 300 es\nprecision highp float;\n" if angle else b"#version 330\n"
-                    fragment = b"invalid GLSL" if label == "compile" else (
-                        version + b"in vec4 uv_interp; out vec4 col; void main(){col=uv_interp;}")
-                    data = data.split(b"\n// fragment\n")[0] + b"\n// fragment\n" + fragment
-                target.writestr(path, data)
+
+        def replace(data):
+            pairs = unpack(data)
+            vertex, _ = pairs.pop(key)
+            if label != "missing":
+                version = b"#version 300 es\nprecision highp float;\n" if angle else b"#version 330\n"
+                pairs[key] = vertex, b"invalid GLSL" if label == "compile" else (
+                    version + b"in vec4 uv_interp; out vec4 col; void main(){col=uv_interp;}")
+            return repack(pairs)
+
+        rewrite(pack, broken, replace)
         pixels, text = draw(label, broken)
         assert reference == pixels, label
         assert ("GLES3 driver rejected " + key in text) == (label != "missing"), label
+    # Damage the file itself: a short file fails at startup, bad blocks on use.
+    for label, change in (("truncated", lambda data: data[:-1]), ("header", lambda data: data[:20]),
+                          ("damaged", lambda data: data[:44 + 8 * struct.unpack_from("<I", data, 36)[0]
+                                                         + 52 * struct.unpack_from("<I", data, 40)[0]]
+                           + bytes(len(data) - 44 - 8 * struct.unpack_from("<I", data, 36)[0]
+                                   - 52 * struct.unpack_from("<I", data, 40)[0]))):
+        broken = work / (label + ".zip")
+        rewrite(pack, broken, change)
+        pixels, text = draw(label, broken)
+        assert pixels == reference and "using original GLSL" in text and "GLES3 loaded" not in text, label
+
+    # A light in any exported script brings back the lit variants.
+    lights = game / "lights.gd"
+    lights.write_text("extends PointLight2D\n")
+    text = run("lights", "--headless", "--path", game, "--export-pack", runtime, work / "lights.zip")
+    assert "common variants, " in text and len(re.findall(r"GLES3 baked res://tint.gdshader ", text)) == 25
+    lights.unlink()
 
     disabled = work / "disabled.zip"
     run("disabled", "--headless", "--path", game, "--export-pack", desktop, disabled, enabled=False)
     with zipfile.ZipFile(disabled) as z:
-        assert not any(path.startswith(CACHE) for path in z.namelist())
+        assert not any(path == CACHE for path in z.namelist())
     presets_file = game / "export_presets.cfg"
     presets_file.write_text(presets_file.read_text().replace("compatibility_shaders=true", "compatibility_shaders=false"))
     opt_out = work / "opt-out.zip"
     run("opt-out", "--headless", "--path", game, "--export-pack", desktop, opt_out)
     with zipfile.ZipFile(opt_out) as z:
-        assert not any(path.startswith(CACHE) for path in z.namelist())
+        assert not any(path == CACHE for path in z.namelist())
     print("Baked, original and fallback pixels match", reference)
 
 

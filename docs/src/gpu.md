@@ -87,7 +87,7 @@ Test custom shaders on every required browser and adapter.
 | Path | Selection | Result |
 |---|---|---|
 | Desktop, Android and iOS | Select the driver in the target template. | With Compatibility, the driver compiles and links each vertex and fragment shader pair. |
-| [Compatibility baking](#bake-compatibility-shaders) | An MLIR editor with OpenGL and a Compatibility export preset. | The pack carries optimized GLSL for built-in effects, materials and recorded variants. |
+| [Compatibility baking](#bake-compatibility-shaders) | An MLIR editor with OpenGL and a Compatibility export preset. | The pack carries optimized GLSL for the recorded variants, or for built-in effects and materials. |
 | [MLIR shader compiler](shaders.md) (experimental) | Enabled by default in source builds with RenderingDevice. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
 | WebGPU at startup | Use `scripts/export_web.py` with `--runtime`. | The Web template converts uncached stages to WGSL in the browser. |
 | WebGPU at export | Build the editor with `webgpu=yes`. Run the final export in a graphics session. | The baker stores WGSL in the pack. The browser can still compile missing variants. |
@@ -195,14 +195,22 @@ The exporter builds common variants for the five Compatibility shader types
 The compiler runs the MLIR shader passes and uses SPIRV-Cross to restore the
 OpenGL interface. It keeps buffer bindings separate even when the light blocks
 have identical layouts. The template sets up transform feedback for particles
-and skinning before linking. The pack stores vertex and fragment sources together
-under `res://.godot/godot-llvm/gles3/`. The device driver still compiles and links the GLSL.
+and skinning before linking. The device driver still compiles and links the GLSL.
+
+The pack stores all sources in `res://.godot/godot-llvm/gles3/2.bin`. Variants of one
+material share compressed Zstandard blocks. The game reads the index at startup and
+decompresses one block for each program that it loads.
+
+The exporter bakes lit canvas variants only if an exported scene, resource or script
+mentions a `Light2D` class. They need far more space than the unlit variants. If the game
+creates its lights in another way, such as from a GDExtension, [record a session](#capture-dynamic-variants).
 
 #### Capture dynamic variants
 
 The combinations of lights, shadows, materials and render passes depend on what
-the game draws. To include generated materials, embedded shaders or additional
-specializations, record a representative run with the patched editor or template.
+the game draws. To bake only the variants that the game uses, record a representative
+run with the patched editor or template. The recording includes generated materials,
+embedded shaders and additional specializations.
 Use a fresh directory outside the project. It will contain the original GLSL sources.
 
 ```sh
@@ -213,17 +221,19 @@ GODOT_LLVM_GLES3_PROFILE="$profile" GODOT_LLVM_SHADER_TRACE=1 \
   "$editor" --headless --path "$project" --export-pack "$preset" "$out/game.pck"
 ```
 
-Play through the relevant scenes and quit before exporting. Multiple sessions can
-use the same directory. Capture bypasses Godot's driver program cache. The exporter
-checks each pair's source hash and adapts the GLSL header to the target. For a final
+Play through the relevant scenes and quit before exporting. The export then bakes the
+recorded variants and leaves out the common ones. A variant that you did not record uses
+Godot's original GLSL. Multiple sessions can use the same directory. Start a new directory
+after you change shaders, because the export also bakes outdated recordings. Capture bypasses Godot's driver program cache. The exporter
+checks each pair's source hash and adapts the GLSL header to the target. It bakes lit
+canvas shaders for both sizes of Godot's light buffer. For a final
 package, set `GODOT_LLVM_GLES3_PROFILE` on the packaging export too.
 
 The runtime requires an exact match for both stages, including defines and profile.
 A desktop capture can miss different mobile settings, hardware multiview and
 platform-specific materials. Repeat capture on the target where possible.
 External textures and native multiview depend on the target's GL extensions.
-Unrecorded specializations outside the common set, unsupported operations and
-driver failures use Godot's original GLSL, even with strict GDScript export.
+Variants missing from the pack, unsupported operations and driver failures use Godot's original GLSL, even with strict GDScript export.
 Compatibility retains its usual rendering features and has no compute stage.
 
 Use `GODOT_LLVM_SHADER_TRACE=1` during export to see the baked keys and skipped stages.

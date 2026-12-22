@@ -68,9 +68,9 @@ Error AotExportPlugin::_export_paths(const HashSet<String> &p_features, bool p_d
 #ifdef GODOT_LLVM_GLES3_BAKER
 	if (bool(get_option("godot_llvm/compatibility_shaders")) &&
 			get_export_preset()->get_project_setting("rendering/renderer/rendering_method") == "gl_compatibility") {
-		const auto files = compatibility::bake(*get_export_preset().ptr(), get_export_platform()->get_os_name().to_lower(), r_paths);
-		for (const KeyValue<String, String> &file : files) {
-			add_file(file.key, file.value.to_utf8_buffer(), false);
+		const Vector<uint8_t> shaders = compatibility::bake(*get_export_preset().ptr(), get_export_platform()->get_os_name().to_lower(), r_paths);
+		if (!shaders.is_empty()) {
+			add_file(compatibility::FILE_PATH, shaders, false);
 		}
 	}
 #endif

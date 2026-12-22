@@ -24,7 +24,7 @@
  
  	void _add_stage(const char *p_code, StageType p_stage_type);
  
-@@ -237,6 +245,15 @@
+@@ -237,6 +245,19 @@
  	virtual void _init() = 0;
  
  public:
@@ -34,7 +34,11 @@
 +	void get_bake_sources(RID p_version, uint32_t p_variant, uint64_t p_specialization, String &r_vertex, String &r_fragment);
 +#endif
 +	static String baked_key(const String &p_vertex, const String &p_fragment);
-+	static constexpr const char *BAKE_ROOT = "res://.godot/godot-llvm/gles3/1";
++	// Little-endian: magic, SHA-256 of the rest, block count, pair count,
++	// { compressed, raw } sizes per block, { key, block, vertex offset and size,
++	// fragment offset and size } per pair, then the zstd blocks in order.
++	static constexpr const char *BAKE_FILE = "res://.godot/godot-llvm/gles3/2.bin";
++	static constexpr uint32_t BAKE_MAGIC = 0x32504c47; // GLP2
 +	static constexpr const char *STAGE_SEPARATOR = "\n// fragment\n";
 +
  	RID version_create();
@@ -42,7 +46,7 @@
  	void version_set_code(RID p_version, const HashMap<String, String> &p_code, const String &p_uniforms, const String &p_vertex_globals, const String &p_fragment_globals, const Vector<String> &p_custom_defines, const LocalVector<ShaderGLES3::TextureUniformData> &p_texture_uniforms, bool p_initialize = false);
 --- a/drivers/gles3/shader_gles3.cpp
 +++ b/drivers/gles3/shader_gles3.cpp
-@@ -34,13 +34,11 @@
+@@ -34,13 +34,114 @@
  
  #include "core/io/compression.h"
  #include "core/io/dir_access.h"
@@ -51,14 +55,116 @@
  #include "core/string/string_builder.h"
  #include "drivers/gles3/rasterizer_util_gles3.h"
  #include "drivers/gles3/storage/config.h"
--
+ 
 -#ifndef WEB_ENABLED
 -#include "core/io/file_access.h"
 -#endif
++namespace {
++// Variants of one material share most of their text, so the exporter compresses
++// them together. Read only the index at startup and one block per program.
++struct BakedShaders {
++	struct Block {
++		uint64_t offset;
++		uint32_t compressed;
++		uint32_t raw;
++	};
++	struct Pair {
++		uint32_t block;
++		uint32_t vertex;
++		uint32_t vertex_size;
++		uint32_t fragment;
++		uint32_t fragment_size;
++	};
++	LocalVector<Block> blocks;
++	HashMap<String, Pair> pairs;
++	String digest;
++
++	static const BakedShaders &get() {
++		static const BakedShaders baked;
++		return baked;
++	}
++
++	bool read(const String &p_key, String &r_vertex, String &r_fragment) const {
++		const Pair *pair = pairs.getptr(p_key);
++		if (!pair) {
++			return false;
++		}
++		const Block &block = blocks[pair->block];
++		Ref<FileAccess> file = FileAccess::open(ShaderGLES3::BAKE_FILE, FileAccess::READ);
++		if (file.is_null()) {
++			return false;
++		}
++		file->seek(block.offset);
++		const Vector<uint8_t> packed = file->get_buffer(block.compressed);
++		LocalVector<uint8_t> text;
++		text.resize(block.raw);
++		if (packed.size() != int64_t(block.compressed) ||
++				Compression::decompress(text.ptr(), block.raw, packed.ptr(), packed.size(), Compression::MODE_ZSTD) != int64_t(block.raw)) {
++			WARN_PRINT_ONCE("Cannot read the baked Compatibility shaders, using original GLSL.");
++			return false;
++		}
++		r_vertex = String::utf8((const char *)text.ptr() + pair->vertex, pair->vertex_size);
++		r_fragment = String::utf8((const char *)text.ptr() + pair->fragment, pair->fragment_size);
++		return true;
++	}
++
++private:
++	BakedShaders() {
++		if (!FileAccess::exists(ShaderGLES3::BAKE_FILE)) {
++			return;
++		}
++		Ref<FileAccess> file = FileAccess::open(ShaderGLES3::BAKE_FILE, FileAccess::READ);
++		if (file.is_null() || !load(**file)) {
++			WARN_PRINT("The baked Compatibility shaders are corrupt, using original GLSL.");
++			blocks.clear();
++			pairs.clear();
++			digest = String();
++		}
++	}
++
++	bool load(FileAccess &p_file) {
++		constexpr uint64_t header = 44, block_size = 8, pair_size = 52, max_raw = 64 << 20;
++		const uint64_t length = p_file.get_length();
++		if (length < header || p_file.get_32() != ShaderGLES3::BAKE_MAGIC) {
++			return false;
++		}
++		const Vector<uint8_t> hash = p_file.get_buffer(32);
++		const uint64_t block_count = p_file.get_32();
++		const uint64_t pair_count = p_file.get_32();
++		uint64_t offset = header + block_count * block_size + pair_count * pair_size;
++		if (hash.size() != 32 || offset > length) {
++			return false;
++		}
++		for (uint64_t i = 0; i < block_count; i++) {
++			Block block{ offset, p_file.get_32(), p_file.get_32() };
++			offset += block.compressed;
++			if (block.raw > max_raw) {
++				return false;
++			}
++			blocks.push_back(block);
++		}
++		if (offset != length) {
++			return false;
++		}
++		for (uint64_t i = 0; i < pair_count; i++) {
++			const Vector<uint8_t> key = p_file.get_buffer(32);
++			Pair pair{ p_file.get_32(), p_file.get_32(), p_file.get_32(), p_file.get_32(), p_file.get_32() };
++			if (key.size() != 32 || pair.block >= blocks.size() ||
++					uint64_t(pair.vertex) + pair.vertex_size > blocks[pair.block].raw ||
++					uint64_t(pair.fragment) + pair.fragment_size > blocks[pair.block].raw) {
++				return false;
++			}
++			pairs.insert(String::hex_encode_buffer(key.ptr(), 32), pair);
++		}
++		digest = String::hex_encode_buffer(hash.ptr(), 32);
++		return true;
++	}
++};
++} // namespace
  
  static String _mkid(const String &p_id) {
  	String id = "m_" + p_id.replace("__", "_dus_");
-@@ -140,6 +138,10 @@
+@@ -140,6 +241,10 @@
  	feedbacks = p_feedback;
  	feedback_count = p_feedback_count;
  
@@ -69,23 +175,22 @@
  	StringBuilder tohash;
  	tohash.append("[Vertex]");
  	tohash.append(p_vertex_code ? String::utf8(p_vertex_code) : "");
-@@ -154,6 +156,25 @@
+@@ -154,6 +259,24 @@
  	const String &version = String::utf8((const char *)glGetString(GL_VERSION));
  	tohash.append(version.is_empty() ? "unknown" : version);
  
 +	// Keep native program binaries separate across packs and compiler settings.
-+	const String manifest = String(BAKE_ROOT) + ".digest";
 +	capture_dir = OS::get_singleton()->get_environment("GODOT_LLVM_GLES3_CAPTURE");
 +	if (!capture_dir.is_empty() && (!capture_dir.is_absolute_path() || !DirAccess::dir_exists_absolute(capture_dir))) {
 +		WARN_PRINT_ONCE("GODOT_LLVM_GLES3_CAPTURE must point to an existing absolute directory.");
 +		capture_dir = String();
 +	}
-+	if (FileAccess::exists(manifest) && OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_IR") != "off") {
-+		const String digest = FileAccess::get_file_as_string(manifest);
-+		has_baked_shaders = digest.length() == 64 && digest.is_valid_hex_number(false);
++	if (OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_IR") != "off") {
++		const BakedShaders &baked = BakedShaders::get();
++		has_baked_shaders = !baked.pairs.is_empty();
 +		if (has_baked_shaders) {
-+			tohash.append("[godot-llvm/glsl/1]");
-+			tohash.append(digest);
++			tohash.append("[godot-llvm/glsl/2]");
++			tohash.append(baked.digest);
 +		}
 +	}
 +	if (has_baked_shaders || !capture_dir.is_empty()) {
@@ -95,7 +200,7 @@
  	base_sha256 = tohash.as_string().sha256_text();
  }
  
-@@ -165,21 +186,27 @@
+@@ -165,21 +288,27 @@
  	return version_owner.make_rid(version);
  }
  
@@ -127,7 +232,7 @@
  		}
  	}
  	if (p_version->uniforms.size()) {
-@@ -190,7 +217,13 @@
+@@ -190,7 +319,13 @@
  	}
  
  	builder.append("\n"); //make sure defines begin at newline
@@ -142,7 +247,7 @@
  	builder.append(variant_defines[p_variant]);
  	builder.append("\n");
  	for (int j = 0; j < p_version->custom_defines.size(); j++) {
-@@ -199,7 +232,7 @@
+@@ -199,7 +334,7 @@
  	builder.append("\n"); //make sure defines begin at newline
  
  	// Optional support for external textures.
@@ -151,7 +256,7 @@
  		builder.append("#extension GL_OES_EGL_image_external : enable\n");
  		builder.append("#extension GL_OES_EGL_image_external_essl3 : enable\n");
  	} else {
-@@ -209,7 +242,7 @@
+@@ -209,7 +344,7 @@
  	// Insert multiview extension loading, because it needs to appear before
  	// any non-preprocessor code (like the "precision highp..." lines below).
  	builder.append("#ifdef USE_MULTIVIEW\n");
@@ -160,7 +265,7 @@
  		builder.append("#if defined(GL_OVR_multiview2)\n");
  		builder.append("#extension GL_OVR_multiview2 : require\n");
  		builder.append("#elif defined(GL_OVR_multiview)\n");
-@@ -231,7 +264,7 @@
+@@ -231,7 +366,7 @@
  	// Default to highp precision unless specified otherwise.
  	builder.append("precision highp float;\n");
  	builder.append("precision highp int;\n");
@@ -169,7 +274,7 @@
  		builder.append("precision highp sampler2D;\n");
  		builder.append("precision highp samplerCube;\n");
  		builder.append("precision highp sampler2DArray;\n");
-@@ -317,7 +350,131 @@
+@@ -317,7 +452,125 @@
  	glUseProgram(0);
  }
  
@@ -218,14 +323,8 @@
 +}
 +
 +bool ShaderGLES3::_try_baked_program(GLuint &r_program, GLuint &r_vertex, GLuint &r_fragment, const String &p_key, uint64_t p_specialization) {
-+	const String path = String(ShaderGLES3::BAKE_ROOT).path_join(p_key);
-+	if (!FileAccess::exists(path)) {
-+		return false;
-+	}
-+	const String pair = FileAccess::get_file_as_string(path);
-+	const String separator = ShaderGLES3::STAGE_SEPARATOR;
-+	const int split = pair.find(separator);
-+	if (split <= 0) {
++	String vertex_code, fragment_code;
++	if (!BakedShaders::get().read(p_key, vertex_code, fragment_code)) {
 +		return false;
 +	}
 +	auto compile = [](GLenum p_kind, const String &p_code) -> GLuint {
@@ -244,8 +343,8 @@
 +		}
 +		return shader;
 +	};
-+	const GLuint vertex = compile(GL_VERTEX_SHADER, pair.left(split));
-+	const GLuint fragment = compile(GL_FRAGMENT_SHADER, pair.substr(split + separator.length()));
++	const GLuint vertex = compile(GL_VERTEX_SHADER, vertex_code);
++	const GLuint fragment = compile(GL_FRAGMENT_SHADER, fragment_code);
 +	if (vertex && fragment) {
 +		const GLuint program = glCreateProgram();
 +		glAttachShader(program, vertex);
@@ -301,7 +400,7 @@
  	spec.id = glCreateProgram();
  	spec.ok = false;
  	GLint status;
-@@ -421,22 +578,7 @@
+@@ -421,22 +674,7 @@
  	glAttachShader(spec.id, spec.frag_id);
  	glAttachShader(spec.id, spec.vert_id);
  
@@ -325,7 +424,7 @@
  	glLinkProgram(spec.id);
  
  	glGetProgramiv(spec.id, GL_LINK_STATUS, &status);
-@@ -607,19 +749,7 @@
+@@ -607,19 +845,7 @@
  			Version::Specialization specialization;
  
  			specialization.id = glCreateProgram();
@@ -346,7 +445,7 @@
  			glProgramBinary(specialization.id, variant_format, variant_bytes.ptr(), variant_bytes.size());
  
  			GLint link_status = 0;
-@@ -715,7 +845,7 @@
+@@ -715,7 +941,7 @@
  
  void ShaderGLES3::_initialize_version(Version *p_version) {
  	ERR_FAIL_COND(p_version->variants.size() > 0);
