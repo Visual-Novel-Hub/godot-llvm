@@ -14,7 +14,9 @@ For Android Vulkan exports, rebuild the [shader cache](android.md#graphics-drive
 For upgrades from 0.4.0, this also adds [recursive calls that resume after a child returns](runtime.md#recursion-with-work-after-the-call).
 If you are coming from ABI 16, follow the [project migration steps](project.md#upgrading-from-abi-16) first.
 
-The editor includes LLVM. You can open projects and export packs without installing Rust, Python or a separate LLVM toolchain.
+The editor includes the [GDScript compiler](gdscript.md) and its LLVM library. You can open projects and export packs without installing Rust, Python or a separate LLVM toolchain.
+
+The release editors omit the [shader compiler](shaders.md), which uses MLIR. Build from source to use it.
 
 For WebGPU, use the [runtime export](web.md#use-a-release-editor) with either ZIP.
 The [GPU guide](gpu.md) lists the optional components that require a source build.
@@ -26,7 +28,7 @@ The [GPU guide](gpu.md) lists the optional components that require a source buil
 3. Open the app. It has an ad hoc signature and no Apple notarization. If macOS blocks it, review
    [Apple's instructions](https://support.apple.com/en-us/102445) and verify the source before opening it.
 
-Check the executable from Terminal. This build supports Metal and OpenGL.
+Run the executable from Terminal. This build supports Metal and OpenGL.
 
 ```sh
 editor="/Applications/Godot LLVM.app/Contents/MacOS/Godot"

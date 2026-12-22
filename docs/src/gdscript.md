@@ -1,5 +1,7 @@
 # GDScript support
 
+The GDScript compiler uses LLVM to compile functions ahead of time for the CPU. Shaders use a separate [compiler based on MLIR](shaders.md).
+
 The compiler selects a path for each function. By default a script can contain both native and VM functions.
 [Strict mode](settings.md#strict-mode) rejects VM functions at export and missing native bindings at load time.
 

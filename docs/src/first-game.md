@@ -43,7 +43,7 @@ The game checks 343 combinations of integer inputs and one call that requires a 
 The native trace contains 344 returns from `mul_add`.
 The test project enables [full bytecode](settings.md#full-bytecode) so the VM run uses the same executable and pack. The environment variable changes which code runs.
 
-The test also pairs an old template with a changed script. A fingerprint error in `mismatch.log` confirms that the template rejected the changed pack.
+The test also pairs an old template with a changed script. A fingerprint error in `mismatch.log` shows that the template rejected the changed pack.
 A fingerprint error in the normal run indicates a [build problem](troubleshooting.md).
 
 The test configuration disables many engine modules. [Build a full editor](project.md) before you import your own game.

@@ -19,6 +19,7 @@ in the preset to build only for devices. Intel simulators are unsupported.
 For your own project, create an iOS export preset. Set a bundle identifier and a minimum
 iOS version of 15.0 or later. Set an application icon and enable ETC2/ASTC import in
 **Project Settings → Rendering → Textures → VRAM Compression**.
+
 For the simulator, set `rendering/renderer/rendering_method.mobile` to `gl_compatibility`.
 This setting also applies to devices that use the same pack. To test Mobile or
 Forward+ on a physical device, export a separate pack with that renderer selected.
@@ -87,4 +88,4 @@ then choose **Product → Run** with the matching configuration. For simulator t
 install the corresponding runtime in Xcode and select an ARM64 simulator.
 Check the startup log for the active renderer. If it reports `Apple Software Renderer`,
 the CPU draws the scene. Use that run to check startup, navigation and script behavior.
-Measure frame times and verify Metal effects on a physical device.
+Measure frame times and check Metal effects on a physical device.

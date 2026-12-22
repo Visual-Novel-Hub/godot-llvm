@@ -5,8 +5,13 @@ For a packaged desktop editor, [install from a release](install.md).
 
 See [GPU support](gpu.md) for target drivers and editor options.
 Use `webgpu=yes` on a desktop editor for the [WGSL baker](web.md#bake-shaders-in-the-editor).
-Editors with RenderingDevice include the [experimental shader compiler](development.md#compile-shader-stages-with-mlir) by default.
-Set `GODOT_LLVM_SHADER_IR=off` before building to omit it and its dependencies.
+
+The editor contains two compilers.
+
+- The [GDScript compiler](gdscript.md) uses LLVM. Every build includes it.
+- The experimental [shader compiler](shaders.md) uses MLIR. Editors with RenderingDevice include it by default.
+
+Set `GODOT_LLVM_SHADER_IR=off` before building to omit the shader compiler and its dependencies.
 
 ## 1. Get the sources
 
@@ -29,8 +34,8 @@ For macOS and Linux, install the tools in the table.
 | Rust and Cargo | A stable toolchain with Rust 2024 support |
 | Python | Python 3.14 or later with `venv`, `pip` and `compression.zstd`. Python 3.12 and 3.13 require `zstandard` in the build environment. |
 | `patch` | A command that accepts `-p1` |
-| LLVM | 23.1.x with `llvm-config`, headers, the shared library and backends for your targets |
-| MLIR and SPIRV-Tools | For the default shader compiler, install the LLVM 23.1 MLIR headers and shared library, `spirv-opt` and `spirv-val`. Keep Godot’s bundled glslang enabled. |
+| LLVM | For the GDScript compiler, 23.1.x with `llvm-config`, headers, the shared library and backends for your targets |
+| MLIR and SPIRV-Tools | For the shader compiler, install the LLVM 23.1 MLIR headers and shared library, `spirv-opt` and `spirv-val`. Keep Godot’s bundled glslang enabled. |
 | Clang | `clang++` version 23 for the frame operations |
 | Godot build tools | [macOS with Xcode](https://docs.godotengine.org/en/stable/engine_details/development/compiling/compiling_for_macos.html) or [Linux with development libraries](https://docs.godotengine.org/en/stable/engine_details/development/compiling/compiling_for_linuxbsd.html) |
 
@@ -104,7 +109,7 @@ On Windows, use the [MSVC build tools](https://docs.godotengine.org/en/stable/en
 Rust stable for MSVC, Git Bash with `patch` and Python 3.14. Download the
 [LLVM 23.1.7 x64 development archive](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.xz).
 Extract it into a directory without spaces. Set `LLVM_SYS_231_PREFIX` to the directory containing `bin/llvm-config.exe` and `lib/LLVM-C.lib`.
-The following Git Bash example uses only the LLVM C library and disables MLIR.
+The following Git Bash example uses only the LLVM C library. It builds the GDScript compiler and omits the shader compiler.
 
 ```sh
 set -o pipefail

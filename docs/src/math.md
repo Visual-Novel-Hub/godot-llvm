@@ -48,7 +48,7 @@ LLVM 23 has intrinsics for the three hyperbolic functions above. The target may 
 ## Math modes
 
 Set `GODOT_LLVM_FAST_MATH` before starting the editor. The default is `balanced`.
-The editor reads the setting once and uses it for both release scripts and MLIR shaders.
+The editor reads the setting once and uses it for both compilers. It applies to LLVM code for release scripts and to MLIR code for shaders.
 For example, to test faster math on an Android export, run
 
 ```sh
@@ -56,11 +56,11 @@ GODOT_LLVM_FAST_MATH=fast GODOT_LLVM_SHADER_IR=on \
   "$editor" --path "$project" --export-pack Android "$PWD/game.zip"
 ```
 
-| Mode | GDScript release | MLIR shaders |
+| Mode | GDScript release (LLVM) | Shaders (MLIR) |
 |---|---|---|
 | `strict` | Omit optional fast-math flags. | Mark eligible floating-point arithmetic with `NoContraction`. Explicit `fma` calls remain fused. |
 | `balanced` | Permit multiply-add contraction for single-precision vector math. Round GDScript double multiplication and addition separately. | Preserve source precision and contraction controls. |
-| `fast` | Permit reassociation and contraction including doubles, reciprocal division and approximations for selected LLVM math intrinsics. | At O2 and O3, fuse eligible single-use float32 products and sums and narrow eligible medium or low precision chains in Vulkan stages that already require Float16. |
+| `fast` | Permit reassociation and contraction including doubles, reciprocal division and approximations for selected LLVM math intrinsics. | At O2 and O3, fuse eligible single-use float32 products and sums. Narrow eligible medium or low precision chains in Vulkan stages that already require Float16. |
 
 Debug script exports omit fast-math flags in all modes. The compiler never assumes all values are finite.
 Even a small rounding difference can change a branch, a pixel or an animation at a `fposmod` boundary.
@@ -68,7 +68,7 @@ Compare outputs and frame times on your target before shipping `fast`.
 Math mode is independent of `godot_llvm/export/strict`, which controls compiler fallback.
 
 Changing the mode invalidates the shader cache key. Restart the editor, export again and relink the template.
-Regenerate training profiles after a mode change. The optional [MLIR backend](development.md#compile-shader-stages-with-mlir) requires a source build.
+Regenerate training profiles after a mode change. The [shader compiler](shaders.md) requires a source build.
 
 ## Integers and booleans
 

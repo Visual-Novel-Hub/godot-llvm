@@ -1,9 +1,14 @@
 ---
 name: godot-llvm
-description: Install godot-llvm from a GitHub release or build the patched Godot 4.8 editor from source. Use for GDScript AOT, environment variables, fast math, LTO, PGO, GPU drivers, MLIR shaders, WebGPU, WebGL 2, strict mode and export errors on macOS, Linux, Windows, Android, iOS or Web.
+description: Install godot-llvm, a GDScript compiler (LLVM) and shader compiler (MLIR) for Godot 4.8, from a GitHub release or from source. Use for GDScript AOT and MLIR shaders. Also use for environment variables, fast math, LTO, PGO, GPU drivers, WebGPU, WebGL 2 and strict mode. Covers export errors on macOS, Linux, Windows, Android, iOS or Web.
 ---
 
 # Build a Godot game with godot-llvm
+
+godot-llvm contains two compilers. Both run in the editor.
+
+- The GDScript compiler uses LLVM. It compiles scripts for the CPU. Release and source-built editors include it.
+- The shader compiler uses MLIR. It compiles shader stages to SPIR-V for the GPU. Only source-built editors with RenderingDevice include it.
 
 ## Identify the game and build host
 
@@ -36,6 +41,7 @@ If the asset is missing or the game requires other modules or renderers, check t
 Follow [source installation](../../../docs/src/build-from-source.md) for the host commands.
 Use the checkout containing `scripts/build.py`, three directories above this skill, or clone
 `https://github.com/Visual-Novel-Hub/godot-llvm.git` outside the game.
+
 Check Python 3.14 with Zstandard, venv, patch, Rust 2024, LLVM 23.1, Clang 23 and the target backends.
 For Python 3.12 or 3.13 install `zstandard` in the build venv. On Windows follow the MSVC section for `LLVM-C.dll`.
 Set `LLVM_SYS_231_PREFIX` to the LLVM installation root when necessary.
@@ -48,9 +54,9 @@ Use the exact engine directory printed by `python3 scripts/build.py --prepare` f
 Changing patches can produce a new directory even when the Godot version stays the same.
 
 1. Keep the current engine directory and every build still needed for a running editor, another build, a requested comparison or a deliverable. Check paths before cleanup, including the selected editor and linked templates.
-2. Inspect only direct child directories of `target/` whose entire name matches `godot-[0-9]+\.[0-9]+(-[0-9]+)?-[0-9a-f]{12}`. Confirm each contains Godot's `SConstruct` and `version.py`. Skip links, junctions, mounts, separate checkouts and trees with local edits or files of uncertain origin.
-3. Remove each confirmed obsolete generated tree by its exact path. Preserve the rest of `target/`, including Cargo outputs, the venv, SPIRV-Tools, profiles, logs and game exports. Never use a wildcard deletion or `cargo clean` for this task.
-4. Verify that the current build still exists. Report removed directories and any old trees retained for a specific reason.
+2. Inspect only direct child directories of `target/` whose entire name matches `godot-[0-9]+\.[0-9]+(-[0-9]+)?-[0-9a-f]{12}`. Check that each contains Godot's `SConstruct` and `version.py`. Skip links, junctions, mounts, separate checkouts and trees with local edits or files of uncertain origin.
+3. Remove each obsolete generated tree by its exact path. Preserve the rest of `target/`, including Cargo outputs, the venv, SPIRV-Tools, profiles, logs and game exports. Never use a wildcard deletion or `cargo clean` for this task.
+4. Check that the current build still exists. Report removed directories and any old trees retained for a specific reason.
 
 ## Configure the environment
 
@@ -67,13 +73,15 @@ Use the same settings for pack export and final packaging. Re-export and relink 
 | `GODOT_LLVM_FEATURES` | Preset | Keep [CPU flags or `native`](../../../docs/src/settings.md#cpu-features) identical for export and template build. Use `native` only for matching hardware. |
 
 Debug scripts use O0 without LTO or optional fast-math flags. Check [LTO](../../../docs/src/optimization.md#merge-script-modules) against the manifest, ignoring stale files.
+
 For PGO, use `GODOT_LLVM_PROFILE_GENERATE=1` for training, `GODOT_LLVM_PROFILE_OUT` for the run and `GODOT_LLVM_PROFILE_USE` for the final export.
 Do not combine generation and use. The MLIR profile adds `.shaders` to the base path. Regenerate profiles after changing math mode or compiler version.
+
 Use `GODOT_LLVM_REPORT_TYPES=1` for export diagnostics. Disable tracing before measuring performance.
 
 ### Choose a fast math mode
 
-Set `GODOT_LLVM_FAST_MATH` before starting the editor. It reads the value once for release GDScript and MLIR shaders.
+Set `GODOT_LLVM_FAST_MATH` before launching the editor. It reads the value once for release GDScript and MLIR shaders.
 Use the same mode for every export of a game. The [math guide](../../../docs/src/math.md#math-modes) describes the precision guarantees.
 
 | Mode | When to use it | Effect |
@@ -88,6 +96,7 @@ GODOT_LLVM_FAST_MATH=fast "$editor" --headless --path "$project" --export-pack "
 
 In PowerShell, set `$env:GODOT_LLVM_FAST_MATH = "fast"` before launching the editor.
 After a change, restart the editor, re-export, relink and regenerate training profiles. The mode changes the release fingerprint and shader cache key.
+
 Compare against `balanced` on the target device. Check branch decisions, animation wrapping near `fposmod` boundaries, rendered pixels and frame times.
 Report the selected mode and any observed differences. Keep `godot_llvm/export/strict` unchanged when comparing math modes.
 
@@ -117,9 +126,9 @@ Compatibility lacks RenderingDevice compute. Report any missing effect or comput
 ### Compile GPU shaders
 
 Treat GDScript AOT, MLIR shader compilation and WGSL baking as separate options.
-Release editors include LLVM for GDScript. They omit the optional shader compiler and baker.
+Release editors include LLVM for GDScript. They omit the shader compiler and the WGSL baker.
 
-1. For MLIR shaders, follow the [compiler recipe](../../../docs/src/development.md#compile-shader-stages-with-mlir).
+1. For MLIR shaders, [build an MLIR editor](../../../docs/src/shaders.md#build-an-mlir-editor).
 2. Check bundled glslang, LLVM 23.1 with MLIR headers and shared library, `spirv-opt` and `spirv-val`.
 3. Keep the default `GODOT_LLVM_SHADER_IR=on` for the editor build and launch. Only `on` and `off` are valid.
 4. Set `GODOT_LLVM_SHADER_TRACE=1` to inspect uncached stages. Set `GODOT_LLVM_SHADER_DUMP` to an existing directory for intermediates. Use `GODOT_LLVM_SHADER_WORKER=0` for a macOS CLI comparison.
@@ -129,10 +138,11 @@ For [Compatibility](../../../docs/src/gpu.md#bake-compatibility-shaders), use an
 
 Desktop and mobile RenderingDevice stages use SPIR-V 1.6 with Vulkan 1.3. WebGPU uses SPIR-V 1.3 with Vulkan 1.1 and Tint.
 For older Vulkan devices, set `godot_llvm/shader/vulkan_version` (`1.1`, `1.2` or `1.3`) and `godot_llvm/shader/spirv_version` (`auto` or `1.3` to `1.6`) in the project, or `GODOT_LLVM_VULKAN_VERSION` and `GODOT_LLVM_SPIRV_VERSION` for both the export and the game. The driver stops on an unsupported device or combination.
+
 Normal mode permits glslang fallback. Strict mode rejects unsupported stages.
 Use `GODOT_LLVM_SHADER_IR=off` for a glslang comparison in normal mode only.
 Keep strict mode when the user requires it.
-On Metal, run the [GPU tests](../../../docs/src/development.md#compile-shader-stages-with-mlir) with a graphics session.
+On Metal, run the [GPU tests](../../../docs/src/development.md#test-the-shader-compiler) with a graphics session.
 Report shader profile counts separately from GPU timings.
 
 ## Prepare the game and template
@@ -154,6 +164,7 @@ mkdir -p "$out"
 
 Check the game for a custom `godot_llvm/export/generated_directory`. Adjust `gen` if necessary.
 Check that `godot_llvm/export/enabled` permits AOT. The default is true.
+
 Use a full editor with the game's modules. The smoke test disables many modules.
 A stock editor cannot emit the link inputs.
 
@@ -234,6 +245,7 @@ If the user requests PGO, follow [training and final export](../../../docs/src/o
 
 Run the desktop game with `GODOT_LLVM_TRACE=1`. For [ABI 17](../../../docs/src/settings.md#execution-modes), only a full-bytecode build supports comparison with `GODOT_LLVM_DISABLE=1` on the same pack. Check the manifest for `godot-llvm/17-full` before using that switch.
 Check for native returns and fingerprint errors. Disable tracing for timings.
+
 For Android, inspect the final package ABIs and signing status. Test on an available device.
 For Web, serve the output over HTTP. Check the browser console and cross-origin isolation for threads.
 

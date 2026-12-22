@@ -1,6 +1,6 @@
 # Web
 
-The desktop editor emits WebAssembly objects. Emscripten links them into a Web template.
+The GDScript compiler uses LLVM to emit WebAssembly objects. Emscripten links them into a Web template.
 The editor then exports HTML, JavaScript, WebAssembly and game data.
 
 ## Export with WebGPU
@@ -8,6 +8,7 @@ The editor then exports HTML, JavaScript, WebAssembly and game data.
 The godot-llvm Web template enables WebGPU by default. It runs Godot's RenderingDevice
 on the game canvas. Forward+ and Mobile keep their renderer. A Compatibility project
 uses Mobile on WebGPU. An explicit Mobile Web override takes precedence over Forward+.
+
 The current Mobile pipelines need at least nine storage buffers per shader stage.
 Forward+ needs at least five storage textures per shader stage. If these limits are
 too low or the browser cannot acquire a WebGPU device before startup, the default
@@ -45,8 +46,8 @@ See [GPU support](gpu.md#renderer-features) before you change renderers.
 
 For baked WGSL, build the desktop editor with `webgpu=yes` and an active
 RenderingDevice backend. This also builds `wgsl_convert_cli` next to the editor
-using Bash and a C++20 compiler. To use the MLIR shader backend, install the
-[shader compiler prerequisites](development.md#compile-shader-stages-with-mlir).
+using Bash and a C++20 compiler. To use the shader compiler, install
+[MLIR and its other dependencies](shaders.md#build-an-mlir-editor).
 This example targets Apple Silicon.
 
 ```sh
@@ -84,9 +85,10 @@ that rely on Forward+ effects such as SSAO or volumetric fog. Mobile omits these
 
 ### Shader conversion
 
-The baker targets SPIR-V 1.3 and Vulkan 1.1. The [optional MLIR compiler](gpu.md#mlir-stages-and-limits)
+The baker targets SPIR-V 1.3 and Vulkan 1.1. The optional [shader compiler](shaders.md) uses MLIR. It
 optimizes the linked shader before emission. Both the native baker and the Web template
 adapt descriptors, builtins and synchronization for WebGPU, then use Tint to write WGSL.
+
 The PCK includes the baked shader cache and its compiler key. Test custom shaders on
 the target adapter. Tint can reject native features such as 16-bit integers and image
 atomics. Pair shared-memory fences with a uniform workgroup barrier when required.
@@ -114,7 +116,9 @@ The WebGPU driver starts with a limit of five presented frames awaiting GPU
 completion. Every quarter second it uses the recent completion rate to budget roughly 32 ms of work.
 The queue has 5 to 24 slots.
 This lets fast scenes keep rendering when the browser delivers notifications
-in batches. When the queue fills, the Web main loop yields to the browser
+in batches.
+
+When the queue fills, the Web main loop yields to the browser
 before starting another frame. Resource uploads do not consume frame slots.
 The budget is not a guarantee of display latency.
 
@@ -125,7 +129,9 @@ WebGPU automatically adjusts post-processing for viewports with at least
 six million internal 3D pixels, including native 3840 × 2160. It uses linear
 glow upscaling. For the default half-size Medium SSAO with two blur passes,
 it uses Low SSAO with one blur pass. This can soften contact shadows and
-change the appearance of glow. The profile keeps the 3D resolution and the
+change the appearance of glow.
+
+The profile keeps the 3D resolution and the
 set of enabled effects. The driver checks each viewport when it configures the buffers.
 A small mirror or a smaller 3D scene on a 4K canvas keeps its original settings.
 
@@ -140,6 +146,7 @@ does not apply these WebGPU settings.
 
 Use the [desktop editor and shell variables](project.md).
 Check that LLVM includes `WebAssembly`. Activate [Emscripten](https://emscripten.org/docs/getting_started/downloads.html) in the shell that builds the template.
+
 WebGPU requires the Emscripten `emdawnwebgpu` port. The first build can download it.
 The project used Emscripten 6.0.13 for its Web tests. Use `webgpu=no` on the manual
 template build to keep a WebGL-only export.
@@ -223,13 +230,15 @@ For debug exports, change the [profile settings](settings.md#profiles) and use t
 
 ## Source revisions
 
-The build verifies a source overlay in `vendor/godot-webgpu-aea82c7.tar.gz`.
+The build checks a source overlay in `vendor/godot-webgpu-aea82c7.tar.gz`.
 It contains the new driver files, the native converter sources and vendored
 dependencies from the [Godot WebGPU port](https://github.com/Ayia-Anna/godot/compare/1c4f1d9768e72354a9f2608d2cf708d095692914...aea82c7524a4e33c66395586802075954a837e38).
-The build also verifies `vendor/tint-5dab2ad.tar.gz`, a source subset of
+
+The build also checks `vendor/tint-5dab2ad.tar.gz`, a source subset of
 [Dawn](https://dawn.googlesource.com/dawn/+/5dab2ad9bf63d48328f73f8c11b4d740ee57199e).
 `scripts/vendor_tint.py` packages the SPIR-V reader and WGSL writer from a configured
 Dawn Ninja build. The archive includes the upstream license and authors.
+
 Patch 0033 connects Tint to the host converter and browser runtime.
 Patches 0017–0019 integrate the renderer, baker and Web platform into Godot 4.8.
 Patches 0020–0024 cover audio shutdown, skeleton buffers, frame pacing, large viewports and renderer selection. See `thirdparty/README.md` and the adjacent
