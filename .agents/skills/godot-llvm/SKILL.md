@@ -26,7 +26,7 @@ Keep signing credentials out of logs and version control.
 
 Follow [release installation](../../../docs/src/install.md). Check the requested tag or the latest stable
 [GitHub release](https://github.com/Visual-Novel-Hub/godot-llvm/releases) for a matching asset.
-For example, `v0.14.1-480` pairs godot-llvm 0.14.1 with Godot 4.8.0.
+For example, `v0.14.2-480` pairs godot-llvm 0.14.2 with Godot 4.8.0.
 Extract into a separate directory and preserve any existing Godot installation.
 
 - Apple Silicon on macOS 26+ uses `godot-llvm-macos-arm64.zip`. Keep the app bundle intact. Set `editor` to its `Contents/MacOS/Godot`.
