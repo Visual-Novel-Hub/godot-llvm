@@ -41,7 +41,9 @@ The shader compiler targets SPIR-V 1.6 and Vulkan 1.3 for desktop and mobile by 
 
 ### Export a WebGPU game
 
-Use a [matching checkout and editor](docs/src/install.md#build-a-game-with-the-downloaded-editor).
+With the [release templates](docs/src/web.md#use-the-installed-templates), export the Web preset from the editor. The game uses WebGPU with a WebGL 2 fallback.
+You need no Emscripten, and GDScript runs on the VM.
+To compile GDScript to WebAssembly, use a [matching checkout and editor](docs/src/install.md#optional-link-a-template-for-your-game).
 Activate Emscripten. Use an existing Web preset.
 
 ```sh
@@ -83,23 +85,29 @@ Rendering, physics and engine calls still cost time. In the [Metal demo](benchma
 
 ## How it works
 
-1. Download the custom Godot editor or build it from source.
-2. Export your game. The GDScript compiler uses LLVM to compile eligible functions. The editor writes the game pack.
+1. Download the Godot editor and the export templates from a release.
+2. Export your game. The GDScript compiler uses LLVM to compile eligible functions. The editor links them into a library that ships with the game.
 3. If you use the shader compiler, bake the shaders into the pack during the same export. MLIR optimizes eligible stages.
-4. Link the compiled functions into a custom Godot template for each target. Ship it with the matching game data.
 
-The executable includes class metadata. The exporter omits GDScript files from the pack.
+The library includes class metadata. The exporter omits GDScript files from the pack.
+You can also [link the compiled functions into a template](docs/src/install.md#optional-link-a-template-for-your-game) for one game. Web and iOS need this for native GDScript.
 By default, only functions that need the virtual machine (VM) retain bytecode.
 
 Choose [strict mode](docs/src/settings.md#strict-mode) to remove the interpreter or [full bytecode](docs/src/settings.md#full-bytecode) to compare native and VM execution.
 For an existing build, follow the [ABI 17 upgrade steps](docs/src/project.md#upgrading-from-abi-16).
-Players need no LLVM, MLIR or Rust. After script changes, export again and relink the template.
+Players need no LLVM, MLIR or Rust. After script changes, export again.
 
 ## Install from a release
 
-Choose your host's editor ZIP under [Releases](https://github.com/Visual-Novel-Hub/godot-llvm/releases).
-Install `godot-llvm-export-templates.tpz` from the same release and [export your game](docs/src/install.md#export-a-game-with-the-downloads-only). You need no compiler or SDK for desktop and Web.
-The export contains native GDScript on Windows, macOS, Linux and Android. Web and iOS use the VM unless you [link a template](docs/src/install.md#build-a-game-with-the-downloaded-editor) for your game.
+1. Download the editor ZIP for macOS or Windows from [Releases](https://github.com/Visual-Novel-Hub/godot-llvm/releases).
+2. Download `godot-llvm-export-templates.tpz` from the same release and install it in the editor.
+3. [Export your game](docs/src/install.md#export-a-game-with-the-downloads-only).
+
+**There is nothing else to install.** LLVM, MLIR, Tint and the linker are inside the editor. You need no Rust, Python, compiler or copy of this repository.
+As in the standard Godot editor, Android also needs the JDK and Android SDK, and iOS needs Xcode.
+This applies to releases after 0.14.3.
+
+The export contains native GDScript on Windows, macOS, Linux and Android. Web and iOS use the VM unless you [link a template](docs/src/install.md#optional-link-a-template-for-your-game) for your game.
 
 ## Build from source
 
@@ -115,9 +123,10 @@ python3 scripts/verify.py
 This builds a minimal editor and runs the [sample game](tests/project/main.gd) in debug and release modes.
 Check for `debug passed` and `release passed`. [Read the traces](docs/src/first-game.md) to see which functions ran natively.
 
-## Export your own game
+## Link a template for your game
 
-[Prepare your project](docs/src/project.md), then choose the target.
+The release templates need none of these steps. For native GDScript on Web and iOS, or for a source build,
+[prepare your project](docs/src/project.md), then choose the target.
 
 | Target | Guide |
 |---|---|

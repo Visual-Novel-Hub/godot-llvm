@@ -1,32 +1,67 @@
 # Install from a release
 
-## Export a game with the downloads only
+Download the editor and the export templates. They contain everything the compilers need.
 
-You need two files from a release and no compiler, SDK or Rust toolchain.
-Releases after 0.14.3 include the second file.
+**You do not need to install** Rust, LLVM, MLIR, Clang, LLD, SPIRV-Tools, Tint, Python, Emscripten, the Android NDK or Visual Studio.
+You also do not need this repository or a template built for your game.
+
+> This applies to releases after 0.14.3. Release 0.14.3 has no templates, and its editor contains only the GDScript compiler.
+
+## Export a game with the downloads only
 
 1. Install the editor for [macOS](#apple-silicon-on-macos-26-or-later) or [Windows](#windows-x86-64).
 2. Download `godot-llvm-export-templates.tpz` from the same release.
 3. In the editor, open **Editor → Manage Export Templates**, choose the button for a TPZ file and select the download.
-4. Open **Project → Export**, add a preset and click **Export Project**.
+4. Open **Project → Export**, add a preset, leave **Custom Template** empty and click **Export Project**.
 
-The file contains the templates for Windows, Linux, macOS, Android, iOS, visionOS and Web.
-Android needs the Java and Android SDK paths and iOS needs Xcode, as in any Godot editor.
+After you change a script, repeat only step 4.
 
-The editor compiles GDScript with LLVM and places the result in a library next to the game:
+| Export | GDScript | Ship with the game | Also install |
+|---|---|---|---|
+| Windows x64 and ARM64 | Native | `godot_llvm.*.dll` next to the executable | Nothing |
+| Linux | Native | `libgodot_llvm.*.so` next to the executable | Nothing |
+| macOS | Native | Nothing, the library is inside the app | Nothing |
+| Android | Native | Nothing, the library is inside the APK or AAB | JDK 17 and the Android SDK. The editor can download both. |
+| Web | Godot's VM | Nothing | Nothing |
+| iOS, visionOS | Godot's VM | Nothing | Xcode |
+| Windows x86-32 | Godot's VM | Nothing | Nothing |
 
-| Export | GDScript | Extra file |
-|---|---|---|
-| macOS | Native | `libgodot_llvm.*.dylib` inside the app |
-| Windows x64 and ARM64 | Native | `godot_llvm.*.dll` next to the executable |
-| Linux | Native | `libgodot_llvm.*.so` next to the executable |
-| Android | Native | Inside the APK or AAB |
-| Web, iOS, visionOS, Windows x86-32 | Godot's VM | None |
+The standard Godot editor needs the same Android SDK and Xcode. If the Android SDK or JDK is missing, the **Export** window offers to set them up with **Setup Android Build**.
+You can also set existing paths under **Editor Settings → Export → Android**. An APK export does not use the NDK.
+Keep the exported files together. The game stops at startup if its library is missing.
+Shaders are compiled in the editor, so this table does not affect them. Web games use [WebGPU](web.md#use-the-installed-templates) with a WebGL 2 fallback.
 
-Ship the library together with the game. For native GDScript on Web and iOS, [link a template for your game](#build-a-game-with-the-downloaded-editor).
+For native GDScript on Web and iOS, [link a template for your game](#optional-link-a-template-for-your-game).
 
 > The templates use the folder `4.8.stable`, like the official ones. Installing them replaces the official
 > Godot 4.8 templates for every editor of this user. To go back, download the official templates again.
+
+### Install the templates and export from a terminal
+
+A TPZ is a ZIP archive with a `templates` folder. Copy its files into the folder of the editor's version.
+Use the `editor` variable from the installation steps below.
+
+```sh
+# macOS
+folder="$HOME/Library/Application Support/Godot/export_templates/4.8.stable"
+mkdir -p "$folder"
+unzip -jo godot-llvm-export-templates.tpz 'templates/*' -d "$folder"
+"$editor" --headless --path "$project" --import
+"$editor" --headless --path "$project" --export-release macOS "$PWD/game.zip"
+```
+
+```powershell
+# Windows
+$folder = "$env:APPDATA\Godot\export_templates\4.8.stable"
+New-Item -ItemType Directory -Force $folder | Out-Null
+Copy-Item godot-llvm-export-templates.tpz templates.zip
+Expand-Archive templates.zip -DestinationPath templates
+Copy-Item templates\templates\* $folder -Force
+& $editor --headless --path $project --import
+& $editor --headless --path $project --export-release "Windows Desktop" "$PWD\game.exe"
+```
+
+The last argument but one is the name of your preset.
 
 ## Choose an editor
 
@@ -44,7 +79,7 @@ For Android Vulkan exports, rebuild the [shader cache](android.md#graphics-drive
 For upgrades from 0.4.0, this also adds [recursive calls that resume after a child returns](runtime.md#recursion-with-work-after-the-call).
 If you are coming from ABI 16, follow the [project migration steps](project.md#upgrading-from-abi-16) first.
 
-The editor includes the [GDScript compiler](gdscript.md) and its LLVM library. You can open projects and export packs without installing Rust, Python or a separate LLVM toolchain.
+The ZIP contains all compilers and tools.
 
 | Component | macOS ZIP | Windows ZIP |
 |---|---|---|
@@ -53,7 +88,6 @@ The editor includes the [GDScript compiler](gdscript.md) and its LLVM library. Y
 | [Shader compiler](shaders.md) with MLIR and SPIRV-Tools | Yes | Yes |
 | LLD linker for the compiled scripts | Yes | Yes |
 
-Release 0.14.3 and earlier contain only the GDScript compiler.
 The [GPU guide](gpu.md) lists the optional components that require a source build.
 
 ## Apple Silicon on macOS 26 or later
@@ -73,7 +107,7 @@ editor="/Applications/Godot LLVM.app/Contents/MacOS/Godot"
 ## Windows x86-64
 
 Download [`godot-llvm-windows-x86_64.zip`](https://github.com/Visual-Novel-Hub/godot-llvm/releases/download/v0.14.3-480/godot-llvm-windows-x86_64.zip) and extract the entire archive.
-Extract all files into one folder. The editor starts the other programs from there. This build supports Vulkan and OpenGL.
+Extract all files into one folder. The editor starts the other programs from there. They need no Visual C++ Redistributable. This build supports Vulkan and OpenGL.
 For example, run these commands in PowerShell with the ZIP in Downloads.
 
 ```powershell
@@ -85,10 +119,11 @@ $editor = "$dir\godot.windows.editor.x86_64.console.exe"
 
 Launch `godot.windows.editor.x86_64.exe` for the graphical editor.
 
-## Build a game with the downloaded editor
+## Optional: link a template for your game
 
-Follow this section to put the compiled scripts into the game's executable. The installed templates need none of these steps.
-A linked template makes calls between scripts and the engine cheaper and is the only native option for Web and iOS.
+Most games do not need this section. The installed templates already run GDScript as native code on Windows, Linux, macOS and Android.
+Link a template to get native GDScript on Web or iOS, to make calls between scripts and the engine cheaper,
+or to ship an executable without the extra library. This path needs a compiler and the target's SDK.
 
 For this release, expect `4.8.stable.custom_build`. Keep the release tag with the editor path.
 The version string identifies the engine but does not include the godot-llvm version.

@@ -1,5 +1,8 @@
 # Android
 
+> **Using the [release templates](install.md#export-a-game-with-the-downloads-only)?** Export the APK from the editor. It runs GDScript as
+> native code. You need the JDK and the Android SDK, but no NDK or compiler. Skip the numbered steps on this page. They link a template for one game.
+
 Build one native library per Android ABI. Gradle combines the libraries into a template.
 The desktop editor uses the template to package the game.
 

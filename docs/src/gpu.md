@@ -29,10 +29,10 @@ The editor and game can use different drivers. Include the required driver and r
 | macOS, Intel | Vulkan via MoltenVK | OpenGL | Build from source. Metal requires arm64 in this tree. Use an Intel preset and template. |
 | Linux | Vulkan | OpenGL | Build the editor and [Linux template](desktop.md#macos-and-linux) from source. Check the Vulkan driver on the target. |
 | Windows | Vulkan, optional Direct3D 12 | OpenGL | The Windows ZIP uses `d3d12=no`. For Direct3D 12, build with its dependencies and `d3d12=yes`. See [Windows](desktop.md#windows). |
-| Android | Vulkan | OpenGL ES 3 | Build a library for each [Android ABI](android.md). Test the APK on the target GPU. |
+| Android | Vulkan | OpenGL ES 3 | Export an APK with the [release templates](install.md). Test the APK on the target GPU. |
 | iPhone and iPad, ARM64 | Metal | OpenGL ES 3 | [Export an Xcode project](ios.md) on macOS. Sign and run it on a device to check Metal. |
 | iOS Simulator on Apple Silicon | Unsupported | OpenGL ES 3 | Use the [simulator library](ios.md#choose-a-target) and select Compatibility for mobile. |
-| Web | WebGPU | WebGL 2 | Build a [Web template](web.md) with Emscripten. Check the browser log after startup. |
+| Web | WebGPU | WebGL 2 | Export with the [release templates](web.md#use-the-installed-templates). Check the browser log after startup. |
 
 Browser games use the Web row on every platform.
 The desktop option `webgpu=yes` adds a shader baker to the editor. It does not select WebGPU for a desktop game.

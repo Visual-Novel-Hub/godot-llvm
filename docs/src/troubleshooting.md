@@ -56,7 +56,7 @@ GODOT_LLVM_DISABLE=1 "$game" --headless --quit-after 60
 | `referenced script missing from export` | A linked class references an excluded script. | Check the preset’s resource selection and exclude filters. |
 | `godot-llvm: cannot load linked class` | The script or a dependency could not load. | Check the first missing path in the log, include the file in the preset and rebuild. |
 | `runtime GDScript compilation is disabled` | The game tried to compile source at runtime. | Move the code to a script included in the export or turn off [strict mode](settings.md#strict-mode) and rebuild. |
-| `GDScript runs on the VM because …` | The export log names the reason. The game works without native functions. | Install the [templates of the same release](install.md#export-a-game-with-the-downloads-only). For Web and iOS, [link a template](install.md#build-a-game-with-the-downloaded-editor). |
+| `GDScript runs on the VM because …` | The export log names the reason. The game works without native functions. | Install the [templates of the same release](install.md#export-a-game-with-the-downloads-only). For Web and iOS, [link a template](install.md#optional-link-a-template-for-your-game). |
 | `cannot load the compiled scripts from …` | The game starts without its library. | Copy the `godot_llvm` library next to the executable, or export again. |
 | `this template needs godot-llvm/…` | The library and the template come from different releases. | Install the TPZ that matches the editor and export again. |
 | `this pack requires a linked template` | A pack with native objects runs in a shared template. | Export the whole game instead of the pack, or link a template from the pack's objects. |

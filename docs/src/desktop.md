@@ -1,5 +1,8 @@
 # Desktop
 
+> **Using the [release templates](install.md#export-a-game-with-the-downloads-only)?** Skip this page. Export the game from the editor. It runs GDScript as
+> native code and needs no compiler or SDK. This page links the scripts into the executable instead.
+
 Start with the [host editor and shell variables](project.md). The commands below produce a runnable executable and a separate pack.
 Use a host with a toolchain for the target. An LLVM backend alone can emit objects, but the platform linker still needs its SDK.
 

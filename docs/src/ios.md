@@ -1,5 +1,8 @@
 # iOS
 
+> The [release templates](install.md#export-a-game-with-the-downloads-only) need only Xcode and run GDScript on the VM.
+> Follow this page for native GDScript.
+
 Build an Xcode project on macOS with Xcode and the iOS SDK installed.
 Use a [source-built editor](build-from-source.md) from the same checkout as the templates.
 Follow [Prepare your project](project.md) to set `editor`, `project` and `out`.

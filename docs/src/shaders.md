@@ -23,7 +23,8 @@ For levels, profiles and dumps, read [Shader optimization](shader-optimization.m
 
 ## Build an MLIR editor
 
-Install these dependencies first.
+The [release editors](install.md) include the shader compiler and its tools. Skip this section if you use one.
+For a source build, install these dependencies first.
 
 - MLIR headers and the MLIR shared library, from the same LLVM 23.1 installation as `llvm-config`.
 - `spirv-opt` and `spirv-val` from SPIRV-Tools.

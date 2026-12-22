@@ -1,5 +1,8 @@
 # Prepare your project
 
+> **Using the [release templates](install.md#export-a-game-with-the-downloads-only)?** Skip this page. Export the game from the editor. You need no
+> compiler, checkout or linked template. This page prepares a [linked template](install.md#optional-link-a-template-for-your-game).
+
 An **export preset** selects the target, resources and build options. The **export template** contains Godot, native functions, class metadata and any required VM bytecode. The **pack** contains assets, scenes, resource identifiers and the script fingerprint. Ship the matching template and pack together.
 
 ## Upgrading from ABI 16

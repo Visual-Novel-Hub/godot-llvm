@@ -30,18 +30,37 @@ For example, `v0.14.3-480` pairs godot-llvm 0.14.3 with Godot 4.8.0.
 Extract into a separate directory and preserve any existing Godot installation.
 
 - Apple Silicon on macOS 26+ uses `godot-llvm-macos-arm64.zip`. Keep the app bundle intact. Set `editor` to its `Contents/MacOS/Godot`.
-- Windows x86-64 uses `godot-llvm-windows-x86_64.zip`. Keep all executables beside `LLVM-C.dll`. Use the `.console.exe` wrapper for commands.
+- Windows x86-64 uses `godot-llvm-windows-x86_64.zip`. Keep all extracted files together. Use the `.console.exe` wrapper for commands.
 
 Run the selected executable with `--headless --version`. Record the release tag separately because the version output identifies only Godot.
-For a playable game without a toolchain, install `godot-llvm-export-templates.tpz` from the same release and use
-`--export-release` with no custom template in the preset. This is the default choice. The export contains native GDScript in a `godot_llvm` library for Windows, macOS, Linux and Android.
-Ship the library with the game. Web and iOS run GDScript on the VM. Read the `godot-llvm` lines of the export log and report which one applies. The templates share the folder `4.8.stable` with the official ones,
-so ask before you replace an existing installation. Link a template as described below for native Web or iOS code, or for the cheapest calls.
+Release editors after 0.14.3 contain LLVM, MLIR, SPIRV-Tools, Tint and LLD.
 
-The packaged editor includes LLVM. Rust, Clang and an LLVM installation are unnecessary for running it.
-If the asset is missing or the game requires other modules or renderers, check the source build option.
+### Export with the release downloads
+
+This is the default path for every game. It needs the editor ZIP and `godot-llvm-export-templates.tpz` from the same release, after 0.14.3.
+
+**Do not install or ask for anything else.** Do not install Rust, LLVM, MLIR, Clang, LLD, SPIRV-Tools, Tint, Python, Emscripten, the NDK or Visual Studio.
+Do not clone this repository, run `scripts/build.py` or link a template. Only these targets need a separate SDK, as in the standard Godot editor:
+
+- Android needs JDK 17 and the Android SDK. Use existing paths from the editor settings, `JAVA_HOME` or `ANDROID_HOME`.
+- iOS and visionOS need Xcode and signing.
+
+1. Install the templates as shown in [the terminal steps](../../../docs/src/install.md#install-the-templates-and-export-from-a-terminal). They share the folder `4.8.stable` with the official ones. Ask before you replace files in an existing folder.
+2. Leave `custom_template/debug` and `custom_template/release` empty in the preset. Do not change them without permission if the user set them.
+3. Import the project, then use `--export-release` or `--export-debug` with the exact preset name.
+4. Read the `godot-llvm` lines of the export log. Windows x64 and ARM64, Linux, macOS and Android get native GDScript in a `godot_llvm` library. Web, iOS, visionOS and Windows x86-32 run GDScript on the VM.
+5. Check that the library exists next to the Windows or Linux executable, in `Contents/Frameworks` on macOS or in `lib/<abi>` of the APK. Ship it with the game.
+6. Start the game and [check the result](#check-the-game-and-report-results). Report whether scripts run natively or on the VM.
+
+After script changes, export again. No other step is necessary.
+
+If the log says `GDScript runs on the VM because …`, fix the named reason. Do not switch to a source build for it.
+Use the sections about linked templates only when the user asks for native GDScript on Web or iOS, the cheapest calls or an executable without the extra library.
+Use a source build only for a Linux host, an Intel Mac, custom modules, other renderers or work on the compilers.
 
 ## Build from source
+
+Skip this section if a release editor runs on the host.
 
 Follow [source installation](../../../docs/src/build-from-source.md) for the host commands.
 Use the checkout containing `scripts/build.py`, three directories above this skill, or clone
@@ -133,8 +152,8 @@ Compatibility lacks RenderingDevice compute. Report any missing effect or comput
 Treat GDScript AOT, MLIR shader compilation and WGSL baking as separate options.
 Release editors after 0.14.3 include all of them.
 
-1. If the editor lacks MLIR, [build an MLIR editor](../../../docs/src/shaders.md#build-an-mlir-editor).
-2. Check bundled glslang, LLVM 23.1 with MLIR headers and shared library, `spirv-opt` and `spirv-val`.
+1. Use a release editor after 0.14.3. It needs no other tools. For a source build without MLIR, [build an MLIR editor](../../../docs/src/shaders.md#build-an-mlir-editor).
+2. For a source build only, check bundled glslang, LLVM 23.1 with MLIR headers and shared library, `spirv-opt` and `spirv-val`.
 3. Keep the default `GODOT_LLVM_SHADER_IR=on` for the editor build and launch. Only `on` and `off` are valid.
 4. Set `GODOT_LLVM_SHADER_TRACE=1` to inspect uncached stages. Set `GODOT_LLVM_SHADER_DUMP` to an existing directory for intermediates. Use `GODOT_LLVM_SHADER_WORKER=0` for a macOS CLI comparison.
 5. Check the [target version](../../../docs/src/gpu.md#mlir-stages-and-limits) and any fallback or rejection.
@@ -150,10 +169,12 @@ Keep strict mode when the user requires it.
 On Metal, run the [GPU tests](../../../docs/src/development.md#test-the-shader-compiler) with a graphics session.
 Report shader profile counts separately from GPU timings.
 
-## Prepare the game and template
+## Prepare the game and a linked template
+
+Skip this section and the target recipes below for an [export with the release downloads](#export-with-the-release-downloads).
 
 Run template builds from the same revision as the editor. For a release, use a checkout of the exact tag
-as shown in [release installation](../../../docs/src/install.md#build-a-game-with-the-downloaded-editor).
+as shown in [release installation](../../../docs/src/install.md#optional-link-a-template-for-your-game).
 Preserve unrelated work in existing checkouts. Templates require Python, `patch` and the target SDK.
 Keep the `editor` path from the selected installation. Use [Windows](../../../docs/src/desktop.md#windows) for PowerShell.
 
@@ -206,6 +227,10 @@ Read only the relevant recipe. Use the paths above throughout the recipe.
 
 ## Export a WebGPU game
 
+With the release templates, export the Web preset from the editor. That needs no Emscripten. The game uses WebGPU with a WebGL 2 fallback and runs GDScript on the VM.
+Export in a graphics session, without `--headless`, to bake WGSL. For a Compatibility project, add `--rendering-method mobile`. Otherwise the browser converts the shaders at startup.
+Use the steps below for native GDScript in the browser.
+
 Use [Web instructions](../../../docs/src/web.md) for SDK requirements, presets and serving.
 Use the command below for a release editor and an existing Web preset.
 Activate Emscripten first. Use the exact preset name.
@@ -233,7 +258,7 @@ The default template can launch WebGL 2 if the device request fails or limits ar
 A later shader error or device loss does not trigger this switch.
 Report the actual driver. Never count a WebGL 2 launch as a WebGPU test.
 
-## Keep the pack and template consistent
+## Keep the pack and a linked template consistent
 
 1. Export with the exact preset name. Use `--export-pack` for release or `--export-pack-debug` for debug.
 2. Check the exit status and the `godot-llvm … emitted` line for each architecture.

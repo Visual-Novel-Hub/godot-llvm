@@ -5,7 +5,7 @@ godot-llvm is a GDScript compiler and a shader compiler for Godot 4.8.
 | Compiler | Input | Technology | Output | Availability |
 |---|---|---|---|---|
 | [GDScript compiler](gdscript.md) | GDScript | LLVM | CPU instructions or WebAssembly | Release and source-built editors |
-| [Shader compiler](shaders.md) (experimental) | Godot shaders and GLSL | MLIR | SPIR-V. Converters write GLSL or WGSL from it when the target needs them. | Source-built editors |
+| [Shader compiler](shaders.md) (experimental) | Godot shaders and GLSL | MLIR | SPIR-V. Converters write GLSL or WGSL from it when the target needs them. | Release and source-built editors |
 
 Both compilers run in the custom Godot editor. You can use one without the other. Players need neither compiler.
 
@@ -37,11 +37,13 @@ The effect on frame time depends on how much work your scripts do. In a separate
 
 ## What changes in your build?
 
-Use the patched Godot 4.8-stable editor to export the game.
-Link the generated objects into a custom export template for each target.
-After you change a script, repeat both steps. Players need no GDExtension.
+Use the patched Godot 4.8-stable editor and its export templates. Export the game as usual.
+The editor compiles the scripts and places them in a library that ships with the game. You need no compiler or SDK for this.
+After you change a script, export again. Players install nothing.
 
-Godot loads linked classes and handles objects, signals and resources. The pack omits GDScript files.
+You can also [link the scripts into a template](install.md#optional-link-a-template-for-your-game) for one game. Web and iOS need this for native GDScript.
+
+Godot loads the compiled classes and handles objects, signals and resources. The pack omits GDScript files.
 By default the VM runs functions without a native binding.
 Use [full bytecode](settings.md#full-bytecode) to compare the same executable and pack with AOT on and off, or build a [strict template](settings.md#strict-mode) without the interpreter.
 
@@ -50,16 +52,16 @@ Use [full bytecode](settings.md#full-bytecode) to compare the same executable an
 The [shader compiler](shaders.md) optimizes vertex, fragment and compute stages for Forward+ and Mobile.
 It produces SPIR-V for Vulkan, Metal, Direct3D 12 and WebGPU.
 
-The shader compiler also supports **Compatibility**. A source-built editor can [bake 2D and 3D shaders](gpu.md#bake-compatibility-shaders)
+The shader compiler also supports **Compatibility**. The editor can [bake 2D and 3D shaders](gpu.md#bake-compatibility-shaders)
 for OpenGL, OpenGL ES 3 and WebGL 2, even when GDScript AOT is off.
 [Record a playthrough](gpu.md#capture-dynamic-variants) to include runtime materials and lighting variants.
 The game uses Godot's original GLSL when a baked program is missing or fails to link.
 
 ## Choose a path
 
-- **Use a prebuilt editor.** [Install from a release](install.md) on Apple Silicon or Windows x86-64.
+- **Make a game.** [Install from a release](install.md) on Apple Silicon or Windows x86-64. There is nothing else to install.
 - **Test a source build.** [Install the build tools](build-from-source.md) and [run the sample](first-game.md).
-- **Build a game.** [Prepare your project](project.md), then select [desktop](desktop.md), [Android](android.md), [iOS](ios.md) or [Web](web.md).
+- **Link a template for one game.** [Prepare your project](project.md), then select [desktop](desktop.md), [Android](android.md), [iOS](ios.md) or [Web](web.md).
 - **Check the numbers.** [Read the vector benchmark](vectors.md) and [compare native and VM execution](troubleshooting.md).
-- **Compile shaders.** [Build an MLIR editor](shaders.md#build-an-mlir-editor) and [choose a shader path](gpu.md#shader-paths).
+- **Compile shaders.** The release editor includes the shader compiler. [Choose a shader path](gpu.md#shader-paths).
 - **Work on the compilers.** Follow the [architecture diagrams](architecture.md) from export to runtime.

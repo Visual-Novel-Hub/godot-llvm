@@ -1,5 +1,8 @@
 # Web
 
+> The [installed templates](#use-the-installed-templates) export a Web game without Emscripten and run GDScript on the VM.
+> The other sections of this page compile GDScript to WebAssembly.
+
 The GDScript compiler uses LLVM to emit WebAssembly objects. Emscripten links them into a Web template.
 The editor then exports HTML, JavaScript, WebAssembly and game data.
 
@@ -28,12 +31,27 @@ Test custom shaders against the limits of the selected driver.
 ### Use the installed templates
 
 With the [release templates](install.md#export-a-game-with-the-downloads-only) installed, export the Web preset from the editor.
-You need no Emscripten. The game uses WebGPU with the WebGL 2 fallback and runs GDScript on the VM.
-Continue below to compile GDScript to WebAssembly.
+You need no Emscripten. The game uses WebGPU, switches to WebGL 2 if WebGPU is unavailable and runs GDScript on the VM.
+
+| Project renderer | WebGPU renderer | Shaders in an export from the editor window |
+|---|---|---|
+| Forward+ | Forward+ | WGSL is baked into the pack |
+| Mobile | Mobile | WGSL is baked into the pack |
+| Compatibility | Mobile | The browser converts them at startup |
+
+A headless export also leaves the conversion to the browser. The game works in both cases, but baked shaders reduce the work at startup.
+To bake WGSL for a Compatibility project, export with the Mobile renderer in a graphics session. The project does not change.
+
+```sh
+"$editor" --path "$project" --rendering-method mobile --export-release Web "$out/index.html"
+```
+
+Serve the game over HTTPS or localhost. Continue below to compile GDScript to WebAssembly.
 
 ### Use a release editor
 
-Use the editor and source tree from the [same tag](install.md#build-a-game-with-the-downloaded-editor).
+For native GDScript, link a Web template.
+Use the editor and source tree from the [same tag](install.md#optional-link-a-template-for-your-game).
 Install Emscripten 4.0.10 or later. This example uses a shell on macOS.
 On Windows, run Python from the Emscripten environment. Use the console executable as the editor.
 
@@ -50,8 +68,8 @@ See [GPU support](gpu.md#renderer-features) before you change renderers.
 
 ### Bake shaders in the editor
 
-For baked WGSL, build the desktop editor with `webgpu=yes` and an active
-RenderingDevice backend. This also builds `wgsl_convert_cli` next to the editor
+The [release editors](install.md) include the WGSL baker. For a source build, use `webgpu=yes` and an active
+RenderingDevice backend. This builds `wgsl_convert_cli` next to the editor
 using Bash and a C++20 compiler. To use the shader compiler, install
 [MLIR and its other dependencies](shaders.md#build-an-mlir-editor).
 This example targets Apple Silicon.
