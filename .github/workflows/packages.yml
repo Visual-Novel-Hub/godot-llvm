@@ -159,10 +159,11 @@ jobs:
           - { platform: windows, variant: x86_64, runner: windows-2025 }
           - { platform: windows, variant: x86_32, runner: windows-2025 }
           - { platform: windows, variant: arm64, runner: windows-2025 }
-          - { platform: macos, variant: arm64, runner: macos-26 }
-          - { platform: macos, variant: x86_64, runner: macos-26 }
-          - { platform: ios, variant: arm64, runner: macos-26 }
-          - { platform: visionos, variant: arm64, runner: macos-26 }
+          # Xcode cross-compiles these. GitHub often drops jobs that wait for an ARM Mac.
+          - { platform: macos, variant: arm64, runner: macos-26-intel }
+          - { platform: macos, variant: x86_64, runner: macos-26-intel }
+          - { platform: ios, variant: arm64, runner: macos-26-intel }
+          - { platform: visionos, variant: arm64, runner: macos-26-intel }
           - { platform: android, variant: arm64, runner: ubuntu-24.04 }
           - { platform: android, variant: arm32, runner: ubuntu-24.04 }
           - { platform: android, variant: x86_64, runner: ubuntu-24.04 }
@@ -279,6 +280,11 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: export-templates
+      - name: Install the Android SDK packages that Godot requires
+        run: |
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ "$RUNNER_OS" == Windows ]]; then manager+=.bat; fi
+          "$manager" platform-tools 'build-tools;36.1.0' 'platforms;android-36' < <(yes) > /dev/null
       - name: Export for every platform and start the native game
         env:
           EDITOR: ${{ matrix.editor }}
@@ -322,7 +328,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          yes | "$tools/sdkmanager" emulator 'system-images;android-34;google_apis;x86_64' > /dev/null
+          # Not a pipe: pipefail would report the broken pipe of "yes".
+          "$tools/sdkmanager" emulator 'system-images;android-34;google_apis;x86_64' < <(yes) > /dev/null
           echo no | "$tools/avdmanager" create avd -n game -k 'system-images;android-34;google_apis;x86_64'
       - name: Start the games
         run: python3 scripts/verify_templates.py --start "$GAME" games

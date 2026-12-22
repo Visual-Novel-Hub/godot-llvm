@@ -148,8 +148,10 @@ def pack_android(stage, out):
         for abi in ANDROID_ABIS:
             if not (libs / profile / abi / "libgodot_android.so").is_file():
                 raise RuntimeError(f"No {profile} Android library for {abi}")
+    # Gradle looks for scons while it configures the project. This task does not run it.
     subprocess.run(["bash", "gradlew", "--no-daemon", "generateGodotTemplates"],
-                   cwd=build.ENGINE / "platform/android/java", check=True)
+                   cwd=build.ENGINE / "platform/android/java", check=True,
+                   env=dict(os.environ, PATH=f"{build.BIN}{os.pathsep}{os.environ['PATH']}"))
     for name in ("android_debug.apk", "android_release.apk", "android_source.zip"):
         shutil.copy2(build.ENGINE / "bin" / name, out / name)
     # The Gradle project in a game folder can outlive the installed templates.
