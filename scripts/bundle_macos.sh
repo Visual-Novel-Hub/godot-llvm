@@ -14,8 +14,12 @@ tools=(wgsl_convert_cli godot-llvm-shader.macos.editor.arm64 spirv-opt spirv-val
 cp "$engine/bin/wgsl_convert_cli" "$engine/bin/godot-llvm-shader.macos.editor.arm64" \
   "$spirv/bin/spirv-opt" "$spirv/bin/spirv-val" "$lld/bin/lld" "$app/MacOS/"
 chmod u+w "$app"/MacOS/*
-# dylibbundler rewrites both Godot rpaths to the same path, which dyld rejects.
+worker=$app/MacOS/godot-llvm-shader.macos.editor.arm64
+# dylibbundler rewrites all rpaths of a file to the same path, which dyld rejects.
 install_name_tool -delete_rpath @executable_path "$app/MacOS/Godot" 2>/dev/null || true
+for path in @executable_path @executable_path/../Frameworks; do
+  install_name_tool -delete_rpath "$path" "$worker" 2>/dev/null || true
+done
 arguments=(-x "$app/MacOS/Godot")
 for tool in "${tools[@]}"; do arguments+=(-x "$app/MacOS/$tool"); done
 dylibbundler -b -cd "${arguments[@]}" -s "$spirv/lib" -s "$lld/lib" -s "$llvm/lib" \
@@ -31,5 +35,10 @@ codesign --force --sign - --entitlements "$engine/misc/dist/macos/editor.entitle
 codesign --verify --deep --strict "$dist/Godot.app"
 if otool -L "$app"/MacOS/* "$app"/Frameworks/* | grep -F "$(brew --prefix)"; then
   echo 'The app still needs Homebrew libraries' >&2
+  exit 1
+fi
+# The editor silently starts two tools per shader when this worker does not reply with its version.
+if [[ $("$worker" </dev/null | xxd -p) != 01000000 ]]; then
+  echo 'The shader worker does not start' >&2
   exit 1
 fi
