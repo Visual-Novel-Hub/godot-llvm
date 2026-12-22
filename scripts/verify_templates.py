@@ -138,19 +138,24 @@ def start_linux(games):
 def start_android(games):
     tools = Path(os.environ["ANDROID_HOME"])
     adb = str(tools / "platform-tools/adb")
+    output = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
     emulator = subprocess.Popen([tools / "emulator/emulator", "-avd", "game", "-no-window", "-no-audio", "-no-boot-anim",
-                                 "-no-snapshot", "-gpu", "swiftshader_indirect"], stdout=subprocess.DEVNULL)
+                                 "-no-snapshot", "-gpu", "swiftshader_indirect"], stdout=output, stderr=subprocess.STDOUT)
     try:
-        run(adb, "wait-for-device", timeout=300)
         deadline = time.monotonic() + 600
-        while run(adb, "shell", "getprop sys.boot_completed").strip() != "1":
-            if time.monotonic() > deadline:
-                raise RuntimeError("The emulator did not boot")
+        # adb fails until the device is online.
+        while subprocess.run([adb, "shell", "getprop sys.boot_completed"], capture_output=True, text=True,
+                             timeout=60).stdout.strip() != "1":
+            if emulator.poll() is not None or time.monotonic() > deadline:
+                output.seek(0)
+                raise RuntimeError(f"The emulator did not boot, exit code {emulator.poll()}\n{output.read()[-4000:]}")
             time.sleep(3)
         run(adb, "install", str(games / "Android-debug/game.apk"))
+        # The first boot still changes system resources. That recreates the activity, and Godot quits.
+        run(adb, "shell", "am", "wait-for-broadcast-idle", timeout=600)
         run(adb, "logcat", "-c")
-        # An emulator without physical keys rejects the default share of system keys.
-        run(adb, "shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "--pct-syskeys", "0", "1")
+        run(adb, "shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+            "-n", f"{PACKAGE}/com.godot.game.GodotAppLauncher")
         deadline = time.monotonic() + 180
         while True:
             log = run(adb, "logcat", "-d")
@@ -159,6 +164,7 @@ def start_android(games):
                 print("Android debug: started")
                 return
             if time.monotonic() > deadline:
+                (games / "logcat.txt").write_text(log, encoding="utf-8")
                 lines = [line for line in log.splitlines() if "godot" in line.lower() or "DEBUG" in line or "AndroidRuntime" in line]
                 raise RuntimeError("The Android game did not finish\n" + "\n".join(lines[-80:]))
             time.sleep(3)

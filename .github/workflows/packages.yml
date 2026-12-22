@@ -328,6 +328,10 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          # avdmanager follows XDG_CONFIG_HOME, the emulator does not.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           # Not a pipe: pipefail would report the broken pipe of "yes".
           "$tools/sdkmanager" emulator 'system-images;android-34;google_apis;x86_64' < <(yes) > /dev/null
           echo no | "$tools/avdmanager" create avd -n game -k 'system-images;android-34;google_apis;x86_64'
