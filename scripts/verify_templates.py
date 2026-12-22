@@ -149,7 +149,8 @@ def start_android(games):
             time.sleep(3)
         run(adb, "install", str(games / "Android-debug/game.apk"))
         run(adb, "logcat", "-c")
-        run(adb, "shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
+        # An emulator without physical keys rejects the default share of system keys.
+        run(adb, "shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "--pct-syskeys", "0", "1")
         deadline = time.monotonic() + 180
         while True:
             log = run(adb, "logcat", "-d")
