@@ -141,11 +141,27 @@ void trace(GDScriptFunction *fn, uint64_t count) {
 	}
 }
 
+#ifdef GODOT_LLVM_DYNAMIC
+static Table library_table;
+Table linked_scripts() {
+	return library_table;
+}
+#endif
+
 static bool activate() {
+#ifdef GODOT_LLVM_DYNAMIC
+	if (!FileAccess::exists(fingerprint_path())) {
+		// An ordinary pack. Its scripts run on the VM.
+		return true;
+	}
+	if (!open_library(library_table)) {
+		return false;
+	}
+#endif
 	const Table table = linked_scripts();
 	inline_slots = supports_inline_slots();
 	ERR_FAIL_COND_V_MSG(!FileAccess::exists(fingerprint_path()) || FileAccess::get_file_as_string(fingerprint_path()) != table.digest,
-			false, "godot-llvm: fingerprint mismatch. Export the pack and relink the template.");
+			false, "godot-llvm: fingerprint mismatch. Export the game again and keep the pack with its own template or library.");
 	const HashMap<StringName, MethodOp> methods = {
 		{ SNAME("size"), MethodOp::SIZE },
 		{ SNAME("is_empty"), MethodOp::EMPTY },
@@ -227,6 +243,9 @@ void uninitialize_godot_llvm_module(ModuleInitializationLevel level) {
 		GodotLLVM::names.clear();
 		GodotLLVM::method_ops.clear();
 		GodotLLVM::canvas_properties.clear();
+#ifdef GODOT_LLVM_DYNAMIC
+		GodotLLVM::clear_library();
+#endif
 	}
 #endif
 }

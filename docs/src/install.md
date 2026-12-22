@@ -1,5 +1,35 @@
 # Install from a release
 
+## Export a game with the downloads only
+
+You need two files from a release and no compiler, SDK or Rust toolchain.
+Releases after 0.14.3 include the second file.
+
+1. Install the editor for [macOS](#apple-silicon-on-macos-26-or-later) or [Windows](#windows-x86-64).
+2. Download `godot-llvm-export-templates.tpz` from the same release.
+3. In the editor, open **Editor → Manage Export Templates**, choose the button for a TPZ file and select the download.
+4. Open **Project → Export**, add a preset and click **Export Project**.
+
+The file contains the templates for Windows, Linux, macOS, Android, iOS, visionOS and Web.
+Android needs the Java and Android SDK paths and iOS needs Xcode, as in any Godot editor.
+
+The editor compiles GDScript with LLVM and places the result in a library next to the game:
+
+| Export | GDScript | Extra file |
+|---|---|---|
+| macOS | Native | `libgodot_llvm.*.dylib` inside the app |
+| Windows x64 and ARM64 | Native | `godot_llvm.*.dll` next to the executable |
+| Linux | Native | `libgodot_llvm.*.so` next to the executable |
+| Android | Native | Inside the APK or AAB |
+| Web, iOS, visionOS, Windows x86-32 | Godot's VM | None |
+
+Ship the library together with the game. For native GDScript on Web and iOS, [link a template for your game](#build-a-game-with-the-downloaded-editor).
+
+> The templates use the folder `4.8.stable`, like the official ones. Installing them replaces the official
+> Godot 4.8 templates for every editor of this user. To go back, download the official templates again.
+
+## Choose an editor
+
 Choose an editor for the computer that runs Godot. You can export for other platforms from the same editor.
 For Linux, custom modules or a different engine configuration, [build from source](build-from-source.md).
 
@@ -16,9 +46,14 @@ If you are coming from ABI 16, follow the [project migration steps](project.md#u
 
 The editor includes the [GDScript compiler](gdscript.md) and its LLVM library. You can open projects and export packs without installing Rust, Python or a separate LLVM toolchain.
 
-The release editors omit the [shader compiler](shaders.md), which uses MLIR. Build from source to use it.
+| Component | macOS ZIP | Windows ZIP |
+|---|---|---|
+| [GDScript compiler](gdscript.md) with LLVM | Yes | Yes |
+| [WGSL baker](web.md#shader-conversion) with Tint for WebGPU | Yes | Yes |
+| [Shader compiler](shaders.md) with MLIR and SPIRV-Tools | Yes | Yes |
+| LLD linker for the compiled scripts | Yes | Yes |
 
-For WebGPU, use the [runtime export](web.md#use-a-release-editor) with either ZIP.
+Release 0.14.3 and earlier contain only the GDScript compiler.
 The [GPU guide](gpu.md) lists the optional components that require a source build.
 
 ## Apple Silicon on macOS 26 or later
@@ -28,7 +63,7 @@ The [GPU guide](gpu.md) lists the optional components that require a source buil
 3. Open the app. It has an ad hoc signature and no Apple notarization. If macOS blocks it, review
    [Apple's instructions](https://support.apple.com/en-us/102445) and verify the source before opening it.
 
-Run the executable from Terminal. This build supports Metal and OpenGL.
+Run the executable from Terminal. This build uses Metal and OpenGL. It can bake Vulkan shaders for Android.
 
 ```sh
 editor="/Applications/Godot LLVM.app/Contents/MacOS/Godot"
@@ -38,7 +73,7 @@ editor="/Applications/Godot LLVM.app/Contents/MacOS/Godot"
 ## Windows x86-64
 
 Download [`godot-llvm-windows-x86_64.zip`](https://github.com/Visual-Novel-Hub/godot-llvm/releases/download/v0.14.3-480/godot-llvm-windows-x86_64.zip) and extract the entire archive.
-Keep the editor, console wrapper and `LLVM-C.dll` together. This build supports Vulkan and OpenGL.
+Extract all files into one folder. The editor starts the other programs from there. This build supports Vulkan and OpenGL.
 For example, run these commands in PowerShell with the ZIP in Downloads.
 
 ```powershell
@@ -51,6 +86,9 @@ $editor = "$dir\godot.windows.editor.x86_64.console.exe"
 Launch `godot.windows.editor.x86_64.exe` for the graphical editor.
 
 ## Build a game with the downloaded editor
+
+Follow this section to put the compiled scripts into the game's executable. The installed templates need none of these steps.
+A linked template makes calls between scripts and the engine cheaper and is the only native option for Web and iOS.
 
 For this release, expect `4.8.stable.custom_build`. Keep the release tag with the editor path.
 The version string identifies the engine but does not include the godot-llvm version.

@@ -8,7 +8,7 @@ description: Install godot-llvm, a GDScript compiler (LLVM) and shader compiler 
 godot-llvm contains two compilers. Both run in the editor.
 
 - The GDScript compiler uses LLVM. It compiles scripts for the CPU. Release and source-built editors include it.
-- The shader compiler uses MLIR. It compiles shader stages to SPIR-V for the GPU. Only source-built editors with RenderingDevice include it.
+- The shader compiler uses MLIR. It compiles shader stages to SPIR-V for the GPU. Release editors after 0.14.3 and source-built editors with RenderingDevice include it.
 
 ## Identify the game and build host
 
@@ -30,9 +30,14 @@ For example, `v0.14.3-480` pairs godot-llvm 0.14.3 with Godot 4.8.0.
 Extract into a separate directory and preserve any existing Godot installation.
 
 - Apple Silicon on macOS 26+ uses `godot-llvm-macos-arm64.zip`. Keep the app bundle intact. Set `editor` to its `Contents/MacOS/Godot`.
-- Windows x86-64 uses `godot-llvm-windows-x86_64.zip`. Keep both executables beside `LLVM-C.dll`. Use the `.console.exe` wrapper for commands.
+- Windows x86-64 uses `godot-llvm-windows-x86_64.zip`. Keep all executables beside `LLVM-C.dll`. Use the `.console.exe` wrapper for commands.
 
 Run the selected executable with `--headless --version`. Record the release tag separately because the version output identifies only Godot.
+For a playable game without a toolchain, install `godot-llvm-export-templates.tpz` from the same release and use
+`--export-release` with no custom template in the preset. This is the default choice. The export contains native GDScript in a `godot_llvm` library for Windows, macOS, Linux and Android.
+Ship the library with the game. Web and iOS run GDScript on the VM. Read the `godot-llvm` lines of the export log and report which one applies. The templates share the folder `4.8.stable` with the official ones,
+so ask before you replace an existing installation. Link a template as described below for native Web or iOS code, or for the cheapest calls.
+
 The packaged editor includes LLVM. Rust, Clang and an LLVM installation are unnecessary for running it.
 If the asset is missing or the game requires other modules or renderers, check the source build option.
 
@@ -126,9 +131,9 @@ Compatibility lacks RenderingDevice compute. Report any missing effect or comput
 ### Compile GPU shaders
 
 Treat GDScript AOT, MLIR shader compilation and WGSL baking as separate options.
-Release editors include LLVM for GDScript. They omit the shader compiler and the WGSL baker.
+Release editors after 0.14.3 include all of them.
 
-1. For MLIR shaders, [build an MLIR editor](../../../docs/src/shaders.md#build-an-mlir-editor).
+1. If the editor lacks MLIR, [build an MLIR editor](../../../docs/src/shaders.md#build-an-mlir-editor).
 2. Check bundled glslang, LLVM 23.1 with MLIR headers and shared library, `spirv-opt` and `spirv-val`.
 3. Keep the default `GODOT_LLVM_SHADER_IR=on` for the editor build and launch. Only `on` and `off` are valid.
 4. Set `GODOT_LLVM_SHADER_TRACE=1` to inspect uncached stages. Set `GODOT_LLVM_SHADER_DUMP` to an existing directory for intermediates. Use `GODOT_LLVM_SHADER_WORKER=0` for a macOS CLI comparison.
@@ -211,7 +216,7 @@ python3 scripts/export_web.py "$editor" "$project" "$out/web" --preset Web --run
 
 The script imports the game, exports objects, links the template and exports the game.
 Skip the manual link steps for this path.
-For precompiled WGSL, build the desktop editor with `webgpu=yes`.
+For precompiled WGSL, use a release after 0.14.3 or build the desktop editor with `webgpu=yes`.
 Keep `wgsl_convert_cli` beside the editor. Omit `--runtime` for the final export in a graphics session.
 
 The default WebGPU path maps Compatibility to Mobile.

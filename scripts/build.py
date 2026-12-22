@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -82,7 +83,8 @@ def build(*args):
             and options.get("webgpu", "").lower() in {"yes", "true", "1", "on"}
             and not {"-n", "--no-exec", "-c", "--clean", "-h", "--help"}.intersection(args)):
         # The editor runs the converter in a separate process next to its executable.
-        subprocess.run(["bash", "drivers/webgpu/wgsl_cli/build.sh"], cwd=ENGINE, check=True)
+        # On Windows a bare name can start the WSL launcher in System32.
+        subprocess.run([shutil.which("bash") or "bash", "drivers/webgpu/wgsl_cli/build.sh"], cwd=ENGINE, check=True)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,8 @@ public:
 	void capture(GDScriptFunction *fn, Dictionary &links, const Vector<int> &globals);
 	void bind(GDScriptFunction *fn, int index, int lambda_id);
 	Error add(GDScript *script, bool p_debug);
+	// Compressed records for the template and their size after decompression.
+	Error pack(PackedByteArray &packed, int &raw_size) const;
 	Error emit(String &source, int count) const;
 #elif defined(GODOT_LLVM_LINKED)
 	GDScript *root = nullptr;

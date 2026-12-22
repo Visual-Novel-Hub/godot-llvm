@@ -35,7 +35,7 @@ Keep the export command, generated directory and SCons target consistent.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `godot_llvm/export/enabled` | `true` | The project runs the AOT exporter. |
+| `godot_llvm/export/enabled` | `true` | The project runs the [AOT exporter](#templates). |
 | `godot_llvm/export/full_bytecode` | `false` | Keeps every VM body for comparisons with native execution. |
 | `godot_llvm/export/strict` | `false` | Requires native functions and removes the GDScript interpreter from the template. |
 | `godot_llvm/export/generated_directory` | `res://.godot/godot-llvm` | The exporter stores link inputs here. |
@@ -48,6 +48,22 @@ Keep the export command, generated directory and SCons target consistent.
 Pass the absolute leaf directory as `godot_llvm_generated` when you build a template.
 For a custom CPU or features, pass the same values as `godot_llvm_cpu` and `godot_llvm_features`.
 Set engine C++ flags separately. Use the same precision for both builds.
+
+## Templates
+
+The exporter chooses where the compiled scripts go by the template.
+
+| Export | Scripts |
+|---|---|
+| PCK or ZIP, `--export-pack` | Native objects. [Link them](desktop.md) into a template. |
+| Game with `custom_template/release` or `custom_template/debug` set in the preset | Native. The custom template must come from the same export. |
+| Game with the Web or iOS helper script | Native. The helper links the template. |
+| Android with Gradle and `gradle_build/android_source_template` set | Native. |
+| Game with the [release templates](install.md#export-a-game-with-the-downloads-only) for Windows, Linux, macOS or Android | Native, in a [library](architecture.md#game-libraries) that ships with the game. |
+| Any other template, or one-click deploy with the script debugger | Ordinary GDScript on the VM. Full bytecode has no effect. Strict mode stops the export. |
+
+The export log names the reason when it chooses the VM. The exporter recognizes the release templates by `godot_llvm.txt` in their folder.
+Install the TPZ of the same release as the editor. For an Android Gradle build, install the Android build template again after an update.
 
 ## CPU features
 
@@ -162,7 +178,7 @@ The numeric switches in the diagnostic and profiling tables below still use `1` 
 
 A default RenderingDevice editor build needs bundled glslang, MLIR and SPIRV-Tools.
 Set `GODOT_LLVM_SHADER_IR=off` **when building** to omit these MLIR dependencies.
-Launching that editor with `on` cannot add the missing compiler. The release ZIPs and OpenGL-only builds omit it too.
+Launching that editor with `on` cannot add the missing compiler. OpenGL-only builds omit it too.
 
 In an MLIR editor, set `off` **at launch** to compare with glslang. Strict export mode takes precedence for RenderingDevice. For Compatibility, `off` skips baking at export or bypasses baked GLSL at game launch.
 

@@ -16,6 +16,7 @@ Run the commands from the repository root with the [host tools](build-from-sourc
 | `python3 scripts/verify_shader_targets.py "$editor" --tint "$engine/bin/wgsl_convert_cli"` | Shader compiler: SPIR-V versions for each target and conversion to WGSL |
 | `python3 scripts/verify_compatibility.py "$editor"` | Shader compiler: baked GLSL for Compatibility |
 | `python3 scripts/verify.py` | Debug and release games on Apple Silicon or Linux x86-64, stale packs, Android ELF, iOS Mach-O and WebAssembly objects |
+| `python3 scripts/verify_templates.py "$editor" godot-llvm-export-templates.tpz` | Exports for all platforms with only the release downloads. Starts the game for the host. |
 | `python3 scripts/verify_feedback.py` | Two PGO exports, LTO linking and execution on the same hosts |
 | `python3 scripts/verify_pathfinding.py` | Recursive BFS and DFS in 2D and 3D scenes, AOT and VM routes, physics and timings |
 | `python3 benchmarks/vectors/measure.py benchmarks/vectors/abi12.csv` | Vector statistics from the recorded samples |
@@ -111,7 +112,7 @@ Each of six paired blocks alternates which mode runs first. After five warmups e
 
 The separate [three-way comparison](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/pathfinding/abi17-comparison-macos-arm64.csv) uses the same pack, ABI and timing procedure. It runs each of the six possible orders once. The `position` column records the launch order within a block, starting at zero. The `previous` executable saved a continuation on every BFS step. The `current` executable includes frame reuse and the object and collection optimizations. The `vm` run uses the current executable with `GODOT_LLVM_DISABLE=1`.
 
-## Attach editors to a release
+## Attach editors and templates to a release
 
 Use `v{godot-llvm-version}-{godot-version}` for release tags. Use the package version from `Cargo.toml` and
 concatenate Godot's major, minor and patch numbers without dots. Include a zero for an omitted patch.
@@ -119,16 +120,22 @@ For example, godot-llvm 0.14.3 with Godot 4.8 stable (4.8.0) gives `v0.14.3-480`
 CI checks tags on push. The manual build checks the tag against the same commit before compiling.
 
 1. Run `python3 scripts/release_tag.py` and create a GitHub release with the printed tag.
-2. Open **Actions → Build Godot editors → Run workflow** on `master`.
+2. Open **Actions → Build Godot editors and templates → Run workflow** on `master`.
 3. Enter the release tag and run the workflow.
 
 Both runners build the same tagged commit. Each editor exports the sample project's Linux pack and generates native objects.
-After both checks pass, the workflow uploads these archives to the existing release. A rerun replaces files with the same names.
+The workflow uploads the downloads after all checks pass. A rerun replaces files with the same names.
 
 | Archive | Contents |
 |---|---|
-| `godot-llvm-windows-x86_64.zip` | Windows x64 editor, console wrapper and `LLVM-C.dll`. Keep the files together. Direct3D 12 is disabled. |
-| `godot-llvm-macos-arm64.zip` | Apple Silicon editor for macOS 26 or later with LLVM inside `Godot.app`. The app uses an ad hoc signature and Metal. Vulkan is disabled. |
+| `godot-llvm-windows-x86_64.zip` | Windows x64 editor with LLVM, MLIR, SPIRV-Tools, Tint and LLD. Keep the files together. Direct3D 12 is disabled. |
+| `godot-llvm-macos-arm64.zip` | Apple Silicon editor for macOS 26 or later with LLVM, MLIR, SPIRV-Tools, Tint and LLD inside `Godot.app`. The app uses an ad hoc signature and Metal. |
+| `godot-llvm-export-templates.tpz` | Godot's full set of export templates, built with the engine patches and without game code. |
+
+`packages.yml` builds and tests all downloads. It exports the sample game with both editors and starts it on Windows, macOS, Linux
+and an Android emulator. To test a change without a release, push a branch named `build/…`.
+For a single target, run `python3 scripts/build_templates.py build linuxbsd x86_64 target/templates`.
+On Windows, `scripts/build_mlir.py` builds the static MLIR libraries and SPIRV-Tools for the editor.
 
 ## Build the book
 

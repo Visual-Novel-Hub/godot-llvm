@@ -6,6 +6,10 @@
 #include <vector>
 
 namespace shader_tools {
+// Release editors ship the tools next to their executable. Local builds use the
+// path that SCons found.
+String locate(const char *built);
+
 // A single compilation owns the scratch files, even when some steps hit the cache.
 struct Tools {
 	std::string &error;

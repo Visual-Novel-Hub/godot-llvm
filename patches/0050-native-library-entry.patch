@@ -1,0 +1,19 @@
+--- a/modules/gdscript/gdscript_function.h
++++ b/modules/gdscript/gdscript_function.h
+@@ -173,6 +173,7 @@
+ 		uint64_t member_epoch = aot_member_epoch.get();
+ 	};
+ 	void set_native_body(NativeBody body) { native_body = body; }
++	const void *get_native_entry() const { return native_entry; }
+ 	int aot_temp_base() const { return aot_temporaries; }
+ 	Variant *aot_constant(int index) const { return index >= 0 && index < _constant_count ? &_constants_ptr[index] : nullptr; }
+ 	GDScriptFunction *aot_lambda(int index) const { return index >= 0 && index < _lambdas_count ? _lambdas_ptr[index] : nullptr; }
+@@ -452,6 +453,8 @@
+ 	NativeBody native_body = nullptr;
+ 	int aot_temporaries = 0;
+ 	NativeCall native_call = nullptr;
++	// Signature and symbols of a body from a game library. Null in a linked template.
++	const void *native_entry = nullptr;
+ 	int *_code_ptr = nullptr;
+ 	const int *_default_arg_ptr = nullptr;
+ 	mutable Variant *_constants_ptr = nullptr;

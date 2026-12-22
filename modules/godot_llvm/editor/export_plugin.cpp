@@ -1,6 +1,8 @@
 #include "export_plugin.h"
 #include "backend.h"
 #include "compile.h"
+#include "library.h"
+#include "../library.h"
 #include "../runtime.h"
 #ifdef GODOT_LLVM_GLES3_BAKER
 #include "../compatibility/bake.h"
@@ -8,8 +10,12 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/io/file_access.h"
 #include "core/os/os.h"
 #include "core/string/char_utils.h"
+#include "core/version.h"
+#include "editor/export/export_template_manager.h"
+#include "editor/file_system/editor_paths.h"
 
 static PackedStringArray architectures(const String &os) {
 	if (os == "ios") {
@@ -34,6 +40,39 @@ static bool valid_feature(const String &feature) {
 	return true;
 }
 
+// The user linked this template for one game with scripts/build.py.
+static bool has_linked_template(const Ref<EditorExportPreset> &p_preset, const String &p_os, bool p_debug) {
+	if ((p_os == "web" && !OS::get_singleton()->get_environment("GODOT_LLVM_WEB_TEMPLATE").is_empty()) ||
+			(p_os == "ios" && !OS::get_singleton()->get_environment("GODOT_LLVM_IOS_TEMPLATE").is_empty())) {
+		return true;
+	}
+	const bool gradle = p_os == "android" && bool(p_preset->get("gradle_build/use_gradle_build"));
+	const String option = gradle ? "gradle_build/android_source_template" : p_debug ? "custom_template/debug" : "custom_template/release";
+	return !String(p_preset->get(option)).strip_edges().is_empty();
+}
+
+// Templates from a godot-llvm release load compiled scripts from a library.
+// The official ones share the same folder and would start without any scripts.
+static String missing_library_support(const Ref<EditorExportPreset> &p_preset, const String &p_os, const HashSet<String> &p_features) {
+	const String platform = p_os == "linux" ? String("linuxbsd") : p_os;
+	for (const String &arch : architectures(platform)) {
+		if (p_features.has(arch) && !library_supported(platform, arch)) {
+			return vformat("compiled scripts for %s need a template linked for this game", platform);
+		}
+	}
+	if (library_linker().is_empty()) {
+		return "this editor has no LLD linker";
+	}
+	String marker = EditorPaths::get_singleton()->get_export_templates_dir().path_join(GODOT_VERSION_FULL_CONFIG).path_join(GODOT_LLVM_LIBRARY_MARKER);
+	if (p_os == "android" && bool(p_preset->get("gradle_build/use_gradle_build"))) {
+		marker = ExportTemplateManager::get_android_build_directory(p_preset).path_join(GODOT_LLVM_LIBRARY_MARKER);
+	}
+	if (!FileAccess::exists(marker) || FileAccess::get_file_as_string(marker).strip_edges() != GODOT_LLVM_LIBRARY_ABI) {
+		return "the installed export templates are not from this godot-llvm release";
+	}
+	return String();
+}
+
 void AotExportPlugin::_get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options) const {
 #ifdef GODOT_LLVM_GLES3_BAKER
 	r_options->push_back(EditorExportPlatform::ExportOption(PropertyInfo(Variant::BOOL, "godot_llvm/compatibility_shaders"), true));
@@ -50,14 +89,35 @@ void AotExportPlugin::_get_export_options(const Ref<EditorExportPlatform> &p_pla
 
 void AotExportPlugin::_export_begin(const HashSet<String> &p_features, bool p_debug, const String &p_path, int p_flags) {
 	status = OK;
+	const bool enabled = GLOBAL_GET(SETTING_ENABLED);
+	output = enabled ? TEMPLATE : VM;
 	const bool strict = GLOBAL_GET(GodotLLVM::SETTING_STRICT);
 	const bool full = GLOBAL_GET(GodotLLVM::SETTING_FULL_BYTECODE);
 	if (strict && full) {
 		status = ERR_UNCONFIGURED;
 		get_export_platform()->add_message(EditorExportPlatform::EXPORT_MESSAGE_ERROR, "godot-llvm", "Strict mode excludes full_bytecode.");
-	} else if (!bool(GLOBAL_GET(SETTING_ENABLED)) && (strict || full)) {
+	} else if (!enabled && (strict || full)) {
 		status = ERR_UNCONFIGURED;
 		get_export_platform()->add_message(EditorExportPlatform::EXPORT_MESSAGE_ERROR, "godot-llvm", "Strict mode and full_bytecode require godot_llvm/export/enabled.");
+	} else if (enabled && !get_export_platform()->is_pack_only()) {
+		const Ref<EditorExportPlatform> platform = get_export_platform();
+		const String os = platform->get_os_name().to_lower();
+		if (has_linked_template(get_export_preset(), os, p_debug)) {
+			return;
+		}
+		// One-click deploy attaches the script debugger, which needs the VM.
+		const String reason = p_debug && !strict && (p_flags & EditorExportPlatform::DEBUG_FLAG_REMOTE_DEBUG) ?
+				String("the script debugger is attached") :
+				missing_library_support(get_export_preset(), os, p_features);
+		if (reason.is_empty()) {
+			output = LIBRARY;
+		} else if (strict) {
+			status = ERR_UNCONFIGURED;
+			platform->add_message(EditorExportPlatform::EXPORT_MESSAGE_ERROR, "godot-llvm", vformat("Strict mode requires native scripts, but %s.", reason));
+		} else {
+			output = VM;
+			print_line(vformat("godot-llvm: GDScript runs on the VM because %s.", reason));
+		}
 	}
 }
 
@@ -74,7 +134,7 @@ Error AotExportPlugin::_export_paths(const HashSet<String> &p_features, bool p_d
 		}
 	}
 #endif
-	if (!bool(GLOBAL_GET(SETTING_ENABLED))) {
+	if (output == VM) {
 		return status;
 	}
 	status = compile_targets(p_features, p_debug, r_paths);
@@ -101,9 +161,9 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		os = "linuxbsd";
 	}
 	const String features = OS::get_singleton()->get_environment("GODOT_LLVM_FEATURES").strip_edges();
-	const bool native = features == "native";
+	const bool host_cpu = features == "native";
 	const PackedStringArray arches = architectures(os);
-	if (native) {
+	if (host_cpu) {
 		ERR_FAIL_COND_V_MSG(os == "ios", ERR_INVALID_PARAMETER, "Use a portable CPU for iOS instead of GODOT_LLVM_FEATURES=native.");
 		// Check the whole preset before writing the first architecture.
 		const String host = Engine::get_singleton()->get_architecture_name();
@@ -129,8 +189,9 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		target.arch = arch;
 		target.platform = os;
 		target.directory = root.path_join(os).path_join(arch);
-		target.native = native;
-		if (native) {
+		target.native = host_cpu;
+		target.library = output == LIBRARY;
+		if (host_cpu) {
 			target.cpu = String::utf8(godot_llvm_host_cpu());
 			target.features = String::utf8(godot_llvm_host_features());
 			ERR_FAIL_COND_V_MSG(target.cpu.is_empty() || (target.cpu == "generic" && target.features.is_empty()),
@@ -173,19 +234,22 @@ Error AotExportPlugin::compile_targets(const HashSet<String> &p_features, bool p
 		}
 		const bool include_simulator = os == "ios" && bool(get_option("godot_llvm/ios_simulator"));
 		for (int slice = 0; slice < (include_simulator ? 2 : 1); ++slice) {
-			AotTarget output = target;
+			AotTarget slice_target = target;
 			if (os == "ios") {
-				output.directory = output.directory.path_join(slice == 0 ? "device" : "simulator");
+				slice_target.directory = slice_target.directory.path_join(slice == 0 ? "device" : "simulator");
 				if (slice == 1) {
-					output.triple += "-simulator";
+					slice_target.triple += "-simulator";
 				}
 			}
-			output.directory = output.directory.path_join(p_debug ? "debug" : "release");
+			slice_target.directory = slice_target.directory.path_join(target.library ? "library" : "").path_join(p_debug ? "debug" : "release");
 			String digest;
-			Error err = compile_project(output, digest);
+			Error err = compile_project(slice_target, digest);
 			ERR_FAIL_COND_V(err != OK, err);
 			ERR_FAIL_COND_V(!fingerprint.is_empty() && fingerprint != digest, ERR_INVALID_DATA);
 			fingerprint = digest;
+			if (target.library) {
+				add_shared_object(slice_target.directory.path_join(GodotLLVM::library_file(os, arch, p_debug)), { arch }, String());
+			}
 		}
 	}
 	ERR_FAIL_COND_V_MSG(fingerprint.is_empty(), ERR_UNAVAILABLE, "No supported godot-llvm architecture selected.");

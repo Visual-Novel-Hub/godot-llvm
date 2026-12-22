@@ -12,7 +12,7 @@ The shader compiler is experimental. It runs only in the editor.
 | Source build with RenderingDevice | Included by default |
 | Source build with `GODOT_LLVM_SHADER_IR=off` | Omitted |
 | Source build with OpenGL only | Omitted |
-| [Release ZIP](install.md) | Omitted |
+| [Release ZIP](install.md) | Included |
 
 Without the shader compiler, the editor keeps Godot's usual shader compiler, glslang.
 

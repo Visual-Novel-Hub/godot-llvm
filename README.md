@@ -5,7 +5,7 @@
 | Compiler | Technology | What it does | Availability |
 |---|---|---|---|
 | [GDScript compiler](docs/src/gdscript.md) | **LLVM** | Compiles scripts ahead of time (AOT) to CPU instructions or WebAssembly | Release and source-built editors |
-| [Shader compiler](docs/src/shaders.md) (experimental) | **MLIR** | Optimizes vertex, fragment and compute stages and writes SPIR-V for the GPU | Source-built editors |
+| [Shader compiler](docs/src/shaders.md) (experimental) | **MLIR** | Optimizes vertex, fragment and compute stages and writes SPIR-V for the GPU | Release and source-built editors |
 
 You can use one compiler without the other. Players need neither compiler.
 
@@ -28,8 +28,8 @@ The GDScript compiler produces code for the CPU. The shader compiler produces co
 | Web | WebGPU | WebGL 2 |
 
 The [release editors](docs/src/install.md) use Metal on Apple Silicon and Vulkan on Windows for Forward+ and Mobile.
-Both support WebGPU export with shader conversion in the browser.
-They omit the shader compiler and keep Godot's usual one. Use a [source build](docs/src/build-from-source.md) for the shader compiler or the WGSL baker.
+Both support WebGPU export.
+Both include the GDScript compiler (LLVM), the shader compiler (MLIR), the WGSL baker (Tint) and the LLD linker.
 
 ### Bake Vulkan shaders for Android
 
@@ -98,7 +98,8 @@ Players need no LLVM, MLIR or Rust. After script changes, export again and relin
 ## Install from a release
 
 Choose your host's editor ZIP under [Releases](https://github.com/Visual-Novel-Hub/godot-llvm/releases).
-Follow the [installation instructions](docs/src/install.md) and use the same release tag for your export templates.
+Install `godot-llvm-export-templates.tpz` from the same release and [export your game](docs/src/install.md#export-a-game-with-the-downloads-only). You need no compiler or SDK for desktop and Web.
+The export contains native GDScript on Windows, macOS, Linux and Android. Web and iOS use the VM unless you [link a template](docs/src/install.md#build-a-game-with-the-downloaded-editor) for your game.
 
 ## Build from source
 

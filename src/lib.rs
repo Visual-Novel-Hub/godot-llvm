@@ -16,6 +16,7 @@ use inkwell::{
     OptimizationLevel,
     builder::BuilderError,
     context::Context,
+    memory_buffer::MemoryBuffer,
     module::Module,
     passes::PassBuilderOptions,
     support::LLVMString,
@@ -349,6 +350,19 @@ extern "C" fn godot_llvm_discard_script(ptr: *mut Export) -> i32 {
             .take()
             .ok_or_else(|| fatal("missing discovery module"))?;
         Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_emit_ir(ptr: *mut Export, ir: *const c_char, path: *const c_char) -> i32 {
+    invoke(ptr, |e| {
+        let machine = e.machine.as_ref().unwrap();
+        let c = Context::create();
+        let source = MemoryBuffer::create_from_memory_range_copy(input(ir)?.as_bytes(), "library");
+        let m = c.create_module_from_ir(source)?;
+        m.set_triple(&machine.get_triple());
+        m.set_data_layout(&machine.get_target_data().get_data_layout());
+        emit_object(machine, &m, Path::new(&input(path)?))
     })
 }
 

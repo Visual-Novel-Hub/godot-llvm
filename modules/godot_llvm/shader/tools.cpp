@@ -29,6 +29,12 @@
 #endif
 
 namespace shader_tools {
+String locate(const char *built) {
+	const String path = String::utf8(built);
+	const String shipped = OS::get_singleton()->get_executable_path().get_base_dir().path_join(path.get_file());
+	return FileAccess::exists(shipped) ? shipped : path;
+}
+
 namespace {
 using Digest = std::array<uint8_t, 32>;
 
@@ -55,6 +61,11 @@ bool fingerprint(const String &tool, const List<String> &args, const uint8_t *by
 
 #ifdef MACOS_ENABLED
 #ifdef GODOT_LLVM_WORKER
+const CharString &worker_path() {
+	static const CharString path = locate(GODOT_LLVM_WORKER).utf8();
+	return path;
+}
+
 bool trace_workers() {
 	const char *trace = std::getenv("GODOT_LLVM_SHADER_TRACE");
 	return trace && strcmp(trace, "1") == 0;
@@ -100,8 +111,8 @@ struct Worker {
 			return false;
 		}
 		int on = 1;
-		char path[] = GODOT_LLVM_WORKER;
-		char *argv[] = { path, nullptr };
+		CharString path = worker_path();
+		char *argv[] = { path.ptrw(), nullptr };
 		bool ok = setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0 &&
 				spawn_tool(child, argv, pair[1], true);
 		close(pair[1]);
@@ -304,7 +315,7 @@ bool Tools::run(const String &tool, const List<String> &options, const uint8_t *
 
 bool Tools::invoke(const String &tool, const List<String> &options, const uint8_t *bytes, size_t size, std::vector<uint32_t> *result) {
 #ifdef GODOT_LLVM_WORKER
-	static const bool enabled = OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_WORKER") != "0" && access(GODOT_LLVM_WORKER, X_OK) == 0;
+	static const bool enabled = OS::get_singleton()->get_environment("GODOT_LLVM_SHADER_WORKER") != "0" && access(worker_path().get_data(), X_OK) == 0;
 	if (enabled) {
 		std::string flags;
 		for (const String &option : options) {

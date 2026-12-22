@@ -1,0 +1,313 @@
+name: Build downloads
+run-name: Build editors and templates for ${{ inputs.ref || github.ref_name }}
+
+# Builds and tests everything a release offers, without publishing it.
+# Push a branch named build/... to try a change.
+on:
+  push:
+    branches: ["build/**"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build. Defaults to the selected branch.
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  editor:
+    name: editor ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            os: windows-x86_64
+            editor: godot.windows.editor.x86_64.exe
+          - runner: macos-26
+            os: macos-arm64
+            editor: Godot.app/Contents/MacOS/Godot
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          # Godot 4.8 uses compression.zstd from the standard library.
+          python-version: "3.14"
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Install macOS libraries
+        if: runner.os == 'macOS'
+        run: brew install llvm@23 lld@23 spirv-tools dylibbundler
+      - name: Restore MLIR
+        id: mlir
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/mlir-23.1.7
+            target/spirv-tools
+          key: mlir-${{ matrix.os }}-${{ hashFiles('scripts/build_mlir.py') }}
+      - name: Build MLIR
+        if: steps.mlir.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install ninja==1.13.0
+          python scripts/build_mlir.py
+      - name: Build Windows editor with MSVC
+        if: runner.os == 'Windows'
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          llvm=clang+llvm-23.1.7-x86_64-pc-windows-msvc
+          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/$llvm.tar.xz" -o llvm.tar.xz
+          echo '3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0  llvm.tar.xz' | sha256sum -c -
+          tar -xJf llvm.tar.xz "$llvm/include" "$llvm/bin/llvm-config.exe" \
+            "$llvm/bin/clang++.exe" "$llvm/bin/lld.exe" "$llvm/bin/LLVM-C.dll" "$llvm/lib/LLVM-C.lib"
+          LLVM_SYS_231_PREFIX=$(cygpath -am "$llvm")
+          export LLVM_SYS_231_PREFIX
+          python scripts/build.py platform=windows arch=x86_64 target=editor d3d12=no webgpu=yes
+          mkdir dist
+          cp target/godot-*/bin/godot.windows.editor.x86_64{,.console}.exe \
+            target/godot-*/bin/wgsl_convert_cli.exe target/spirv-tools/bin/spirv-{opt,val}.exe \
+            "$llvm/bin/lld.exe" "$llvm/bin/LLVM-C.dll" dist/
+          cp target/spirv-tools/LICENSE dist/SPIRV-Tools-LICENSE.txt
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/llvm/LICENSE.TXT -o dist/LLVM-LICENSE.txt
+          python -m zipfile -c godot-llvm-windows-x86_64.zip dist/*
+      - name: Build and bundle macOS editor
+        if: runner.os == 'macOS'
+        run: |
+          LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)
+          export LLVM_SYS_231_PREFIX
+          python scripts/build.py platform=macos arch=arm64 target=editor metal=yes vulkan=yes use_volk=yes webgpu=yes \
+            generate_bundle=yes bundle_sign_identity=
+          scripts/bundle_macos.sh target/godot-*/ dist
+          ditto -c -k --keepParent dist/Godot.app godot-llvm-macos-arm64.zip
+      - name: Verify AOT export with the packaged editor
+        env:
+          EDITOR: dist/${{ matrix.editor }}
+        run: |
+          "$EDITOR" --headless --path tests/project --import
+          "$EDITOR" --headless --path tests/project --export-pack Linux "$PWD/target/test.pck"
+          test -s target/test.pck
+          generated=tests/project/.godot/godot-llvm/linuxbsd/x86_64/release
+          object=$(grep -Em1 '^[0-9a-f]{24}\.o$' "$generated/godot_llvm.objects")
+          test -s "$generated/$object"
+      - name: Compile shaders with the packaged MLIR and Tint
+        env:
+          EDITOR: ${{ matrix.editor }}
+        run: |
+          suffix=$([[ "$RUNNER_OS" == Windows ]] && echo .exe || true)
+          export PATH="$PWD/target/spirv-tools/bin:$PATH"
+          python scripts/verify_shader_targets.py "$PWD/dist/$EDITOR" \
+            --tint "$PWD/dist/$(dirname "$EDITOR")/wgsl_convert_cli$suffix"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: godot-llvm-${{ matrix.os }}
+          path: godot-llvm-${{ matrix.os }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  # The same targets as Godot's own TPZ, built with the engine patches.
+  template:
+    name: template ${{ matrix.platform }} ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Godot's toolchains keep the games compatible with older distributions.
+          - { platform: linuxbsd, variant: x86_64, runner: ubuntu-24.04, sdk: x86_64-godot-linux-gnu, sha256: 9ecde61f7d500ffbd8cffddef3149a01984802c033ca19935d25e28293f34bb8 }
+          - { platform: linuxbsd, variant: x86_32, runner: ubuntu-24.04, sdk: i686-godot-linux-gnu, sha256: f76169fc3e42af448597a4949d5bf3b97dfc3740ec0c1270c95d96c1d1cfe409 }
+          - { platform: linuxbsd, variant: arm64, runner: ubuntu-24.04, sdk: aarch64-godot-linux-gnu, sha256: 2550952e511548d636fadce1ef09c7017a123f077918dac2a838975f4a2a43c3 }
+          - { platform: linuxbsd, variant: arm32, runner: ubuntu-24.04, sdk: arm-godot-linux-gnueabihf, sha256: 218e636f0c53db7cc3aa37f9e0e5402101c6ead33d4c85cb67229158480b9a60 }
+          - { platform: windows, variant: x86_64, runner: windows-2025 }
+          - { platform: windows, variant: x86_32, runner: windows-2025 }
+          - { platform: windows, variant: arm64, runner: windows-2025 }
+          - { platform: macos, variant: arm64, runner: macos-26 }
+          - { platform: macos, variant: x86_64, runner: macos-26 }
+          - { platform: ios, variant: arm64, runner: macos-26 }
+          - { platform: visionos, variant: arm64, runner: macos-26 }
+          - { platform: android, variant: arm64, runner: ubuntu-24.04 }
+          - { platform: android, variant: arm32, runner: ubuntu-24.04 }
+          - { platform: android, variant: x86_64, runner: ubuntu-24.04 }
+          - { platform: android, variant: x86_32, runner: ubuntu-24.04 }
+          - { platform: web, variant: threads, runner: ubuntu-24.04 }
+          - { platform: web, variant: nothreads, runner: ubuntu-24.04 }
+          - { platform: web, variant: dlink, runner: ubuntu-24.04 }
+          - { platform: web, variant: dlink_nothreads, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install Godot's Linux toolchain
+        if: matrix.platform == 'linuxbsd'
+        env:
+          SDK: ${{ matrix.sdk }}_sdk-buildroot
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-bin
+          curl -fsSL --retry 3 "https://github.com/godotengine/buildroot/releases/download/godot-2026.05.x-1/$SDK.tar.bz2" -o "$RUNNER_TEMP/sdk.tar.bz2"
+          echo "$SHA256  $RUNNER_TEMP/sdk.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/sdk.tar.bz2" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$SDK/relocate-sdk.sh"
+          echo "TOOLCHAIN=$RUNNER_TEMP/$SDK/bin" >> "$GITHUB_ENV"
+      - name: Install Emscripten
+        if: matrix.platform == 'web'
+        run: |
+          git clone --depth 1 --branch 6.0.13 https://github.com/emscripten-core/emsdk "$RUNNER_TEMP/emsdk"
+          test "$(git -C "$RUNNER_TEMP/emsdk" rev-parse HEAD)" = 35659964bc2762fffec0d257997fb61475f765b7
+          "$RUNNER_TEMP/emsdk/emsdk" install 6.0.13
+          "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.13
+      - name: Build debug and release templates
+        run: |
+          python=$(command -v python)
+          if [[ -n "${TOOLCHAIN:-}" ]]; then export PATH="$TOOLCHAIN:$PATH"; fi
+          if [[ "$PLATFORM" == web ]]; then source "$RUNNER_TEMP/emsdk/emsdk_env.sh"; fi
+          "$python" scripts/build_templates.py build "$PLATFORM" "$VARIANT" stage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: template-${{ matrix.platform }}-${{ matrix.variant }}
+          path: stage
+          if-no-files-found: error
+          retention-days: 3
+
+  pack:
+    name: Package the TPZ
+    needs: template
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: template-*
+          merge-multiple: true
+          path: stage
+      - name: Build the Android packages and the TPZ
+        run: python scripts/build_templates.py pack stage godot-llvm-export-templates.tpz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: export-templates
+          path: godot-llvm-export-templates.tpz
+          if-no-files-found: error
+          compression-level: 0
+
+  # A new user's path: two downloads, no LLVM, MLIR, Rust or compiler.
+  verify:
+    name: export with ${{ matrix.os }}
+    needs: [editor, pack]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            os: windows-x86_64
+            editor: godot.windows.editor.x86_64.console.exe
+          - runner: macos-26
+            os: macos-arm64
+            editor: Godot.app/Contents/MacOS/Godot
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@v8
+        with:
+          name: godot-llvm-${{ matrix.os }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: export-templates
+      - name: Export for every platform and start the native game
+        env:
+          EDITOR: ${{ matrix.editor }}
+          ARCHIVE: godot-llvm-${{ matrix.os }}.zip
+        run: |
+          mkdir editor
+          if [[ "$RUNNER_OS" == macOS ]]; then ditto -x -k "$ARCHIVE" editor; else python -m zipfile -e "$ARCHIVE" editor; fi
+          python scripts/verify_templates.py "editor/$EDITOR" godot-llvm-export-templates.tpz --games games
+      - uses: actions/upload-artifact@v7
+        with:
+          name: games-${{ matrix.os }}
+          path: games
+          if-no-files-found: error
+          retention-days: 3
+
+  start:
+    name: start on ${{ matrix.game }}, exported with ${{ matrix.os }}
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-x86_64, macos-arm64]
+        game: [linux, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GAME: ${{ matrix.game }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: games-${{ matrix.os }}
+          path: games
+      - name: Install an Android emulator
+        if: matrix.game == 'android'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$tools/sdkmanager" emulator 'system-images;android-34;google_apis;x86_64' > /dev/null
+          echo no | "$tools/avdmanager" create avd -n game -k 'system-images;android-34;google_apis;x86_64'
+      - name: Start the games
+        run: python3 scripts/verify_templates.py --start "$GAME" games

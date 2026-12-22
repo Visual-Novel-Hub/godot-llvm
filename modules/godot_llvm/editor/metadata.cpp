@@ -231,7 +231,7 @@ Error GodotLLVMMetadata::add(GDScript *script, bool p_debug) {
 	return OK;
 }
 
-Error GodotLLVMMetadata::emit(String &source, int count) const {
+Error GodotLLVMMetadata::pack(PackedByteArray &packed, int &raw_size) const {
 	for (const String &path : referenced_scripts) {
 		ERR_FAIL_COND_V_MSG(!records.has(path), ERR_FILE_MISSING_DEPENDENCIES,
 				"godot-llvm: referenced script missing from export: " + path);
@@ -239,7 +239,7 @@ Error GodotLLVMMetadata::emit(String &source, int count) const {
 	print_line(vformat("godot-llvm retained %d VM %s", vm_count, vm_count == 1 ? "body" : "bodies"));
 	// Compress across scripts so repeated property descriptions and types share
 	// a dictionary. Each record can still be decoded lazily by the loader.
-	PackedByteArray raw, packed;
+	PackedByteArray raw;
 	Error err = serialize(records, raw);
 	ERR_FAIL_COND_V(err != OK, err);
 	// Spend compression time once at export. Use a local compression level to
@@ -248,6 +248,16 @@ Error GodotLLVMMetadata::emit(String &source, int count) const {
 	ERR_FAIL_COND_V(err != OK, err);
 	const size_t size = ZSTD_compress(packed.ptrw(), packed.size(), raw.ptr(), raw.size(), 18);
 	ERR_FAIL_COND_V_MSG(ZSTD_isError(size), ERR_CANT_CREATE, ZSTD_getErrorName(size));
+	raw_size = raw.size();
+	return packed.resize(size);
+}
+
+Error GodotLLVMMetadata::emit(String &source, int count) const {
+	PackedByteArray packed;
+	int raw_size = 0;
+	Error err = pack(packed, raw_size);
+	ERR_FAIL_COND_V(err != OK, err);
+	const size_t size = packed.size();
 	const char hex[] = "0123456789abcdef";
 	Vector<char> literals;
 	err = literals.resize(size * 5 + size / 32 + 1);
@@ -266,6 +276,6 @@ Error GodotLLVMMetadata::emit(String &source, int count) const {
 	*dst = 0;
 	source += "static const uint8_t metadata[] = {\n";
 	source += String::utf8(literals.ptr());
-	source += vformat("\n};\nstatic constexpr uint32_t raw_size = %d, entry_count = %d;\n", raw.size(), count);
+	source += vformat("\n};\nstatic constexpr uint32_t raw_size = %d, entry_count = %d;\n", raw_size, count);
 	return OK;
 }

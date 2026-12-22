@@ -48,8 +48,20 @@ struct Table {
 	const uint8_t *metadata;
 	uint32_t compressed_size, raw_size, entry_count;
 	bool full_bytecode;
+	const struct LibraryEntry *library = nullptr;
 };
 Table linked_scripts();
+
+// The exporter names the file and the template opens it.
+inline String library_file(const String &platform, const String &arch, bool debug) {
+	const String name = String(debug ? "template_debug." : "template_release.") + arch;
+	return platform == "windows" ? "godot_llvm." + name + ".dll" :
+			"libgodot_llvm." + name + (platform == "macos" ? ".dylib" : ".so");
+}
+#ifdef GODOT_LLVM_DYNAMIC
+bool open_library(Table &table);
+void clear_library();
+#endif
 
 #ifdef GODOT_LLVM_LINKED
 #define GODOT_LLVM_HAS_FIELD_PAYLOAD

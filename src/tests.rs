@@ -1958,3 +1958,26 @@ fn hyperbolic_intrinsics_emit_native_objects() {
             .unwrap();
     }
 }
+
+#[test]
+fn textual_ir_with_module_assembly_becomes_an_object() {
+    // The exporter emits the tables of a game library this way.
+    for triple in [
+        c"arm64-apple-macosx13.0",
+        c"aarch64-linux-android24",
+        c"x86_64-pc-windows-msvc",
+        c"armv7a-linux-androideabi24",
+    ] {
+        let session = session(triple, 1);
+        let file = path("library");
+        let ir = c"module asm \".globl stub\"\nmodule asm \"stub:\"\n@table = constant [1 x ptr] [ptr @body]\ndefine internal void @body() { ret void }";
+        let output = file.to_str().unwrap();
+        assert_eq!(godot_llvm_emit_ir(session.0, ir.as_ptr(), file.as_ptr()), 0);
+        assert!(!fs::read(output).unwrap().is_empty());
+        fs::remove_file(output).unwrap();
+        assert_eq!(
+            godot_llvm_emit_ir(session.0, c"@broken = ".as_ptr(), file.as_ptr()),
+            -1
+        );
+    }
+}

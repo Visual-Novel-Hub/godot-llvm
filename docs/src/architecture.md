@@ -122,9 +122,24 @@ The runtime distinguishes lambdas on the same line by compilation order. [Adapte
 A failed type check can select a general Godot operation inside native code.
 Once the function starts, a script error ends that call. Replaying the bytecode could repeat side effects.
 
+## Game libraries
+
+The [release templates](install.md#export-a-game-with-the-downloads-only) serve every game, so they cannot contain its scripts.
+For them the exporter links the script objects into one library per architecture:
+
+1. It writes the tables that a linked template compiles from `bindings.gen.cpp` as LLVM IR, with one adapter per typed function.
+2. LLD links that object with the script objects. The library imports nothing, so no target SDK is needed. A Mac can build the Windows DLL.
+3. Godot's exporter copies the library next to the game, signs it on macOS or stores it in the APK.
+4. At startup the template checks the ABI name and the fingerprint, then fills a table with the addresses of its runtime functions.
+
+Calls to the engine take one more indirect jump than in a linked template. Typed calls that arrive from the VM or a `Callable`
+read their argument types from a table. Loops and calls inside the compiled code do not change.
+
+A linked template keeps its own tables and never opens a library.
+
 ## Shader compiler
 
-The [shader compiler](shaders.md) is experimental. Source builds with RenderingDevice include it by default. Release editors omit it.
+The [shader compiler](shaders.md) is experimental. Source builds with RenderingDevice include it by default. Release editors include it too.
 It chooses the environment for the exported game independently of the editor's graphics driver.
 
 ```mermaid

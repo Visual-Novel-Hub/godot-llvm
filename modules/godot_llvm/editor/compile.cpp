@@ -1,5 +1,6 @@
 #include "compile.h"
 #include "generator.h"
+#include "library.h"
 #include "../metadata.h"
 
 #include "core/io/dir_access.h"
@@ -247,6 +248,7 @@ struct LinkInputs {
 	NamePool names;
 	PackedStringArray objects;
 	HashSet<String> keys;
+	Vector<Binding> linked;
 	String declarations = "#include \"godot_llvm/runtime.h\"\n";
 	String entries;
 
@@ -261,6 +263,7 @@ struct LinkInputs {
 		for (const Binding &fn : bindings) {
 			ERR_FAIL_COND_V(symbols[index++] != fn.symbol || keys.has(fn.key), ERR_INVALID_DATA);
 			metadata.bind(fn.function, keys.size(), fn.lambda_id);
+			linked.push_back(fn);
 			// Keep names searchable in the generated source without linking strings.
 			entries += "\t/* " + fn.key.c_escape().replace("*/", "* /") + " */ {";
 			keys.insert(fn.key);
@@ -457,7 +460,14 @@ Error compile_project(const AotTarget &target, String &digest) {
 			inputs.objects.push_back(file);
 		}
 	}
-	err = inputs.write(target, digest);
+	if (target.library) {
+		LibraryInputs library{ inputs.linked, inputs.names, inputs.objects, {}, 0, digest };
+		err = inputs.metadata.pack(library.metadata, library.raw_size);
+		ERR_FAIL_COND_V(err != OK, err);
+		err = link_library(out, target, library);
+	} else {
+		err = inputs.write(target, digest);
+	}
 	ERR_FAIL_COND_V(err != OK, err);
 	print_line(vformat("godot-llvm %s emitted %d functions in %d objects to %s", target.triple, inputs.keys.size(), inputs.objects.size(), target.directory));
 	return OK;

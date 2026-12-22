@@ -1,6 +1,7 @@
 #ifdef GODOT_LLVM_LINKED
 #include "metadata.h"
 #include "runtime.h"
+#include "library.h"
 #include "swiss.h"
 
 #include "core/io/compression.h"
@@ -368,6 +369,7 @@ GDScriptFunction *GodotLLVMMetadata::function(GDScript *script, const Array &dat
 	}
 	fn->native_call = table.entries[index].call;
 	fn->native_body = table.entries[index].body;
+	fn->native_entry = table.library ? &table.library[index] : nullptr;
 	static const bool trace = OS::get_singleton()->get_environment("GODOT_LLVM_TRACE_BINDINGS") == "1";
 	if (trace) {
 		print_line("godot-llvm bound " + GodotLLVM::key(script, fn->name, fn->_initial_line, data[FN_LAMBDA_ID]));

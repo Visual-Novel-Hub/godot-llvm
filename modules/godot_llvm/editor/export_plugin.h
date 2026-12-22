@@ -6,6 +6,8 @@ class AotExportPlugin : public EditorExportPlugin {
 	GDCLASS(AotExportPlugin, EditorExportPlugin);
 
 	Error status = OK;
+	// Where the compiled scripts of this export go.
+	enum Output { VM, LIBRARY, TEMPLATE } output = VM;
 	Error compile_targets(const HashSet<String> &p_features, bool p_debug, const HashSet<String> &p_paths);
 
 protected:

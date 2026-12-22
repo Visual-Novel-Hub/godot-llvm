@@ -35,14 +35,15 @@ For macOS and Linux, install the tools in the table.
 | Python | Python 3.14 or later with `venv`, `pip` and `compression.zstd`. Python 3.12 and 3.13 require `zstandard` in the build environment. |
 | `patch` | A command that accepts `-p1` |
 | LLVM | For the GDScript compiler, 23.1.x with `llvm-config`, headers, the shared library and backends for your targets |
-| MLIR and SPIRV-Tools | For the shader compiler, install the LLVM 23.1 MLIR headers and shared library, `spirv-opt` and `spirv-val`. Keep Godot’s bundled glslang enabled. |
+| MLIR and SPIRV-Tools | For the shader compiler, install the LLVM 23.1 MLIR headers and shared library, `spirv-opt` and `spirv-val`. On Windows, run `python scripts/build_mlir.py` with CMake and Ninja instead. Keep Godot’s bundled glslang enabled. |
+| LLD | Optional `lld` next to `llvm-config` or in `PATH`. The exporter links [game libraries](architecture.md#game-libraries) with it. |
 | Clang | `clang++` version 23 for the frame operations |
 | Godot build tools | [macOS with Xcode](https://docs.godotengine.org/en/stable/engine_details/development/compiling/compiling_for_macos.html) or [Linux with development libraries](https://docs.godotengine.org/en/stable/engine_details/development/compiling/compiling_for_linuxbsd.html) |
 
 On Apple Silicon with Homebrew and [rustup](https://rustup.rs/), use these commands.
 
 ```sh
-brew install python llvm@23 spirv-tools
+brew install python llvm@23 lld@23 spirv-tools
 rustup toolchain install stable
 export LLVM_SYS_231_PREFIX="$(brew --prefix llvm@23)"
 ```

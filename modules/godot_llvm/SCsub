@@ -17,6 +17,14 @@ def fail(message):
 
 
 generated = env["godot_llvm_generated"]
+here = Path(Dir(".").srcnode().abspath)
+# A game library calls these through a table. See library.h.
+runtime = "".join(f"GODOT_LLVM_RUNTIME({name})\n" for name in sorted(set(re.findall(
+    r'^extern "C" [\w *]+?\b(godot_llvm_\w+)\([^;]*\{$',
+    "".join((here / f).read_text(encoding="utf-8") for f in ("variant.cpp", "register_types.cpp")), re.M))))
+listing = here / "runtime.gen.inc"
+if not listing.is_file() or listing.read_text(encoding="utf-8") != runtime:
+    listing.write_text(runtime, encoding="utf-8")
 if env.editor_build:
     if generated:
         fail("godot_llvm_generated is for templates only")
@@ -45,6 +53,11 @@ if env.editor_build:
     if env["builtin_zstd"]:
         module.Prepend(CPPPATH=["#thirdparty/zstd"])
     editor = module.Clone()
+    # Release editors carry LLD beside the executable. Source builds use the installed one.
+    bindir = subprocess.check_output([config, "--bindir"], text=True).strip()
+    lld = shutil.which("lld", path=bindir) or shutil.which("lld")
+    if lld:
+        editor.Append(CPPDEFINES=[("GODOT_LLVM_LLD", '\\"' + Path(lld).as_posix() + '\\"')])
     if env["godot_llvm_shader_ir"] and env["opengl3"]:
         editor.Append(CPPDEFINES=["GODOT_LLVM_GLES3_BAKER"])
     editor.add_source_files(env.modules_sources, "editor/*.cpp")
@@ -56,15 +69,26 @@ if env.editor_build:
         optimizer = shutil.which("spirv-opt") or shutil.which("spirv-opt", path=str(root / "target/spirv-tools/bin"))
         if not validator or not optimizer:
             fail("GODOT_LLVM_SHADER_IR=on requires spirv-opt and spirv-val")
-        libdir = Path(subprocess.check_output([config, "--libdir"], text=True).strip())
-        mlir = libdir / {"windows": "MLIR.lib", "macos": "libMLIR.dylib"}.get(env["platform"], "libMLIR.so")
-        if not mlir.is_file():
-            fail(f"Shader compilation requires the MLIR shared library at {mlir}")
-        env.Append(LIBS=[env.File(str(mlir))])
+        # A static build from scripts/build_mlir.py wins over the installed library.
+        # Both use the release that vendor/mlir-spirv extends.
+        static = root / "target/mlir-23.1.7"
+        include = subprocess.check_output([config, "--includedir"], text=True).strip()
+        if static.is_dir():
+            include = str(static / "include")
+            libs = sorted(lib for lib in (static / "lib").iterdir() if lib.suffix in (".a", ".lib"))
+            env.Append(LIBS=[env.File(str(lib)) for lib in libs])
+        else:
+            libdir = Path(subprocess.check_output([config, "--libdir"], text=True).strip())
+            mlir = libdir / {"windows": "MLIR.lib", "macos": "libMLIR.dylib"}.get(env["platform"], "libMLIR.so")
+            if not mlir.is_file():
+                fail(f"Shader compilation requires MLIR. Install {mlir} or run scripts/build_mlir.py")
+            env.Append(LIBS=[env.File(str(mlir))])
+        if env.msvc:
+            # The flags LLVM uses for its own headers.
+            shader.AppendUnique(CCFLAGS=["/bigobj", "/permissive-", "/Zc:__cplusplus"])
         shader.Append(CPPDEFINES=[
             ("GODOT_LLVM_SPIRV_OPT", '\\"' + Path(optimizer).resolve().as_posix() + '\\"'),
             ("GODOT_LLVM_SPIRV_VAL", '\\"' + Path(validator).resolve().as_posix() + '\\"')])
-        include = subprocess.check_output([config, "--includedir"], text=True).strip()
         shader.Prepend(CPPPATH=["#thirdparty/glslang", "#thirdparty/spirv-headers/include/spirv/unified1", include])
         if env["platform"] == "macos":
             # Only use libraries installed alongside both CLI tools. A bin-only
@@ -165,5 +189,9 @@ elif generated:
         if not re.fullmatch(r"[a-f0-9]{24}\.(o|obj)", name) or not (directory / name).is_file():
             fail(f"missing or invalid object {name}")
         env.modules_sources.append(env.File(str(directory / name)))
+elif env["platform"] in ("windows", "linuxbsd", "macos", "android") and not (
+        env["platform"] == "windows" and env["arch"] == "x86_32"):
+    # Shared by all games. Compiled scripts come from a library beside the game.
+    module.Append(CPPDEFINES=["GODOT_LLVM_LINKED", "GODOT_LLVM_DYNAMIC"])
 
 module.add_source_files(env.modules_sources, "*.cpp")

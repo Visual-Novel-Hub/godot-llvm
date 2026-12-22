@@ -87,6 +87,8 @@ int32_t godot_llvm_reject(AotExport *, const char *reason);
 int32_t godot_llvm_finish_function(AotExport *);
 int32_t godot_llvm_profile(AotExport *, const char *digest, AotLto lto);
 int32_t godot_llvm_discard_script(AotExport *);
+// Compiles textual IR for the export target. The caller owns the source.
+int32_t godot_llvm_emit_ir(AotExport *, const char *ir, const char *path);
 int32_t godot_llvm_link_project(AotExport *, const char *path);
 // Group symbols are newline-separated. A step is an index into this group.
 int32_t godot_llvm_tail_group(AotExport *, const char *symbols, uint32_t entry, bool guarded);

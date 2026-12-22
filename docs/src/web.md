@@ -25,6 +25,12 @@ extension flags from the preset. It passes the matching template to the editor i
 `GODOT_LLVM_WEB_TEMPLATE` for one process. The script preserves the project files and custom template paths.
 Test custom shaders against the limits of the selected driver.
 
+### Use the installed templates
+
+With the [release templates](install.md#export-a-game-with-the-downloads-only) installed, export the Web preset from the editor.
+You need no Emscripten. The game uses WebGPU with the WebGL 2 fallback and runs GDScript on the VM.
+Continue below to compile GDScript to WebAssembly.
+
 ### Use a release editor
 
 Use the editor and source tree from the [same tag](install.md#build-a-game-with-the-downloaded-editor).

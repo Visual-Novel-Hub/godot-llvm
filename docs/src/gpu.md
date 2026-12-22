@@ -99,7 +99,7 @@ The browser creates the final GPU pipelines. Neither Web path runs MLIR in the b
 
 ### MLIR stages and limits
 
-The release ZIPs include LLVM for GDScript. They omit MLIR and the WebGPU baker. [Build from source](shaders.md#build-an-mlir-editor) to get them.
+The release ZIPs include MLIR and the WebGPU baker. See [their contents](install.md#choose-an-editor).
 The editor selects the target from the export destination even when the editor uses a different graphics API.
 
 | Destination | SPIR-V | Validation environment | Next step |

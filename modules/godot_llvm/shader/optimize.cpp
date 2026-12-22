@@ -155,7 +155,8 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 				args.push_back(pass);
 			}
 		}
-		if (!tools.run(GODOT_LLVM_SPIRV_OPT, args, reinterpret_cast<const uint8_t *>(words.data()), words.size() * sizeof(uint32_t), &words)) {
+		static const String optimizer = shader_tools::locate(GODOT_LLVM_SPIRV_OPT);
+		if (!tools.run(optimizer, args, reinterpret_cast<const uint8_t *>(words.data()), words.size() * sizeof(uint32_t), &words)) {
 			return false;
 		}
 	}
@@ -163,7 +164,8 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 	if (stage.scalar_layout) {
 		validation.push_back("--scalar-block-layout");
 	}
-	if (!tools.run(GODOT_LLVM_SPIRV_VAL, validation,
+	static const String validator = shader_tools::locate(GODOT_LLVM_SPIRV_VAL);
+	if (!tools.run(validator, validation,
 				reinterpret_cast<const uint8_t *>(words.data()), words.size() * sizeof(uint32_t))) {
 		return false;
 	}
