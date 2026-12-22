@@ -8,7 +8,7 @@ description: Install godot-llvm, a GDScript compiler (LLVM) and shader compiler 
 godot-llvm contains two compilers. Both run in the editor.
 
 - The GDScript compiler uses LLVM. It compiles scripts for the CPU. Release and source-built editors include it.
-- The shader compiler uses MLIR. It compiles shader stages to SPIR-V for the GPU. Release editors after 0.14.3 and source-built editors with RenderingDevice include it.
+- The shader compiler uses MLIR. It compiles shader stages to SPIR-V for the GPU. Release editors since 0.15.0 and source-built editors with RenderingDevice include it.
 
 ## Identify the game and build host
 
@@ -26,18 +26,18 @@ Keep signing credentials out of logs and version control.
 
 Follow [release installation](../../../docs/src/install.md). Check the requested tag or the latest stable
 [GitHub release](https://github.com/Visual-Novel-Hub/godot-llvm/releases) for a matching asset.
-For example, `v0.14.3-480` pairs godot-llvm 0.14.3 with Godot 4.8.0.
+For example, `v0.15.0-480` pairs godot-llvm 0.15.0 with Godot 4.8.0.
 Extract into a separate directory and preserve any existing Godot installation.
 
 - Apple Silicon on macOS 26+ uses `godot-llvm-macos-arm64.zip`. Keep the app bundle intact. Set `editor` to its `Contents/MacOS/Godot`.
 - Windows x86-64 uses `godot-llvm-windows-x86_64.zip`. Keep all extracted files together. Use the `.console.exe` wrapper for commands.
 
 Run the selected executable with `--headless --version`. Record the release tag separately because the version output identifies only Godot.
-Release editors after 0.14.3 contain LLVM, MLIR, SPIRV-Tools, Tint and LLD.
+Release editors since 0.15.0 contain LLVM, MLIR, SPIRV-Tools, Tint and LLD.
 
 ### Export with the release downloads
 
-This is the default path for every game. It needs the editor ZIP and `godot-llvm-export-templates.tpz` from the same release, after 0.14.3.
+This is the default path for every game. It needs the editor ZIP and `godot-llvm-export-templates.tpz` from the same release, 0.15.0 or later.
 
 **Do not install or ask for anything else.** Do not install Rust, LLVM, MLIR, Clang, LLD, SPIRV-Tools, Tint, Python, Emscripten, the NDK or Visual Studio.
 Do not clone this repository, run `scripts/build.py` or link a template. Only these targets need a separate SDK, as in the standard Godot editor:
@@ -150,9 +150,9 @@ Compatibility lacks RenderingDevice compute. Report any missing effect or comput
 ### Compile GPU shaders
 
 Treat GDScript AOT, MLIR shader compilation and WGSL baking as separate options.
-Release editors after 0.14.3 include all of them.
+Release editors since 0.15.0 include all of them.
 
-1. Use a release editor after 0.14.3. It needs no other tools. For a source build without MLIR, [build an MLIR editor](../../../docs/src/shaders.md#build-an-mlir-editor).
+1. Use a release editor, 0.15.0 or later. It needs no other tools. For a source build without MLIR, [build an MLIR editor](../../../docs/src/shaders.md#build-an-mlir-editor).
 2. For a source build only, check bundled glslang, LLVM 23.1 with MLIR headers and shared library, `spirv-opt` and `spirv-val`.
 3. Keep the default `GODOT_LLVM_SHADER_IR=on` for the editor build and launch. Only `on` and `off` are valid.
 4. Set `GODOT_LLVM_SHADER_TRACE=1` to inspect uncached stages. Set `GODOT_LLVM_SHADER_DUMP` to an existing directory for intermediates. Use `GODOT_LLVM_SHADER_WORKER=0` for a macOS CLI comparison.
@@ -241,7 +241,7 @@ python3 scripts/export_web.py "$editor" "$project" "$out/web" --preset Web --run
 
 The script imports the game, exports objects, links the template and exports the game.
 Skip the manual link steps for this path.
-For precompiled WGSL, use a release after 0.14.3 or build the desktop editor with `webgpu=yes`.
+For precompiled WGSL, use release 0.15.0 or later or build the desktop editor with `webgpu=yes`.
 Keep `wgsl_convert_cli` beside the editor. Omit `--runtime` for the final export in a graphics session.
 
 The default WebGPU path maps Compatibility to Mobile.

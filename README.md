@@ -105,7 +105,7 @@ Players need no LLVM, MLIR or Rust. After script changes, export again.
 
 **There is nothing else to install.** LLVM, MLIR, Tint and the linker are inside the editor. You need no Rust, Python, compiler or copy of this repository.
 As in the standard Godot editor, Android also needs the JDK and Android SDK, and iOS needs Xcode.
-This applies to releases after 0.14.3.
+This applies to release 0.15.0 and later.
 
 The export contains native GDScript on Windows, macOS, Linux and Android. Web and iOS use the VM unless you [link a template](docs/src/install.md#optional-link-a-template-for-your-game) for your game.
 
