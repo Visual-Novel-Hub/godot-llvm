@@ -50,6 +50,8 @@ const RuntimeSymbol runtime_symbols[] = {
 	{ "memmove", address(static_cast<void *(*)(void *, const void *, size_t)>(&memmove)) },
 	{ "memset", address(static_cast<void *(*)(void *, int, size_t)>(&memset)) },
 	{ "memcmp", address(static_cast<int (*)(const void *, const void *, size_t)>(&memcmp)) },
+	// A weaker memcmp. Android has it only as a macro.
+	{ "bcmp", address(static_cast<int (*)(const void *, const void *, size_t)>(&memcmp)) },
 	{ "strlen", address(static_cast<size_t (*)(const char *)>(&strlen)) },
 #define SUPPORT(name) { #name, address(&name) },
 #if defined(__APPLE__)

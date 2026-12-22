@@ -6,7 +6,7 @@
  	using NativeBody = int32_t (*)(void *, uint32_t);
 +	// An unchanged epoch means no GDScriptInstance has lost its backing
 +	// storage since the frame was validated. Only invalidation writes it.
-+	static inline SafeNumeric<uint64_t> aot_member_epoch;
++	static inline SafeNumeric<uint64_t> aot_member_epoch{ 0 };
  	struct NativeFrame {
  		GDScriptFunction *function;
  		GDScriptInstance *instance;

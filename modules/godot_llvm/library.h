@@ -68,8 +68,8 @@ extern const RuntimeSymbol runtime_symbols[];
 	F(atan2) F(pow) F(fmod) F(hypot) F(fmin) F(fmax) F(copysign)
 
 // Compiler support functions differ by target. The first argument is the C name.
-#define GODOT_LLVM_SUPPORT_APPLE(F) F(bcmp) F(bzero) F(__sincos_stret) F(__sincosf_stret)
-#define GODOT_LLVM_SUPPORT_LINUX(F) F(bcmp) F(sincos) F(sincosf)
+#define GODOT_LLVM_SUPPORT_APPLE(F) F(bzero) F(__sincos_stret) F(__sincosf_stret)
+#define GODOT_LLVM_SUPPORT_LINUX(F) F(sincos) F(sincosf)
 #define GODOT_LLVM_SUPPORT_WINDOWS(F) F(__chkstk)
 #define GODOT_LLVM_SUPPORT_X86_32(F) F(__divdi3) F(__moddi3) F(__udivdi3) F(__umoddi3)
 #define GODOT_LLVM_SUPPORT_ARM32(F) \

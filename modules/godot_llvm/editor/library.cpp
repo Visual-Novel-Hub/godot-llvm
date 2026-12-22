@@ -26,7 +26,7 @@ PackedStringArray runtime_names(const String &platform, const String &arch) {
 #define PAIR(name) names.push_back(#name); names.push_back(#name "f");
 	GODOT_LLVM_MATH_UNARY(PAIR)
 	GODOT_LLVM_MATH_BINARY(PAIR)
-	NAME(fma) NAME(fmaf) NAME(memcpy) NAME(memmove) NAME(memset) NAME(memcmp) NAME(strlen)
+	NAME(fma) NAME(fmaf) NAME(memcpy) NAME(memmove) NAME(memset) NAME(memcmp) NAME(bcmp) NAME(strlen)
 	if (platform == "macos") {
 		GODOT_LLVM_SUPPORT_APPLE(NAME)
 	} else if (platform == "windows") {
