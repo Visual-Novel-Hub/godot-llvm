@@ -94,14 +94,14 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/$llvm.tar.xz" -o llvm.tar.xz
           echo '3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0  llvm.tar.xz' | sha256sum -c -
           tar -xJf llvm.tar.xz "$llvm/include" "$llvm/bin/llvm-config.exe" \
-            "$llvm/bin/clang++.exe" "$llvm/bin/lld.exe" "$llvm/bin/LLVM-C.dll" "$llvm/lib/LLVM-C.lib"
+            "$llvm/bin/clang++.exe" "$llvm/bin/lld.exe" --wildcards "$llvm/lib/LLVM*.lib"
           LLVM_SYS_231_PREFIX=$(cygpath -am "$llvm")
           export LLVM_SYS_231_PREFIX
           python scripts/build.py platform=windows arch=x86_64 target=editor d3d12=no webgpu=yes
           mkdir dist
           cp target/godot-*/bin/godot.windows.editor.x86_64{,.console}.exe \
             target/godot-*/bin/wgsl_convert_cli.exe target/spirv-tools/bin/spirv-{opt,val}.exe \
-            "$llvm/bin/lld.exe" "$llvm/bin/LLVM-C.dll" dist/
+            "$llvm/bin/lld.exe" dist/
           # The guide promises that nothing else needs an installation.
           if grep -liaE '(vcruntime|msvcp)[0-9_]+\.dll' dist/*; then
             echo 'These files need the Visual C++ Redistributable' >&2

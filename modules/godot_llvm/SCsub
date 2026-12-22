@@ -35,15 +35,21 @@ if env.editor_build:
         fail("LLVM 23.1 required, check LLVM_SYS_231_PREFIX")
     cargo = ["cargo", "build", "--lib", "--release", "--locked", "--offline", "--target-dir", "target"]
     if os.name == "nt":
-        # llvm-sys falls back to static archives on MSVC. Link the C API DLL below.
+        # Its build script expects a DLL or build-machine paths. Link LLVM below.
         cargo += ["--features", "inkwell/llvm23-1-no-llvm-linking"]
     subprocess.run(cargo, cwd=root, check=True)
     lib = "godot_llvm.lib" if os.name == "nt" else "libgodot_llvm.a"
     env.Append(LIBS=[env.File(str(root / "target" / "release" / lib))])
     if os.name == "nt":
+        # One static copy serves the GDScript compiler and MLIR. With LLVM-C.dll the
+        # editor would hold a second copy that defines the same C functions.
+        # Godot supplies the system libraries, zlib and Zstandard.
+        libdir = Path(subprocess.check_output([config, "--libdir"], text=True).strip())
+        libs = sorted(lib for lib in libdir.glob("LLVM*.lib") if lib.name != "LLVM-C.lib")
+        if not libs:
+            fail(f"No static LLVM libraries in {libdir}. Use the clang+llvm archive from the LLVM release")
         # Godot adds its build suffix to bare LIBS names on MSVC.
-        libdir = subprocess.check_output([config, "--libdir"], text=True).strip()
-        env.Append(LIBS=[env.File(str(Path(libdir) / "LLVM-C.lib"))])
+        env.Append(LIBS=[env.File(str(lib)) for lib in libs])
         env.AppendUnique(LINKFLAGS=["userenv.lib", "synchronization.lib", "dbghelp.lib", "legacy_stdio_definitions.lib"])
     else:
         flags = subprocess.check_output([config, "--link-shared", "--ldflags", "--libs", "--system-libs"], text=True)

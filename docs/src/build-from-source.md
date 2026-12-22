@@ -109,7 +109,8 @@ editor="$engine/bin/godot.linuxbsd.editor.x86_64"
 On Windows, use the [MSVC build tools](https://docs.godotengine.org/en/stable/engine_details/development/compiling/compiling_for_windows.html),
 Rust stable for MSVC, Git Bash with `patch` and Python 3.14. Download the
 [LLVM 23.1.7 x64 development archive](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.xz).
-Extract it into a directory without spaces. Set `LLVM_SYS_231_PREFIX` to the directory containing `bin/llvm-config.exe` and `lib/LLVM-C.lib`.
+Extract it into a directory without spaces. Set `LLVM_SYS_231_PREFIX` to the directory containing `bin/llvm-config.exe` and `lib/LLVMCore.lib`.
+The build links these static libraries into the editor, so it needs no LLVM DLL.
 The following Git Bash example uses only the LLVM C library. It builds the GDScript compiler and omits the shader compiler.
 
 ```sh
@@ -119,7 +120,6 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-sta
 engine=$(python scripts/build.py --prepare | tail -1 | tr -d '\r')
 engine=$(cygpath -u "$engine")
 GODOT_LLVM_SHADER_IR=off python scripts/build.py platform=windows arch=x86_64 target=editor d3d12=no
-cp "$LLVM_SYS_231_PREFIX/bin/LLVM-C.dll" "$engine/bin/"
 editor="$engine/bin/godot.windows.editor.x86_64.console.exe"
 "$editor" --headless --version
 ```

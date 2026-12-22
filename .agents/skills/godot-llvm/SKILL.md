@@ -67,7 +67,7 @@ Use the checkout containing `scripts/build.py`, three directories above this ski
 `https://github.com/Visual-Novel-Hub/godot-llvm.git` outside the game.
 
 Check Python 3.14 with Zstandard, venv, patch, Rust 2024, LLVM 23.1, Clang 23 and the target backends.
-For Python 3.12 or 3.13 install `zstandard` in the build venv. On Windows follow the MSVC section for `LLVM-C.dll`.
+For Python 3.12 or 3.13 install `zstandard` in the build venv. On Windows follow the MSVC section. It needs the static libraries from the `clang+llvm` archive.
 Set `LLVM_SYS_231_PREFIX` to the LLVM installation root when necessary.
 Use `GODOT_LLVM_CLANG` for a separate Clang 23 executable.
 
