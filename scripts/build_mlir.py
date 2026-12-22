@@ -89,7 +89,9 @@ def build_mlir(work, jobs):
     cmake(source / "llvm", build, jobs, LIBRARIES,
           "-DLLVM_ENABLE_PROJECTS=mlir", "-DLLVM_TARGETS_TO_BUILD=", "-DLLVM_ENABLE_RTTI=ON", "-DLLVM_INCLUDE_TESTS=OFF",
           "-DLLVM_INCLUDE_BENCHMARKS=OFF", "-DLLVM_INCLUDE_EXAMPLES=OFF", "-DLLVM_ENABLE_ZLIB=OFF",
-          "-DLLVM_ENABLE_ZSTD=OFF", "-DLLVM_ENABLE_LIBXML2=OFF")
+          "-DLLVM_ENABLE_ZSTD=OFF", "-DLLVM_ENABLE_LIBXML2=OFF",
+          # MSVC would tie the MLIR objects to a header object in this build's LLVM libraries.
+          "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON")
     stage = work / "install"
     for folder in (source / "llvm/include", source / "mlir/include", build / "include", build / "tools/mlir/include"):
         shutil.copytree(folder, stage / "include", dirs_exist_ok=True,
