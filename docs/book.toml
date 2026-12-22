@@ -1,6 +1,6 @@
 [book]
 title = "godot-llvm"
-description = "Compile GDScript ahead of time. Build, test and package a Godot 4.8 game."
+description = "A GDScript compiler that uses LLVM and a shader compiler that uses MLIR. Build, test and package a Godot 4.8 game."
 language = "en"
 src = "src"
 
@@ -18,3 +18,8 @@ default-theme = "light"
 preferred-dark-theme = "navy"
 additional-css = ["theme/guide.css"]
 additional-js = ["mermaid.min.js", "mermaid-init.js"]
+
+[output.html.redirect]
+"/development.html#compile-shader-stages-with-mlir" = "shaders.html"
+"/development.html#shader-optimization" = "shader-optimization.html"
+"/development.html#verify-compatibility-shaders" = "development.html#test-compatibility-shaders"

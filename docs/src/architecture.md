@@ -1,9 +1,32 @@
 # Architecture
 
+godot-llvm adds two compilers to the Godot editor.
+
+- The **GDScript compiler** uses LLVM. It turns functions into CPU instructions or WebAssembly.
+- The **shader compiler** uses MLIR. It turns shader stages into SPIR-V for the GPU.
+
+```mermaid
+flowchart LR
+    A["GDScript"] --> B["Rust backend · LLVM IR"]
+    B --> C["Native objects or WebAssembly"]
+    D["Shaders · GLSL"] --> E["C++ backend · MLIR"]
+    E --> F["SPIR-V"]
+    C --> G["Export template · CPU"]
+    F --> H["Graphics driver · GPU"]
+```
+
+The compilers do not share an intermediate representation. The shader compiler does not generate LLVM IR.
+They share the settings for [optimization level](settings.md#compiler-and-export), LTO, [math mode](math.md#math-modes) and strict mode.
+Each compiler applies them in its own way.
+
+Only the editor contains the compilers. The export template runs the results.
+
+## GDScript compiler
+
 The editor compiles scripts. The template runs them. Only the editor needs Rust and LLVM.
 By default the game keeps Godot's bytecode for functions that lack a native binding. [Strict mode](settings.md#strict-mode) removes the interpreter from the template.
 
-## Export and link
+### Export and link
 
 ```mermaid
 flowchart TD
@@ -29,7 +52,7 @@ flowchart TD
 An unknown generator event disqualifies one function. A failure during LLVM verification or object emission stops the export.
 The exporter removes the previous manifest before compilation. It publishes the new manifest after the registry and objects succeed.
 
-### Linked class metadata
+#### Linked class metadata
 
 The [exporter](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/editor/metadata.cpp) records the classes selected by the export preset. Each record describes inheritance, fields and their accessors, constants, signals, method signatures, lambdas and native stack slots. References to scripts and resources use paths. The editor compresses the records together with Zstandard and writes them into `bindings.gen.cpp`.
 
@@ -37,33 +60,7 @@ At startup the [loader](https://github.com/Visual-Novel-Hub/godot-llvm/blob/mast
 
 The default exporter captures VM instructions only for functions that require fallback. The full-bytecode exporter captures every function before static initializers can populate inline caches. The archive stores symbolic references to global slots, operators, built-in methods, accessors and constructors. The loader resolves these in the target engine before executing VM code. Strict templates omit the interpreter and the VM binding loader.
 
-## Shader compilation
-
-The [optional shader compiler](development.md#compile-shader-stages-with-mlir) runs in the editor.
-It chooses the environment for the exported game independently of the editor's graphics driver.
-
-```mermaid
-flowchart TD
-    A["GLSL · linked glslang IR"] --> B["MLIR · shader dialect"]
-    B --> C["Material graph and loop optimizations"]
-    C --> K["MLIR · spirv.module"]
-    K --> D["MLIR SPIR-V serializer"]
-    D --> E["SPIR-V 1.3–1.6 · Vulkan 1.1–1.3"]
-    D --> F["SPIR-V 1.3 · Vulkan 1.1"]
-    E --> G["Desktop and mobile drivers"]
-    F --> H["WebGPU resource adaptation"]
-    E --> L["SPIRV-Cross"]
-    F --> L
-    L --> M["Compatibility · GLSL 330 or GLSL ES 300"]
-    H --> I["Tint · WGSL"]
-    I --> J["WebGPU"]
-```
-
-The [WebGPU baker](web.md#shader-conversion) packages WGSL. The browser uses
-glslang and Tint for missing variants. The [Compatibility baker](gpu.md#bake-compatibility-shaders)
-packages vertex and fragment GLSL together. The driver compiles and links each pair.
-
-## How a function becomes native
+### How a function becomes native
 
 ```mermaid
 flowchart TD
@@ -96,7 +93,7 @@ A call into Godot can stay inside a native function.
 
 At `await`, the engine saves the frame in `GDScriptFunctionState`. The signal resumes the function at the corresponding LLVM block.
 
-## Runtime selection
+### Runtime selection
 
 ```mermaid
 flowchart TD
@@ -124,3 +121,29 @@ The runtime distinguishes lambdas on the same line by compilation order. [Adapte
 
 A failed type check can select a general Godot operation inside native code.
 Once the function starts, a script error ends that call. Replaying the bytecode could repeat side effects.
+
+## Shader compiler
+
+The [shader compiler](shaders.md) is experimental. Source builds with RenderingDevice include it by default. Release editors omit it.
+It chooses the environment for the exported game independently of the editor's graphics driver.
+
+```mermaid
+flowchart TD
+    A["GLSL · linked glslang IR"] --> B["MLIR · shader dialect"]
+    B --> C["Material graph and loop optimizations"]
+    C --> K["MLIR · spirv.module"]
+    K --> D["MLIR SPIR-V serializer"]
+    D --> E["SPIR-V 1.3–1.6 · Vulkan 1.1–1.3"]
+    D --> F["SPIR-V 1.3 · Vulkan 1.1"]
+    E --> G["Desktop and mobile drivers"]
+    F --> H["WebGPU resource adaptation"]
+    E --> L["SPIRV-Cross"]
+    F --> L
+    L --> M["Compatibility · GLSL 330 or GLSL ES 300"]
+    H --> I["Tint · WGSL"]
+    I --> J["WebGPU"]
+```
+
+The [WebGPU baker](web.md#shader-conversion) packages WGSL. The browser uses
+glslang and Tint for missing variants. The [Compatibility baker](gpu.md#bake-compatibility-shaders)
+packages vertex and fragment GLSL together. The driver compiles and links each pair.

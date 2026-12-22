@@ -1,7 +1,16 @@
 # Why godot-llvm?
 
-If your Godot game spends much of each frame on GDScript math, you can compile that math ahead of time (AOT).
-Keep the same scripts. The custom editor uses LLVM to generate native code or WebAssembly during export.
+godot-llvm is a GDScript compiler and a shader compiler for Godot 4.8.
+
+| Compiler | Input | Technology | Output | Availability |
+|---|---|---|---|---|
+| [GDScript compiler](gdscript.md) | GDScript | LLVM | CPU instructions or WebAssembly | Release and source-built editors |
+| [Shader compiler](shaders.md) (experimental) | Godot shaders and GLSL | MLIR | SPIR-V. Converters write GLSL or WGSL from it when the target needs them. | Source-built editors |
+
+Both compilers run in the custom Godot editor. You can use one without the other. Players need neither compiler.
+
+If your game spends much of each frame on GDScript math, you can compile that math ahead of time (AOT).
+Keep the same scripts. The editor compiles them during export.
 
 ## One loop, three vector types
 
@@ -30,19 +39,21 @@ The effect on frame time depends on how much work your scripts do. In a separate
 
 Use the patched Godot 4.8-stable editor to export the game.
 Link the generated objects into a custom export template for each target.
-After you change a script, repeat both steps. Players need no compiler or GDExtension.
+After you change a script, repeat both steps. Players need no GDExtension.
 
 Godot loads linked classes and handles objects, signals and resources. The pack omits GDScript files.
 By default the VM runs functions without a native binding.
 Use [full bytecode](settings.md#full-bytecode) to compare the same executable and pack with AOT on and off, or build a [strict template](settings.md#strict-mode) without the interpreter.
 
-## Compile shaders for Compatibility
+## Compile shaders with MLIR
 
-The [MLIR shader compiler](gpu.md#bake-compatibility-shaders) supports **Compatibility** alongside Forward+ and Mobile.
-A source-built editor can bake 2D and 3D shaders for OpenGL, OpenGL ES 3 and WebGL 2,
-even when GDScript AOT is off. [Record a playthrough](gpu.md#capture-dynamic-variants)
-to include runtime materials and lighting variants. The game uses Godot's original
-GLSL when a baked program is missing or fails to link.
+The [shader compiler](shaders.md) optimizes vertex, fragment and compute stages for Forward+ and Mobile.
+It produces SPIR-V for Vulkan, Metal, Direct3D 12 and WebGPU.
+
+The shader compiler also supports **Compatibility**. A source-built editor can [bake 2D and 3D shaders](gpu.md#bake-compatibility-shaders)
+for OpenGL, OpenGL ES 3 and WebGL 2, even when GDScript AOT is off.
+[Record a playthrough](gpu.md#capture-dynamic-variants) to include runtime materials and lighting variants.
+The game uses Godot's original GLSL when a baked program is missing or fails to link.
 
 ## Choose a path
 
@@ -50,4 +61,5 @@ GLSL when a baked program is missing or fails to link.
 - **Test a source build.** [Install the build tools](build-from-source.md) and [run the sample](first-game.md).
 - **Build a game.** [Prepare your project](project.md), then select [desktop](desktop.md), [Android](android.md), [iOS](ios.md) or [Web](web.md).
 - **Check the numbers.** [Read the vector benchmark](vectors.md) and [compare native and VM execution](troubleshooting.md).
-- **Work on the compiler.** Follow the [architecture diagrams](architecture.md) from export to runtime.
+- **Compile shaders.** [Build an MLIR editor](shaders.md#build-an-mlir-editor) and [choose a shader path](gpu.md#shader-paths).
+- **Work on the compilers.** Follow the [architecture diagrams](architecture.md) from export to runtime.

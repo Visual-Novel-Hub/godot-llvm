@@ -6,6 +6,7 @@ Read the startup log. Check the [driver and renderer](gpu.md) on the game device
 Check the platform override in `project.godot` and the template build flags.
 On the [iOS simulator](ios.md#choose-a-target), set `rendering/renderer/rendering_method.mobile`
 to `gl_compatibility`. Use a physical iPhone or iPad to test the Metal renderer.
+
 For Web, check `--webgpu-method` and the browser console.
 If the console reports WebGL 2, check HTTPS or localhost, adapter limits and the device request.
 A shader failure after startup does not trigger [WebGL fallback](web.md#export-with-webgpu).
@@ -20,9 +21,9 @@ Keep the pack and XCFramework from the same export.
 
 ## The editor cannot compile a shader
 
-Check whether the editor includes the [MLIR shader compiler](gpu.md#mlir-stages-and-limits).
+Check whether the editor includes the [shader compiler](shaders.md), which uses MLIR. Release editors omit it.
 Use `GODOT_LLVM_SHADER_TRACE=1` for uncached stages.
-In normal mode, repeat the run with `GODOT_LLVM_SHADER_IR=off` to isolate MLIR.
+In normal mode, repeat the run with `GODOT_LLVM_SHADER_IR=off` to isolate the shader compiler.
 Keep strict mode if the project requires it. Record the stage, target version and first diagnostic.
 
 For WebGPU, check the browser console for WGSL and resource errors.

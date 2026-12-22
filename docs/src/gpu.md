@@ -1,16 +1,18 @@
 # GPU support
 
 Choose a renderer for the scene. Choose a graphics driver for the target device.
-Choose a shader compiler for the editor only if you need custom shader compilation.
+The optional shader compiler optimizes shaders in the editor.
 
 - A **renderer** selects the lighting model, render passes and effects.
 - A **driver** sends work to the GPU through a graphics API.
 - A **shader compiler** translates programs that run on the GPU.
 
-GDScript AOT produces CPU instructions or WebAssembly. It does not move GDScript loops to the GPU.
-Use a compute shader for parallel GPU work. Check [compute support](#compute-and-custom-shaders) before you choose a target.
+godot-llvm contains a compiler for each processor. The [GDScript compiler](gdscript.md) uses LLVM and produces CPU instructions or WebAssembly.
+The [shader compiler](shaders.md) uses MLIR and produces SPIR-V for the GPU.
 
-The MLIR compiler supports Forward+, Mobile and [Compatibility](#bake-compatibility-shaders).
+GDScript AOT does not move GDScript loops to the GPU. Use a compute shader for parallel GPU work. Check [compute support](#compute-and-custom-shaders) before you choose a target.
+
+The shader compiler supports Forward+, Mobile and [Compatibility](#bake-compatibility-shaders).
 With Compatibility, the editor optimizes shaders during export and the device compiles
 the resulting GLSL. [Capture dynamic variants](#capture-dynamic-variants) to include
 the programs used in your scenes.
@@ -86,7 +88,7 @@ Test custom shaders on every required browser and adapter.
 |---|---|---|
 | Desktop, Android and iOS | Select the driver in the target template. | With Compatibility, the driver compiles and links each vertex and fragment shader pair. |
 | [Compatibility baking](#bake-compatibility-shaders) | An MLIR editor with OpenGL and a Compatibility export preset. | The pack carries optimized GLSL for built-in effects, materials and recorded variants. |
-| Experimental MLIR | Enabled by default in source builds with RenderingDevice. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
+| [MLIR shader compiler](shaders.md) (experimental) | Enabled by default in source builds with RenderingDevice. | MLIR compiles eligible vertex, fragment and compute stages to SPIR-V. |
 | WebGPU at startup | Use `scripts/export_web.py` with `--runtime`. | The Web template converts uncached stages to WGSL in the browser. |
 | WebGPU at export | Build the editor with `webgpu=yes`. Run the final export in a graphics session. | The baker stores WGSL in the pack. The browser can still compile missing variants. |
 | WebGL 2 only | Build the [manual template](web.md#manual-export) with `webgpu=no` and `opengl3=yes`. | The browser uses Compatibility. |
@@ -97,8 +99,8 @@ The browser creates the final GPU pipelines. Neither Web path runs MLIR in the b
 
 ### MLIR stages and limits
 
-The release ZIPs include LLVM for GDScript. Build from source for MLIR or the WebGPU baker. The editor selects the target from the export
-destination even when the editor uses a different graphics API.
+The release ZIPs include LLVM for GDScript. They omit MLIR and the WebGPU baker. [Build from source](shaders.md#build-an-mlir-editor) to get them.
+The editor selects the target from the export destination even when the editor uses a different graphics API.
 
 | Destination | SPIR-V | Validation environment | Next step |
 |---|---|---|---|
@@ -120,8 +122,8 @@ Using the Mobile renderer in a browser still selects the Web target.
 For RenderingDevice, normal mode can fall back to glslang if MLIR compilation fails. In an MLIR editor,
 [strict mode](settings.md#strict-mode) reports an error instead. It takes precedence
 over `GODOT_LLVM_SHADER_IR=off`, which selects glslang for comparison in normal mode.
-The [compiler reference](development.md#compile-shader-stages-with-mlir) covers the build,
-[optimization levels, profiles and dumps](development.md#shader-optimization).
+Read [Shader compiler](shaders.md) for the build and the stages from GLSL to SPIR-V.
+Read [Shader optimization](shader-optimization.md) for levels, profiles and dumps.
 
 ### Select the Vulkan target
 
@@ -167,7 +169,7 @@ when it uses them.
 
 ### Bake Compatibility shaders
 
-Build the [MLIR editor](development.md#compile-shader-stages-with-mlir) with `opengl3=yes` and a RenderingDevice driver such as Metal or Vulkan.
+Build the [MLIR editor](shaders.md#build-an-mlir-editor) with `opengl3=yes` and a RenderingDevice driver such as Metal or Vulkan.
 Build the target template with OpenGL support from the same checkout. The template needs no MLIR libraries.
 Keep the target renderer set to `gl_compatibility`. The exporter respects the preset's platform overrides.
 It can run headlessly, including when GDScript AOT is disabled.
@@ -175,9 +177,13 @@ It can run headlessly, including when GDScript AOT is disabled.
 The preset option `godot_llvm/compatibility_shaders` defaults to enabled in this editor.
 The exporter builds common variants for the five Compatibility shader types
 `canvas_item`, `spatial`, `sky`, `particles` and `texture_blit` from standalone
-`.gdshader` files selected for export. It also builds programs for canvas lighting,
-occlusion and signed distance fields, depth and shadow passes, instancing, skinning,
-particle transforms, camera feeds, copies, cubemap filtering, glow and post-processing.
+`.gdshader` files selected for export. It also builds programs for these built-in effects.
+
+- Canvas lighting, occlusion and signed distance fields.
+- Depth and shadow passes.
+- Instancing, skinning and particle transforms.
+- Camera feeds, copies and cubemap filtering.
+- Glow and post-processing.
 
 The compiler runs the MLIR shader passes and uses SPIRV-Cross to restore the
 OpenGL interface. It keeps buffer bindings separate even when the light blocks
@@ -222,7 +228,7 @@ Disable capture and tracing before measuring frame times.
 
 ## Check the game
 
-Use the [Metal test](development.md#compile-shader-stages-with-mlir) for the MLIR path.
+Use the [Metal test](development.md#test-the-shader-compiler) for the MLIR path.
 Use the [Web test](web.md#shader-conversion) for browser rendering and startup fallback.
 These tests cover different paths. Neither test establishes support on every platform.
 

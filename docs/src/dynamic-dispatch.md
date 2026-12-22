@@ -23,7 +23,7 @@ The three lines print `8 8`, `20 20`, then `8 8`. Reading the method creates a s
 
 The [loader](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/register_types.cpp) interns project names as `StringName` values and classifies common operations by name. The [runtime entry](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/variant.cpp) `godot_llvm_rt_call` checks the receiver type. For example, `size()` on an array can use a [built-in operation](runtime.md#calls-on-built-in-values), while a script can define its own `size()`.
 
-For calls on objects, callables and signals with up to two arguments, the runtime passes pointers to the existing argument slots in a small stack array. Longer calls use the general argument buffer. The short paths for `Callable.call`, `Callable.call_deferred` and `Signal.emit` use Godot's own APIs, so deferred calls still go through the message queue.
+For calls on objects, callables and signals with up to two arguments, the runtime uses a small stack array. The array holds pointers to the existing argument slots. Longer calls use the general argument buffer. The short paths for `Callable.call`, `Callable.call_deferred` and `Signal.emit` use Godot's own APIs, so deferred calls still go through the message queue.
 
 In release builds a short call on a non-null object can go straight to its virtual `callp`. Debug builds keep the lifetime checks in `Variant::callp`. The diagram follows an ordinary object method call.
 
@@ -87,8 +87,8 @@ The script owns the names and functions, so the index can use their addresses wi
 
 The [shared SwissTable-style lookup](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/modules/godot_llvm/swiss.h) also serves [constant integer dictionaries](runtime.md#typed-dictionaries). The dispatch table uses the cached `StringName` hash and a power-of-two capacity of at least 16 slots, sized for at most 7/8 occupancy.
 
-1. Check slot `(hash >> 3) & (capacity - 1)`. An exact key pointer match succeeds. An empty slot proves absence because insertion always tries this slot first and the table never deletes entries.
+1. Check slot `(hash >> 3) & (capacity - 1)`. An exact key pointer match succeeds. An empty slot proves absence because insertion always tries this slot first and the table never removes entries.
 2. If another key occupies the slot, compare `hash & 127` against all 16 tags in its group. Check the full interned key pointer for every candidate. Even identical 32-bit hashes can name different members.
 3. After checking candidates, an empty tag (`128`) ends the search. Otherwise advance by one group, then two, then three, wrapping around the table. The search visits at most the number of groups in the table.
 
-The dispatch test pairs the method `dispatch_aZ` with the field `dispatch_b9`. Their complete hashes match, so only the key check distinguishes them. The [probe test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/tests/swiss.cpp) forces identical hashes across four groups and verifies the wraparound order `3 → 0 → 2 → 1` and a miss in a full table.
+The dispatch test pairs the method `dispatch_aZ` with the field `dispatch_b9`. Their complete hashes match, so only the key check distinguishes them. The [probe test](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/tests/swiss.cpp) forces identical hashes across four groups and checks the wraparound order `3 → 0 → 2 → 1` and a miss in a full table.

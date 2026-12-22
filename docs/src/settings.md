@@ -1,17 +1,19 @@
 # Build settings
 
+The settings control two compilers. The [GDScript compiler](gdscript.md) uses LLVM. The [shader compiler](shaders.md) uses MLIR.
+
 ## Graphics options
 
 | When | Setting | Effect |
 |---|---|---|
 | Editor build | `webgpu=yes` | Adds the [WebGPU shader baker](web.md#bake-shaders-in-the-editor). |
-| Editor build | `GODOT_LLVM_SHADER_IR` | Defaults to `on` for editors with RenderingDevice. Use `off` to omit the [MLIR shader backend](gpu.md#mlir-stages-and-limits). |
+| Editor build | `GODOT_LLVM_SHADER_IR` | Defaults to `on` for editors with RenderingDevice. Use `off` to omit the [shader compiler](shaders.md) and MLIR. |
 | Editor launch | `GODOT_LLVM_SHADER_IR` | `on` (default) uses MLIR when built in. `off` selects glslang in normal mode. Strict mode takes precedence for RenderingDevice. |
 | Export preset | `godot_llvm/compatibility_shaders` | Bake [Compatibility GLSL](gpu.md#bake-compatibility-shaders) for matching targets. Enabled by default when the editor includes MLIR and OpenGL. |
 | Game launch | `GODOT_LLVM_GLES3_CAPTURE` | Write [Compatibility variants](gpu.md#capture-dynamic-variants) to an existing absolute directory outside the project. |
 | Editor export | `GODOT_LLVM_GLES3_PROFILE` | Include recorded shader pairs from an absolute capture directory. |
 | Editor and game launch | `GODOT_LLVM_VULKAN_VERSION`, `GODOT_LLVM_SPIRV_VERSION` | Replace the [Vulkan target](gpu.md#select-the-vulkan-target) settings for one process. |
-| Editor launch | `GODOT_LLVM_SHADER_TRACE=1`, `GODOT_LLVM_SHADER_DUMP` | Trace shader compilation and write [stage files](development.md#shader-optimization) to an existing directory. |
+| Editor launch | `GODOT_LLVM_SHADER_TRACE=1`, `GODOT_LLVM_SHADER_DUMP` | Trace shader compilation and write [stage files](shader-optimization.md#trace-a-stage) to an existing directory. |
 | Web template build | `webgpu=yes`, `opengl3=yes` | Include WebGPU and WebGL 2. Both default to on for Web. |
 | Web export | `--webgpu-method mobile` or `--webgpu-method forward_plus` | Select a renderer for [one export](web.md#choose-the-webgpu-renderer-for-one-export). |
 | Project | `rendering/driver/webgpu/automatic_quality=false` | Keep original [SSAO and glow settings](web.md#frame-pacing-and-large-viewports) on large viewports. |
@@ -96,7 +98,7 @@ export/strict=true
 
 The exporter stops if any function needs the VM. Look for its name, line and reason in the export log. Both typed and frame-based native bodies are valid. The template disables runtime compilation with `GDScript.reload()`. The editor still uses the VM.
 
-An editor built with `GODOT_LLVM_SHADER_IR=on` also applies this setting to [shader compilation](development.md#shader-optimization).
+An editor built with `GODOT_LLVM_SHADER_IR=on` also applies this setting to [shader compilation](shaders.md).
 In strict mode a failed RenderingDevice shader stage returns a compilation error and no SPIR-V. The setting takes precedence over
 the diagnostic runtime override `GODOT_LLVM_SHADER_IR=off`. Editors built without the experimental backend
 retain their usual shader compiler. [Compatibility](gpu.md#bake-compatibility-shaders) can use original GLSL for any missing or rejected pair.
@@ -141,8 +143,8 @@ Restart the editor after changing its environment. Re-export and relink after ch
 
 | Variable | Default | When and how to use it |
 |---|---|---|
-| `GODOT_LLVM_SHADER_IR` | `on` | At editor build time, include the [MLIR backend](gpu.md#mlir-stages-and-limits) for RenderingDevice. At launch, use the compiled backend. Only `on` and `off` are valid. |
-| `GODOT_LLVM_OPT_LEVEL` | `3` | Select the LLVM pipeline and machine optimization level for release scripts and the [shader passes](development.md#shader-optimization) for MLIR. Accepts `0` through `3` or `O0` through `O3`. |
+| `GODOT_LLVM_SHADER_IR` | `on` | At editor build time, include the [shader compiler](shaders.md) for RenderingDevice. At launch, use the included compiler. Only `on` and `off` are valid. |
+| `GODOT_LLVM_OPT_LEVEL` | `3` | For release scripts, select the LLVM pipeline and machine optimization level. For shaders, select the [MLIR passes](shader-optimization.md). Accepts `0` through `3` or `O0` through `O3`. |
 | `GODOT_LLVM_LTO` | `off` | `thin` imports definitions from directly referenced scripts and keeps separate objects. `full` merges the project into one object. `on` means `full`. The aliases `0` and `1` still mean `off` and `full`. Both enabled modes permit inlining within a shader stage from O1. |
 | `GODOT_LLVM_FAST_MATH` | `balanced` | Choose `strict`, `balanced` or `fast` for release scripts and MLIR shaders. Check [rounding and precision](math.md#math-modes) before using `fast`. |
 | `GODOT_LLVM_FEATURES` | Preset | Set [CPU features](#cpu-features) or `native` for the export, template build and final packaging. |
@@ -161,6 +163,7 @@ The numeric switches in the diagnostic and profiling tables below still use `1` 
 A default RenderingDevice editor build needs bundled glslang, MLIR and SPIRV-Tools.
 Set `GODOT_LLVM_SHADER_IR=off` **when building** to omit these MLIR dependencies.
 Launching that editor with `on` cannot add the missing compiler. The release ZIPs and OpenGL-only builds omit it too.
+
 In an MLIR editor, set `off` **at launch** to compare with glslang. Strict export mode takes precedence for RenderingDevice. For Compatibility, `off` skips baking at export or bypasses baked GLSL at game launch.
 
 | Variable | Purpose |
@@ -169,7 +172,7 @@ In an MLIR editor, set `off` **at launch** to compare with glslang. Strict expor
 | `GODOT_LLVM_CLANG` | Give the absolute path to a separate `clang++` 23 for the frame bitcode. |
 | `JOBS` | Limit parallel build jobs in `scripts/verify.py`. |
 | `GODOT_LLVM_SHADER_TRACE=1` | Log passes, inlining, the target and the result for each uncached shader stage. |
-| `GODOT_LLVM_SHADER_DUMP` | Write [shader intermediates](development.md#shader-optimization) to an existing directory. |
+| `GODOT_LLVM_SHADER_DUMP` | Write [shader intermediates](shader-optimization.md#trace-a-stage) to an existing directory. |
 | `GODOT_LLVM_SHADER_WORKER=0` | On macOS, bypass the optional persistent optimizer worker and run the SPIRV-Tools executables directly. |
 | `GODOT_LLVM_IOS_TEMPLATE` | The [iOS helper](ios.md) sets this to the linked ZIP for a project-only Xcode export. |
 | `GODOT_LLVM_WEB_TEMPLATE` | Supply the linked ZIP for the [final Web export](web.md#manual-export). `scripts/export_web.py` sets this automatically. |
@@ -178,7 +181,7 @@ In an MLIR editor, set `off` **at launch** to compare with glslang. Strict expor
 ### Profiling
 
 Leave generation and use unset for an unprofiled build. Select only one at a time.
-[Script training](optimization.md#train-a-release-build) and [shader training](development.md#shader-optimization)
+[Script training](optimization.md#train-a-release-build) and [shader training](shader-optimization.md#lto-and-shader-profiles)
 use separate files. Give both the same base path, such as `$PWD/game.prof`.
 The shader compiler appends `.shaders` automatically. Regenerate profiles after changing math mode or compiler version.
 

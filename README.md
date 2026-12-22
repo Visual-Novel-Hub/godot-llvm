@@ -1,13 +1,20 @@
 # godot-llvm
 
-**Compile GDScript to native code when you export a Godot 4.8 game.** Keep your scripts in GDScript. Let LLVM turn typed math loops into CPU instructions or WebAssembly.
+**A GDScript compiler and a shader compiler for Godot 4.8.** Keep your scripts in GDScript. Keep your Godot shaders. Compile them in a custom editor.
+
+| Compiler | Technology | What it does | Availability |
+|---|---|---|---|
+| [GDScript compiler](docs/src/gdscript.md) | **LLVM** | Compiles scripts ahead of time (AOT) to CPU instructions or WebAssembly | Release and source-built editors |
+| [Shader compiler](docs/src/shaders.md) (experimental) | **MLIR** | Optimizes vertex, fragment and compute stages and writes SPIR-V for the GPU | Source-built editors |
+
+You can use one compiler without the other. Players need neither compiler.
 
 [Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
 
 ## Platforms and graphics drivers
 
 Choose a renderer for your scene. The [GPU guide](docs/src/gpu.md) compares lighting, effects, compute shaders and device limits.
-GDScript AOT runs on the CPU. The optional [MLIR shader compiler](docs/src/development.md#compile-shader-stages-with-mlir) processes vertex, fragment and compute stages in the editor.
+The GDScript compiler produces code for the CPU. The shader compiler produces code for the GPU.
 
 | Target | Forward+ and Mobile | Compatibility |
 |---|---|---|
@@ -22,14 +29,15 @@ GDScript AOT runs on the CPU. The optional [MLIR shader compiler](docs/src/devel
 
 The [release editors](docs/src/install.md) use Metal on Apple Silicon and Vulkan on Windows for Forward+ and Mobile.
 Both support WebGPU export with shader conversion in the browser.
-Use a [source build](docs/src/build-from-source.md) for the WGSL baker or the experimental MLIR shader compiler.
+They omit the shader compiler and keep Godot's usual one. Use a [source build](docs/src/build-from-source.md) for the shader compiler or the WGSL baker.
 
 ### Bake Vulkan shaders for Android
 
 Keep `.godot/exported` between exports to reuse unchanged Vulkan shader groups.
 For Forward+, the baker includes both FSR 1 precision groups so the device can select one at startup.
-The compiler targets SPIR-V 1.6 and Vulkan 1.3 for desktop and mobile by default. Vulkan exports can [select](docs/src/gpu.md#select-the-vulkan-target) Vulkan 1.1 or 1.2 and SPIR-V 1.3 to 1.5 for older devices. WebGPU uses SPIR-V 1.3 and Vulkan 1.1 with Tint for WGSL conversion.
 The editor can bake these shaders on a Mac running Metal. Follow the [Android guide](docs/src/android.md#graphics-drivers) to package the cache and check it against the device log.
+
+The shader compiler targets SPIR-V 1.6 and Vulkan 1.3 for desktop and mobile by default. Vulkan exports can [select](docs/src/gpu.md#select-the-vulkan-target) Vulkan 1.1 or 1.2 and SPIR-V 1.3 to 1.5 for older devices. WebGPU uses SPIR-V 1.3 and Vulkan 1.1 with Tint for WGSL conversion.
 
 ### Export a WebGPU game
 
@@ -43,6 +51,7 @@ python3 scripts/export_web.py "$editor" "$project" target/web-game --runtime
 The [Web exporter](docs/src/web.md) keeps Forward+ or Mobile for WebGPU. It selects Mobile for Compatibility projects.
 Add `--webgpu-method mobile` to try Mobile without changing the game.
 Mobile can reduce GPU work but omits SSAO and volumetric fog.
+
 The default template can start WebGL 2 if WebGPU initialization fails.
 Serve the game over HTTPS or localhost. Threaded games need [isolation headers](docs/src/web.md#3-export-and-serve).
 
@@ -75,14 +84,16 @@ Rendering, physics and engine calls still cost time. In the [Metal demo](benchma
 ## How it works
 
 1. Download the custom Godot editor or build it from source.
-2. Export your game. The editor compiles eligible functions ahead of time (AOT) and writes the game pack.
-3. Link the compiled functions into a custom Godot template for each target. Ship it with the matching game data.
+2. Export your game. The GDScript compiler uses LLVM to compile eligible functions. The editor writes the game pack.
+3. If you use the shader compiler, bake the shaders into the pack during the same export. MLIR optimizes eligible stages.
+4. Link the compiled functions into a custom Godot template for each target. Ship it with the matching game data.
 
 The executable includes class metadata. The exporter omits GDScript files from the pack.
 By default, only functions that need the virtual machine (VM) retain bytecode.
+
 Choose [strict mode](docs/src/settings.md#strict-mode) to remove the interpreter or [full bytecode](docs/src/settings.md#full-bytecode) to compare native and VM execution.
 For an existing build, follow the [ABI 17 upgrade steps](docs/src/project.md#upgrading-from-abi-16).
-Players need neither LLVM nor Rust. After script changes, export again and relink the template.
+Players need no LLVM, MLIR or Rust. After script changes, export again and relink the template.
 
 ## Install from a release
 
@@ -116,7 +127,7 @@ Check for `debug passed` and `release passed`. [Read the traces](docs/src/first-
 
 For iOS, use a matching source-built editor on macOS with Xcode. The export helper builds separate ARM64 libraries for devices and simulators. Sign device builds in Xcode.
 
-See [GDScript support](docs/src/gdscript.md), [build settings](docs/src/settings.md) and [troubleshooting](docs/src/troubleshooting.md).
+See [GDScript support](docs/src/gdscript.md), the [shader compiler](docs/src/shaders.md), [build settings](docs/src/settings.md) and [troubleshooting](docs/src/troubleshooting.md).
 
 For coding agents, start with [AGENTS.md](AGENTS.md). For documentation changes, [build the mdBook locally](docs/src/development.md#build-the-book).
 

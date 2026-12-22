@@ -1,5 +1,7 @@
 # LTO and profiling
 
+This chapter covers the GDScript compiler, which uses LLVM. The shader compiler uses MLIR and has its own [passes and profiles](shader-optimization.md).
+
 Measure the default release build first. Link-time optimization (LTO) can help when a hot loop calls a function in another script.
 Profile-guided optimization (PGO) can help when dynamic operations frequently receive the same types.
 You can enable either option independently. Both default to off.

@@ -138,6 +138,7 @@ The compiler can also copy the code after the join for each branch.
 Each branch then enters its own copy of `a * b + a`.
 In each copy the operand types no longer depend on the branch, so LLVM can remove the checks.
 Every copy keeps its guards. The original code remains for other edges.
+
 The compiler records the types on each edge into the join, so this choice does not depend on the limit of three states.
 An `elif` chain or a `match` sends the edges of each inner branch directly to the copies.
 
