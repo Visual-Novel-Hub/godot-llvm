@@ -102,6 +102,11 @@ jobs:
           cp target/godot-*/bin/godot.windows.editor.x86_64{,.console}.exe \
             target/godot-*/bin/wgsl_convert_cli.exe target/spirv-tools/bin/spirv-{opt,val}.exe \
             "$llvm/bin/lld.exe" "$llvm/bin/LLVM-C.dll" dist/
+          # The guide promises that nothing else needs an installation.
+          if grep -liaE '(vcruntime|msvcp)[0-9_]+\.dll' dist/*; then
+            echo 'These files need the Visual C++ Redistributable' >&2
+            exit 1
+          fi
           cp target/spirv-tools/LICENSE dist/SPIRV-Tools-LICENSE.txt
           curl -fsSL --retry 3 https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.7/llvm/LICENSE.TXT -o dist/LLVM-LICENSE.txt
           python -m zipfile -c godot-llvm-windows-x86_64.zip dist/*

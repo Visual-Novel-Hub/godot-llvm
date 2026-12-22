@@ -106,7 +106,7 @@ def build_mlir(work, jobs):
 def build_tools(work, jobs):
     source, headers = fetch("tools", work), fetch("headers", work)
     build = work / "tools-build"
-    cmake(source, build, jobs, list(TOOLS), f"-DSPIRV-Headers_SOURCE_DIR={headers}",
+    cmake(source, build, jobs, list(TOOLS), f"-DSPIRV-Headers_SOURCE_DIR={headers.as_posix()}",
           "-DSPIRV_SKIP_TESTS=ON", "-DSPIRV_WERROR=OFF", "-DBUILD_SHARED_LIBS=OFF")
     stage = work / "tools-install"
     (stage / "bin").mkdir(parents=True)
