@@ -1599,7 +1599,7 @@ extern "C" int32_t godot_llvm_rt_cast(Frame *f, Id dst, Id src, Id type, Id scri
 }
 extern "C" int32_t godot_llvm_rt_assign_object(Frame *f, Id dst, Id src, Id type, Id script, Id native) {
 	const Variant &v = slot(f, src);
-	if (v.get_type() == Variant::NIL || (v.get_type() == Variant::OBJECT && !ObjectID(v).is_valid())
+	if (v.get_type() == Variant::NIL || (v.get_type() == Variant::OBJECT && !VariantInternal::get_object_id(&v).is_valid())
 			|| matches_object(f, v, script, native)) {
 		return store(f, dst, v);
 	}
