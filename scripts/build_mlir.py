@@ -9,7 +9,6 @@ Installed SPIRV-Tools take precedence. Homebrew and apt.llvm.org users need no e
 import argparse
 import hashlib
 import os
-import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -78,27 +77,10 @@ def fetch(name, folder):
     return next(source.iterdir())
 
 
-def private_c_api(source):
-    """Rename the C functions of LLVM's Support library in the static copy.
-
-    Except on Windows, the editor also links LLVM's shared library for the
-    GDScript compiler. A call that reaches the wrong copy would set the wrong
-    error handlers.
-    """
-    names = set()
-    for header in ("Error.h", "ErrorHandling.h", "Support.h"):
-        names.update(re.findall(r"\b(LLVM[A-Z][a-z]\w*)\(", (source / "llvm/include/llvm-c" / header).read_text(encoding="utf-8")))
-    if "LLVMGetErrorMessage" not in names:
-        raise RuntimeError("LLVM moved its C error functions")
-    return " ".join(f"-D{name}=MLIR{name}" for name in sorted(names))
-
-
-def cmake(source, build, jobs, target, *options, flags=""):
+def cmake(source, build, jobs, target, *options):
     # Match Godot's static C++ runtime on Windows.
     subprocess.run(["cmake", "-G", "Ninja", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
-                    "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", *options], check=True,
-                   # CMake adds these to its default flags.
-                   env=dict(os.environ, CXXFLAGS=f"{os.environ.get('CXXFLAGS', '')} {flags}".strip()))
+                    "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", *options], check=True)
     subprocess.run(["cmake", "--build", build, "--parallel", str(jobs), "--target", *target], check=True)
 
 
@@ -107,17 +89,15 @@ def build_mlir(work, jobs):
     cmake(source / "llvm", build, jobs, LIBRARIES,
           "-DLLVM_ENABLE_PROJECTS=mlir", "-DLLVM_TARGETS_TO_BUILD=", "-DLLVM_ENABLE_RTTI=ON", "-DLLVM_INCLUDE_TESTS=OFF",
           "-DLLVM_INCLUDE_BENCHMARKS=OFF", "-DLLVM_INCLUDE_EXAMPLES=OFF", "-DLLVM_ENABLE_ZLIB=OFF",
-          "-DLLVM_ENABLE_ZSTD=OFF", "-DLLVM_ENABLE_LIBXML2=OFF", flags=private_c_api(source))
+          "-DLLVM_ENABLE_ZSTD=OFF", "-DLLVM_ENABLE_LIBXML2=OFF")
     stage = work / "install"
     for folder in (source / "llvm/include", source / "mlir/include", build / "include", build / "tools/mlir/include"):
         shutil.copytree(folder, stage / "include", dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("*.td", "*.txt", "*.cmake", "CMakeFiles", "*.d"))
     (stage / "lib").mkdir()
     for library in sorted((build / "lib").iterdir()):
-        # On Windows the editor links the LLVM release's own static libraries.
-        # MSVC also writes import libraries for some build tools here.
-        prefixes = ("MLIR",) if os.name == "nt" else ("LLVM", "MLIR")
-        if library.suffix in (".a", ".lib") and library.name.removeprefix("lib").startswith(prefixes):
+        # The editor already links LLVM for the GDScript compiler. MLIR shares that copy.
+        if library.suffix in (".a", ".lib") and library.name.removeprefix("lib").startswith("MLIR"):
             shutil.copy2(library, stage / "lib")
     shutil.copy2(source / "llvm/LICENSE.TXT", stage)
     # Publish last, so an interrupted build never looks complete.
