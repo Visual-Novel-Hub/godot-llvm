@@ -92,7 +92,7 @@ The editor verifies the SPIR-V dialect and serializes it directly in memory. It 
 or operand combinations it uses a private extension of the same serializer in
 `vendor/mlir-spirv-23.1.7`.
 
-The extension adds image and subgroup operations. It also
+The extension adds image and subgroup operations, null initializers and loop control literals. It also
 handles exits across structured regions and keeps block decorations on interface types.
 The [LLVM 23.1.7 sources](https://github.com/llvm/llvm-project/tree/llvmorg-23.1.7/mlir/lib/Target/SPIRV/Serialization)
 use Apache 2.0 with LLVM exceptions.

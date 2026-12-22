@@ -72,6 +72,10 @@ func inspect_stage(label: String, data: PackedByteArray):
 	var constants := {}
 	var extended := {}
 	var capabilities := {}
+	var extensions := []
+	var loop_merges := []
+	var null_ids := {}
+	var null_storage := []
 	var volatile_loads := 0
 	var volatile_binding := false
 	var coherent_bindings := 0
@@ -92,6 +96,14 @@ func inspect_stage(label: String, data: PackedByteArray):
 			return
 		if op == 12 and size >= 5: # OpExtInst
 			extended[words[pos + 4]] = true
+		if op == 10: # OpExtension
+			extensions.append(data.slice(4 * (pos + 1), 4 * (pos + size)).get_string_from_utf8())
+		if op == 246: # OpLoopMerge
+			loop_merges.append(Array(words.slice(pos + 3, pos + size)))
+		if op == 46: # OpConstantNull
+			null_ids[words[pos + 2]] = true
+		if op == 59 and size == 5 and null_ids.has(words[pos + 4]): # OpVariable with initializer
+			null_storage.append(words[pos + 3])
 		if op == 17 and size == 2: # OpCapability
 			capabilities[words[pos + 1]] = true
 		if op == 43 and size == 4: # OpConstant
@@ -148,6 +160,17 @@ func inspect_stage(label: String, data: PackedByteArray):
 			push_error("Missing demotion or termination")
 		if not volatile_binding and volatile_loads < 2:
 			push_error("HelperInvocation must be re-read after demotion")
+		if opcodes.has(5381) and not extensions.has("SPV_EXT_demote_to_helper_invocation"):
+			push_error("OpIsHelperInvocationEXT is not part of SPIR-V 1.6 and needs its extension")
+	if label == "null_init":
+		for storage in [4, 6]: # Workgroup and Private. Local slots can become SSA values.
+			if not null_storage.has(storage):
+				push_error("Lost null initializer in storage class %d" % storage)
+	if label == "loop_controls":
+		loop_merges.sort()
+		# Unroll, DontUnroll and DependencyLength to PartialCount with literals.
+		if loop_merges != [[1], [2], [2], [504, 4, 2, 16, 2, 1, 4]]:
+			push_error("Wrong loop controls %s" % [loop_merges])
 	if label == "integer_dots":
 		for op in range(4450, 4456): # Signed, unsigned and mixed, with and without saturation.
 			if not opcodes.has(op):
@@ -628,6 +651,70 @@ void main() {
 			push_error("Wrong invocation mask at pixel %d" % i)
 			return
 	print("Invocation pixels ", pixels.size() / 4)
+
+func check_null_init(rd: RenderingDevice):
+	var source := RDShaderSource.new()
+	source.source_compute = """
+#version 450
+#extension GL_EXT_null_initializer : require
+layout(local_size_x = 8) in;
+struct State { int a; vec3 b; bool c; mat3 d; };
+layout(set = 0, binding = 0, std430) buffer Data { int v[]; } null_init;
+shared int counts[5] = {};
+shared State group = {};
+int table[4] = {};
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    State state = {};
+    int x = {};
+    bool y = {};
+    vec3 z = {};
+    // The buffer starts at zero, so no assignment below executes.
+    if (null_init.v[i] != 0) { state.a = 1; state.d[1].y = 1.0; x = 1; y = true; z.y = 1.0; }
+    atomicAdd(counts[i % 4u], 1);
+    table[i % 4u] += int(i);
+    barrier();
+    null_init.v[i] = counts[i % 4u] + 10 * counts[4] + 100 * (table[0] + table[1] + table[2] + table[3])
+            + 10000 * (group.a + int(group.b.z) + int(group.c) + int(group.d[2].x))
+            + 100000 * (state.a + int(state.b.x) + int(state.c) + int(state.d[1].y) + x + int(y) + int(z.y));
+}
+"""
+	var initial := PackedByteArray()
+	initial.resize(32)
+	var values := single_buffer(rd, source, "null_init", 8, initial).to_int32_array()
+	if values != PackedInt32Array([2, 102, 202, 302, 402, 502, 602, 702]):
+		push_error("Null initializer readback failed %s" % [values])
+	print("Null initializer values ", values.size())
+
+func check_loop_controls(rd: RenderingDevice):
+	var source := RDShaderSource.new()
+	source.source_compute = """
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0, std430) buffer Data { int v[]; } loop_controls;
+void main() {
+    int n = loop_controls.v[gl_LocalInvocationIndex], a = 0, b = 0, c = 0, d = 0;
+    [[dont_unroll]] for (int j = 0; j < n; ++j) a += j;
+    [[dont_unroll]] for (int j = 0; j < n; ++j) { if (b > 9) break; b += j; }
+    [[unroll]] do { c += 2; } while (c < n);
+    [[dependency_length(4), min_iterations(2), max_iterations(16), iteration_multiple(2), peel_count(1), partial_count(4)]]
+    for (int j = 0; j < n; ++j) d += 2 * j;
+    loop_controls.v[gl_LocalInvocationIndex] = a + 100 * b + 10000 * c + 1000000 * d;
+}
+"""
+	var initial := PackedInt32Array()
+	var expected := PackedInt32Array()
+	for i in 8:
+		# Honor the iteration bounds and the multiple promised to the driver.
+		var n := 2 + 2 * i
+		var a := n * (n - 1) / 2
+		initial.append(n)
+		expected.append(a + 100 * (a if a <= 9 else 10) + 10000 * n + 1000000 * 2 * a)
+	var values := single_buffer(rd, source, "loop_controls", 8, initial.to_byte_array()).to_int32_array()
+	if values != expected:
+		push_error("Loop control readback failed %s, expected %s" % [values, expected])
+	print("Loop control values ", values.size())
 
 func check_integer_dots(rd: RenderingDevice):
 	var source := RDShaderSource.new()
@@ -1724,9 +1811,12 @@ func _initialize():
 	check_tiled_compute(rd)
 	check_ssa(rd)
 	check_lowering(rd)
-	if RenderingServer.get_current_rendering_driver_name() == "metal":
+	check_null_init(rd)
+	check_loop_controls(rd)
+	if RenderingServer.get_current_rendering_driver_name() in ["metal", "vulkan"]:
 		check_invocations(rd)
 		check_integer_dots(rd)
+	if RenderingServer.get_current_rendering_driver_name() == "metal":
 		check_subpass(rd)
 		check_storage_only(rd)
 		check_narrow_storage(rd)

@@ -40,8 +40,16 @@ std::optional<int32_t> constantIndex(Value v) {
 	return std::nullopt;
 }
 
+void copyLoopControl(Operation *from, Operation *to) {
+	for (auto name : { "loop_control", "loop_operands" }) {
+		if (auto attr = from->getAttr(name)) {
+			to->setAttr(name, attr);
+		}
+	}
+}
+
 void materializeLocal(sp::VariableOp var) {
-	if (var->getNumOperands() || var->hasAttr("relaxed_precision") || var->hasAttr("volatile")) {
+	if (var->getNumOperands() || var->hasAttr("null_init") || var->hasAttr("relaxed_precision") || var->hasAttr("volatile")) {
 		return;
 	}
 	auto type = cast<sp::PointerType>(var.getType()).getPointeeType();
@@ -473,6 +481,7 @@ void pruneCarried(scf::ForOp op) {
 	}
 	OpBuilder b(op);
 	auto next = scf::ForOp::create(b, op.getLoc(), op.getLowerBound(), op.getUpperBound(), op.getStep(), init);
+	copyLoopControl(op, next);
 	next.getRegion().takeBody(op.getRegion());
 	yield->eraseOperands(drop);
 	unsigned kept = 0;
@@ -530,6 +539,7 @@ void lowerLoop(Operation *op) {
 	OpBuilder b(op);
 	auto loc = op->getLoc();
 	auto loop = sp::LoopOp::create(b, loc, op->getResultTypes(), sp::LoopControl::None);
+	copyLoopControl(op, loop);
 	auto *entry = b.createBlock(&loop.getBody());
 	auto *head = b.createBlock(&loop.getBody());
 	auto *body = b.createBlock(&loop.getBody());

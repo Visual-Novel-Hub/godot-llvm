@@ -101,6 +101,48 @@ layout(set=0, binding=0, std430) buffer Data {uint a[n];} spec_data;
 void main() { spec_data.a[0] = gl_WorkGroupSize.x; }
 """
 
+# WGSL clears workgroup memory itself, so Web omits only that initializer.
+# The iteration bounds of a loop control need SPIR-V 1.4.
+NULL_INIT = """#[compute]
+#version 450
+#extension GL_EXT_null_initializer : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 4) in;
+layout(set=0, binding=0, std430) buffer Data { int v[]; } null_data;
+shared int counts[4] = {};
+int table[4] = {};
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    atomicAdd(counts[i & 1u], 1);
+    [[dont_unroll, dependency_length(4), max_iterations(16)]]
+    for (int j = 0; j < null_data.v[i]; ++j) table[j & 3] += j;
+    barrier();
+    null_data.v[i] = counts[i & 1u] + table[0] + table[i];
+}
+"""
+
+
+def check_null_init(root, version, web=False, cli=None):
+    for path in root.glob("*.spirv.mlir"):
+        if "@null_data" not in path.read_text():
+            continue
+        binary = root / (path.name.split(".")[0] + ".spv")
+        data = binary.read_bytes()
+        if struct.unpack_from("<I", data, 4)[0] != version:
+            continue
+        code = list(instructions(data, version))
+        nulls = {args[1] for op, args in code if op == 46}
+        storage = {args[2] for op, args in code if op == 59 and len(args) == 4 and args[3] in nulls}
+        if storage != ({6} if web else {4, 6}):
+            raise RuntimeError(f"Incorrect null initializers {storage} in {path}")
+        control = (2 | 8, 4) if version == 0x10300 else (2 | 8 | 32, 4, 16)
+        if [args[2:] for op, args in code if op == 246] != [control]:
+            raise RuntimeError(f"Incorrect loop control in {path}")
+        if web and cli:
+            subprocess.run([cli, binary], stdout=subprocess.DEVNULL, check=True, timeout=30)
+        return
+    raise RuntimeError(f"Missing null initializer stage for SPIR-V {version:#x}")
+
 
 def check_control_flow(root, cli):
     seen = set()
@@ -195,6 +237,7 @@ def check_legacy_targets(editor):
             (root / "check.glsl").write_text(SHADER)
             (root / "specialized.glsl").write_text(SPECIALIZED)
             (root / "discard.glsl").write_text(DISCARD)
+            (root / "null_init.glsl").write_text(NULL_INIT)
             (root / "read.gd").write_text(READBACK)
             env = dict(os.environ, GODOT_LLVM_SHADER_TRACE="1", GODOT_LLVM_SHADER_DUMP=directory,
                        GODOT_LLVM_OPT_LEVEL="2", GODOT_LLVM_PROFILE_USE="", GODOT_LLVM_PROFILE_GENERATE="0",
@@ -212,6 +255,9 @@ def check_legacy_targets(editor):
             for target in ("pc", "mobile"):
                 if struct.unpack_from("<II", (root / f"{target}.spv").read_bytes()) != (0x07230203, expected):
                     raise RuntimeError(f"Incorrect {target} SPIR-V version for {label}")
+            # Imports also contain a Web stage, which shares version 1.3.
+            if expected != 0x10300:
+                check_null_init(root, expected)
             seen = set()
             for path in root.glob("*.spirv.mlir"):
                 module = path.read_text()
@@ -273,6 +319,7 @@ def check(editor, cli):
         (root / "structured.glsl").write_text(STRUCTURED)
         (root / "nested.glsl").write_text(NESTED_EXIT)
         (root / "specialized.glsl").write_text(SPECIALIZED)
+        (root / "null_init.glsl").write_text(NULL_INIT)
         (root / "read.gd").write_text(READBACK)
         env = dict(os.environ, GODOT_LLVM_SHADER_TRACE="1", GODOT_LLVM_SHADER_DUMP=directory,
                    GODOT_LLVM_OPT_LEVEL="2", GODOT_LLVM_PROFILE_USE="", GODOT_LLVM_PROFILE_GENERATE="0")
@@ -285,6 +332,8 @@ def check(editor, cli):
         if " rejected " in result.stdout or " fallback " in result.stdout:
             raise RuntimeError(result.stdout[-3000:])
         check_control_flow(root, cli)
+        check_null_init(root, 0x10600)
+        check_null_init(root, 0x10300, web=True, cli=cli)
         images = set()
         for path in root.glob("*.spirv.mlir"):
             module = path.read_text()

@@ -660,6 +660,18 @@ Serializer::processGraphOutputsARMOp(spirv::GraphOutputsARMOp op) {
   return success();
 }
 
+uint32_t Serializer::prepareNullInitializer(Operation *op, Type pointer) {
+  uint32_t typeID = 0;
+  if (failed(processType(op->getLoc(),
+                         cast<spirv::PointerType>(pointer).getPointeeType(),
+                         typeID)))
+    return 0;
+  uint32_t resultID = getNextID();
+  encodeInstructionInto(typesGlobalValues, spirv::Opcode::OpConstantNull,
+                        {typeID, resultID});
+  return resultID;
+}
+
 LogicalResult Serializer::processVariableOp(spirv::VariableOp op) {
   SmallVector<uint32_t, 4> operands;
   SmallVector<StringRef, 2> elidedAttrs;
@@ -684,6 +696,14 @@ LogicalResult Serializer::processVariableOp(spirv::VariableOp op) {
       return emitError(op.getLoc(), "operand 0 has a use before def");
     }
     operands.push_back(argID);
+  }
+  // GL_EXT_null_initializer. spirv.Constant cannot represent a null struct.
+  if (op->hasAttr("null_init")) {
+    uint32_t nullID = prepareNullInitializer(op, op.getType());
+    if (!nullID)
+      return failure();
+    operands.push_back(nullID);
+    elidedAttrs.push_back("null_init");
   }
   if (failed(emitDebugLine(functionHeader, op.getLoc())))
     return failure();
@@ -747,6 +767,12 @@ Serializer::processGlobalVariableOp(spirv::GlobalVariableOp varOp) {
 
     operands.push_back(initializerID);
     elidedAttrs.push_back(initAttrName);
+  } else if (varOp->hasAttr("null_init")) {
+    uint32_t nullID = prepareNullInitializer(varOp, varOp.getType());
+    if (!nullID)
+      return failure();
+    operands.push_back(nullID);
+    elidedAttrs.push_back("null_init");
   }
 
   if (failed(emitDebugLine(typesGlobalValues, varOp.getLoc())))
@@ -879,9 +905,13 @@ LogicalResult Serializer::processLoopOp(spirv::LoopOp loopOp) {
     if (failed(emitDebugLine(functionBody, loc)))
       return failure();
     lastProcessedWasMergeInst = true;
-    encodeInstructionInto(
-        functionBody, spirv::Opcode::OpLoopMerge,
-        {mergeID, continueID, static_cast<uint32_t>(loopOp.getLoopControl())});
+    SmallVector<uint32_t, 8> operands{
+        mergeID, continueID, static_cast<uint32_t>(loopOp.getLoopControl())};
+    // Literals for controls such as DependencyLength and PartialCount.
+    if (auto literals =
+            loopOp->getAttrOfType<DenseI32ArrayAttr>("loop_operands"))
+      llvm::append_range(operands, literals.asArrayRef());
+    encodeInstructionInto(functionBody, spirv::Opcode::OpLoopMerge, operands);
     return success();
   };
   if (failed(processBlock(headerBlock, /*omitLabel=*/false, emitLoopMerge)))

@@ -1,0 +1,43 @@
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -1532,11 +1532,15 @@
+ 	}
+ 
+ 	// SPIR-V 1.6 compute entry points use LocalSizeId. Fragment discard
+-	// can use OpDemoteToHelperInvocation. Enable the two core 1.3 features
+-	// individually alongside the existing synchronization2 feature chain.
+-	// Older shader targets use LocalSize and OpKill instead.
++	// can use OpDemoteToHelperInvocation. Shaders can also contain integer
++	// dot products, OpTerminateInvocation and null-initialized workgroup
++	// memory. Every Vulkan 1.3 device supports these five features, but each
++	// one must be enabled. Older shader targets use LocalSize and OpKill.
+ 	VkPhysicalDeviceMaintenance4Features maintenance = {};
+ 	VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote = {};
++	VkPhysicalDeviceShaderIntegerDotProductFeatures integer_dot = {};
++	VkPhysicalDeviceShaderTerminateInvocationFeatures terminate = {};
++	VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures zero_workgroup = {};
+ 	if (physical_device_properties.apiVersion >= VK_API_VERSION_1_3) {
+ 		maintenance.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+ 		maintenance.maintenance4 = VK_TRUE;
+@@ -1547,6 +1551,21 @@
+ 		demote.shaderDemoteToHelperInvocation = VK_TRUE;
+ 		demote.pNext = create_info_next;
+ 		create_info_next = &demote;
++
++		integer_dot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
++		integer_dot.shaderIntegerDotProduct = VK_TRUE;
++		integer_dot.pNext = create_info_next;
++		create_info_next = &integer_dot;
++
++		terminate.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
++		terminate.shaderTerminateInvocation = VK_TRUE;
++		terminate.pNext = create_info_next;
++		create_info_next = &terminate;
++
++		zero_workgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
++		zero_workgroup.shaderZeroInitializeWorkgroupMemory = VK_TRUE;
++		zero_workgroup.pNext = create_info_next;
++		create_info_next = &zero_workgroup;
+ 	}
+ 
+ 	VkDeviceCreateInfo create_info = {};

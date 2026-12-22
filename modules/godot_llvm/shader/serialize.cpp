@@ -113,6 +113,7 @@ struct Lowering {
 	llvm::SmallVector<mlir::Attribute> dimensions;
 	bool extended = false;
 	bool unsupported = false;
+	bool helperQuery = false;
 
 	Lowering(Stage &stage, const Metadata &meta, mlir::MLIRContext *context) :
 			stage(stage), meta(meta), b(context), loc(b.getUnknownLoc()) {
@@ -391,7 +392,14 @@ struct Lowering {
 		auto &t = sym->getType();
 		auto &q = t.getQualifier();
 		long long id = sym->getId();
+		// The declaration can precede the symbol that carries the initializer.
+		// WGSL always clears workgroup memory, and Vulkan 1.1 has no such feature.
+		const bool nullInit = q.isNullInit() && !(stage.webgpu && q.storage == EvqShared);
 		if (auto found = globals.lookup(id)) {
+			if (nullInit) {
+				extended = true;
+				found->setAttr("null_init", b.getUnitAttr());
+			}
 			return found;
 		}
 		SC storage;
@@ -501,6 +509,10 @@ struct Lowering {
 		} else {
 			var = sp::GlobalVariableOp::create(b, loc, ptr, name);
 		}
+		if (nullInit) {
+			extended = true;
+			var->setAttr("null_init", b.getUnitAttr());
+		}
 		if (q.hasAttachment()) {
 			extended = true;
 			var->setAttr("input_attachment_index", b.getI32IntegerAttr(q.layoutAttachment));
@@ -552,7 +564,7 @@ struct Lowering {
 		if (q.storage != EvqTemporary && q.storage != EvqIn && q.storage != EvqConstReadOnly) {
 			return nullptr;
 		}
-		if (q.precision == EpqMedium || q.precision == EpqLow || q.nonUniform || sym->isArray() || sym->isStruct()) {
+		if (q.precision == EpqMedium || q.precision == EpqLow || q.nonUniform || q.isNullInit() || sym->isArray() || sym->isStruct()) {
 			return nullptr;
 		}
 		return sym;
@@ -581,6 +593,10 @@ struct Lowering {
 				auto precision = sym->getQualifier().precision;
 				if (precision == EpqLow || precision == EpqMedium) {
 					slot.getDefiningOp()->setAttr("relaxed_precision", b.getUnitAttr());
+				}
+				if (sym->getQualifier().isNullInit()) {
+					extended = true;
+					slot.getDefiningOp()->setAttr("null_init", b.getUnitAttr());
 				}
 				return locals[sym->getId()] = slot;
 			}
@@ -717,6 +733,7 @@ struct Lowering {
 		return !result.wasInterrupted();
 	}
 	bool switchStatement(Operation *op);
+	void loopControl(const TIntermLoop &source, Operation *loop);
 	bool statement(Value v);
 	bool run(Value root, std::vector<uint32_t> &words, bool capture);
 };
@@ -1790,7 +1807,9 @@ Value Lowering::eval(Value v) {
 		return {};
 	}
 	if (code == EOpIsHelperInvocation && stage.version >= EShTargetSpv_1_6) {
+		// SPIR-V 1.6 made demotion core, but not this query.
 		capability(Cap::DemoteToHelperInvocation);
+		helperQuery = true;
 		return extension("spirv.IsHelperInvocation", result, {});
 	}
 	if (code == EOpModf || code == EOpFrexp) {
@@ -2456,6 +2475,47 @@ bool Lowering::switchStatement(Operation *op) {
 	return true;
 }
 
+// GL_EXT_control_flow_attributes. The literals follow the order of the
+// control bits, as in glslang. SCF loops carry both until lowerLoop.
+void Lowering::loopControl(const TIntermLoop &source, Operation *loop) {
+	using Control = sp::LoopControl;
+	auto control = Control::None;
+	llvm::SmallVector<int32_t> literals;
+	auto add = [&](bool enabled, Control bit, unsigned literal) {
+		if (enabled) {
+			control = control | bit;
+			literals.push_back(int32_t(literal));
+		}
+	};
+	if (source.getUnroll()) {
+		control = control | Control::Unroll;
+	}
+	if (source.getDontUnroll()) {
+		control = control | Control::DontUnroll;
+	}
+	const int dependency = source.getLoopDependency();
+	if (unsigned(dependency) == TIntermLoop::dependencyInfinite) {
+		control = control | Control::DependencyInfinite;
+	} else {
+		add(dependency > 0, Control::DependencyLength, dependency);
+	}
+	if (stage.version >= EShTargetSpv_1_4) {
+		add(source.getMinIterations() > 0, Control::MinIterations, source.getMinIterations());
+		add(source.getMaxIterations() < TIntermLoop::iterationsInfinite, Control::MaxIterations, source.getMaxIterations());
+		add(source.getIterationMultiple() > 1, Control::IterationMultiple, source.getIterationMultiple());
+		add(source.getPeelCount() > 0, Control::PeelCount, source.getPeelCount());
+		add(source.getPartialCount() > 0, Control::PartialCount, source.getPartialCount());
+	}
+	if (control == Control::None) {
+		return;
+	}
+	loop->setAttr("loop_control", sp::LoopControlAttr::get(b.getContext(), control));
+	if (!literals.empty()) {
+		extended = true;
+		loop->setAttr("loop_operands", b.getDenseI32ArrayAttr(literals));
+	}
+}
+
 bool Lowering::statement(Value v) {
 	llvm::SaveAndRestore location(loc, v.getLoc());
 	auto *op = v.getDefiningOp();
@@ -2649,6 +2709,7 @@ bool Lowering::statement(Value v) {
 			auto limit = number(b.getI32Type(), count.getInt());
 			auto stride = number(b.getI32Type(), width);
 			auto loopOp = scf::ForOp::create(b, loc, zero, limit, stride);
+			loopControl(*loop, loopOp);
 			{
 				mlir::OpBuilder::InsertionGuard guard(b);
 				auto *block = loopOp.getBody();
@@ -2666,6 +2727,7 @@ bool Lowering::statement(Value v) {
 		}
 		if (loop->testFirst() && loop->getTest() && structured(op)) {
 			auto whileOp = scf::WhileOp::create(b, loc, mlir::TypeRange(), ValueRange());
+			loopControl(*loop, whileOp);
 			mlir::OpBuilder::InsertionGuard guard(b);
 			b.createBlock(&whileOp.getBefore());
 			auto cond = read(region(op, 0));
@@ -2681,6 +2743,7 @@ bool Lowering::statement(Value v) {
 			return true;
 		}
 		auto l = sp::LoopOp::create(b, loc, sp::LoopControl::None);
+		loopControl(*loop, l);
 		mlir::OpBuilder::InsertionGuard guard(b);
 		l.addEntryAndMergeBlock(b);
 		auto *end = l.getMergeBlock();
@@ -2860,6 +2923,9 @@ bool Lowering::run(Value root, std::vector<uint32_t> &words, bool capture) {
 		if (llvm::is_contained(caps, Cap::StorageBuffer8BitAccess) || llvm::is_contained(caps, Cap::UniformAndStorageBuffer8BitAccess)) {
 			extensions.push_back(sp::Extension::SPV_KHR_8bit_storage);
 		}
+	}
+	if (helperQuery) {
+		extensions.push_back(sp::Extension::SPV_EXT_demote_to_helper_invocation);
 	}
 	stage.has_float16 = llvm::is_contained(caps, Cap::Float16);
 	auto triple = sp::VerCapExtAttr::get(version, caps, extensions, b.getContext());

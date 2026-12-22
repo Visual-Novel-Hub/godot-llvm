@@ -164,6 +164,9 @@ private:
   /// Processes a SPIR-V GraphOutputsARMOp op.
   LogicalResult processGraphOutputsARMOp(spirv::GraphOutputsARMOp op);
 
+  /// Emits OpConstantNull for the pointee of `pointer`. Returns 0 on failure.
+  uint32_t prepareNullInitializer(Operation *op, Type pointer);
+
   LogicalResult processVariableOp(spirv::VariableOp op);
 
   /// Process a SPIR-V GlobalVariableOp

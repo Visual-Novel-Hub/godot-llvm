@@ -66,10 +66,11 @@ The first test imports compute shaders headlessly. It covers these areas.
 - Conversion of the workgroup, matrix and loop examples to WGSL with Tint.
 - Binding IDs. The test uses `spirv-as` from SPIRV-Tools to check that an array ID can share its numeric value with a GLSL instruction without changing the WGSL.
 - [Older Vulkan targets](gpu.md#select-the-vulkan-target). The test imports again for Vulkan 1.1 with SPIR-V 1.3 and 1.4 and for Vulkan 1.2 with SPIR-V 1.3 and 1.5. It checks the SPIR-V version, `OpKill` for `discard` and the `WorkgroupSize` built-in for a specialized workgroup size.
+- Null initializers (`= {}`) and loop controls such as `[[dont_unroll]]` for each SPIR-V version. WGSL clears workgroup memory itself, so the Web stage omits that initializer.
 
 The second test needs a graphics session.
 It compares GPU readbacks with glslang and CPU results. It checks matrix and resource layouts,
-shared memory, barriers and atomics. It also inspects the MLIR and SPIR-V for each stage.
+shared memory, barriers, atomics, integer dot products and helper invocations. It also inspects the MLIR and SPIR-V for each stage.
 Omit `--subgroups` on devices without the required operations.
 
 ### Test Compatibility shaders

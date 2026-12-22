@@ -187,7 +187,7 @@ bool godot_llvm_shader_cache_key(String &key) {
 	if (!config.error.is_empty()) {
 		return false;
 	}
-	key = vformat("[godot-llvm/mlir-20/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
+	key = vformat("[godot-llvm/mlir-21/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
 	// Training must visit each stage, but exported groups still need the
 	// identity of the compiler that produced their (unprofiled) bytecode.
 	return !config.training;

@@ -167,6 +167,13 @@ as glslang does. Stages with integer dot products, `demote` or `terminateInvocat
 mode and fail in strict mode. Below SPIR-V 1.5, the module declares `SPV_EXT_descriptor_indexing` and `SPV_KHR_8bit_storage`
 when it uses them.
 
+On a Vulkan 1.3 device the driver enables `maintenance4`, `shaderDemoteToHelperInvocation`, `shaderIntegerDotProduct`,
+`shaderTerminateInvocation` and `shaderZeroInitializeWorkgroupMemory`. Shaders that use integer dot products,
+`terminateInvocation` or a null initializer (`= {}`) on `shared` memory need such a device, even with an earlier target.
+
+With SPIR-V 1.6 the driver can choose the subgroup size for each dispatch. In a compute shader, read `gl_SubgroupSize`
+instead of assuming the default subgroup size of the device.
+
 ### Bake Compatibility shaders
 
 Build the [MLIR editor](shaders.md#build-an-mlir-editor) with `opengl3=yes` and a RenderingDevice driver such as Metal or Vulkan.

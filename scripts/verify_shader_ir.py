@@ -204,19 +204,22 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
         stages[name] = (int(generator), int(ops), int(switches))
     features = ("integer_dots", "invocations", "subpass", "subpass_ms", "storage_only", "narrow_storage") if driver == "metal" else ()
     if driver == "vulkan":
-        features = ("subpass", "subpass_ms", "signed_images")
+        features = ("integer_dots", "invocations", "subpass", "subpass_ms", "signed_images")
     for label in (
         "runtime_ssa", "bool_layout", *LOWERING,
         "vertex", "fragment", "compute", "native_ops", "structures", "textures", "sampling", "combined",
         "queries", "biased_sample", "branches", "int16", "atomics", "volatile_atomics", "image_atomics", "mixed_images",
-        "coherent_depth", "local_arrays", "nested_arrays", "shared_exits", "circular_filter", "row_major", "material_graph", "constant_channel", "tiled_compute", *features, *FILTERS,
+        "coherent_depth", "local_arrays", "nested_arrays", "shared_exits", "circular_filter", "row_major", "material_graph", "constant_channel", "tiled_compute", "null_init", "loop_controls", *features, *FILTERS,
     ):
         expected = MLIR if enabled else GLSLANG
         if label not in stages or stages[label][0] != expected:
             raise RuntimeError(f"Expected generator {expected} for {label}. Check GODOT_LLVM_SHADER_IR=on and {log}")
-    if driver == "metal" and any(marker not in text for marker in (
-        "Integer dot values 144", "Invocation pixels 8192", "Narrow storage bytes 256",
-    )):
+    markers = ["Null initializer values 8", "Loop control values 8"]
+    if driver in ("metal", "vulkan"):
+        markers += ["Integer dot values 144", "Invocation pixels 8192"]
+    if driver == "metal":
+        markers.append("Narrow storage bytes 256")
+    if any(marker not in text for marker in markers):
         raise RuntimeError(f"Missing SPIR-V 1.6 results, see {log}")
     if env.get("GODOT_LLVM_TEST_SUBGROUPS") == "1":
         if stages.get("subgroups", (None,))[0] != (MLIR if enabled else GLSLANG) or "Subgroup values 64" not in text:
