@@ -350,7 +350,9 @@ bool Tools::invoke(const String &tool, const List<String> &options, const uint8_
 		static std::atomic_uint serial{ 0 };
 		String prefix = "godot-llvm-" + itos(serial++);
 		Error err;
-		input = FileAccess::create_temp(FileAccess::WRITE, prefix, "bin", false, &err);
+		// Open both to read. With safe save, a file opened to write has another
+		// name until it closes, and create_temp would delete only that name.
+		input = FileAccess::create_temp(FileAccess::READ, prefix, "bin", false, &err);
 		output = FileAccess::create_temp(FileAccess::READ, prefix, "spv", false, &err);
 		if (input.is_null() || output.is_null()) {
 			error = "temporary file";

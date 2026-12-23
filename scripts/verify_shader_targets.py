@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 
 from build import OUT, ROOT
@@ -282,6 +283,31 @@ def check_legacy_targets(editor):
     print("Verified Vulkan 1.1 and 1.2 targets with SPIR-V 1.3, 1.4 and 1.5.")
 
 
+def check_temporary_files(editor):
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        root = Path(directory)
+        (root / "project.godot").write_text("config_version=5\n[godot_llvm]\nexport/strict=true\n")
+        (root / "check.glsl").write_text(SHADER)
+        # Without the worker, the editor passes files to spirv-opt and spirv-val.
+        env = dict(os.environ, GODOT_LLVM_SHADER_WORKER="0", GODOT_LLVM_SHADER_TRACE="1")
+        if os.name == "nt":
+            temporary = root / "temporary"
+            temporary.mkdir()
+            env.update(TMP=str(temporary), TEMP=str(temporary))
+        else:
+            # Godot ignores TMPDIR here. 65537 is _CS_DARWIN_USER_TEMP_DIR.
+            temporary = Path(os.confstr(65537) if sys.platform == "darwin" else "/tmp")
+        before = set(temporary.glob("godot-llvm-*"))
+        result = subprocess.run([editor, "--headless", "--path", root, "--import"], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=180)
+        if "compute direct vulkan1.3" not in result.stdout:
+            raise RuntimeError(f"No MLIR stage without the worker\n{result.stdout[-3000:]}")
+        left = sorted(path.name for path in set(temporary.glob("godot-llvm-*")) - before)
+        if left:
+            raise RuntimeError(f"The editor left {len(left)} temporary files, such as {left[0]}")
+    print("The SPIR-V tools left no temporary files.")
+
+
 def check_tint_fixtures(cli, root):
     # ID 13 and the literal for GLSL.std.450 Sin have the same value.
     # A literal rewrite can still yield valid WGSL with a different function.
@@ -385,6 +411,7 @@ def check(editor, cli):
                 raise RuntimeError("The material graph must sample the texture exactly once")
             print("Tint preserved workgroup memory, synchronization, matrix math and one texture sample.")
         print("Verified native and Web SPIR-V targets in the imported resources.")
+    check_temporary_files(editor)
     check_legacy_targets(editor)
 
 
