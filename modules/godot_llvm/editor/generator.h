@@ -94,7 +94,7 @@ struct NamePool {
 	// Experimental. C++ wrappers for the engine methods that scripts call.
 	// Only linked templates can compile them. See engine.cpp.
 	bool engine_calls = false;
-	String engine_wrapper(const StringName &cls, const StringName &method, const char *access, uint32_t property, const String &parameters, const String &values);
+	String engine_wrapper(const StringName &cls, const StringName &method, const char *access, uint32_t property, const String &parameters, const String &arguments);
 	// Replaces a runtime helper, which gets its operands in slots.
 	String engine_helper(const MethodBind *bind, const char *helper);
 	const MethodBind *engine_static(const StringName &cls, const StringName &method);

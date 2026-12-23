@@ -17,6 +17,12 @@
 #include "editor/export/export_template_manager.h"
 #include "editor/file_system/editor_paths.h"
 
+Vector<Ref<Resource>> godot_llvm_script_shader_resources(const String &path);
+// Only the editor library calls this function. GNU ld reads that library after this one
+// and does not come back, so the reference here loads the object in time.
+extern Vector<Ref<Resource>> (*const godot_llvm_load_shader_resources)(const String &);
+Vector<Ref<Resource>> (*const godot_llvm_load_shader_resources)(const String &) = godot_llvm_script_shader_resources;
+
 static PackedStringArray architectures(const String &os) {
 	if (os == "ios") {
 		return { "arm64" };

@@ -55,7 +55,7 @@ String NamePool::engine_reference(const StringName &cls, const StringName &metho
 	return symbol;
 }
 
-String NamePool::engine_wrapper(const StringName &cls, const StringName &method, const char *access, uint32_t property, const String &parameters, const String &values) {
+String NamePool::engine_wrapper(const StringName &cls, const StringName &method, const char *access, uint32_t property, const String &parameters, const String &arguments) {
 	const String reference = engine_reference(cls, method);
 	if (reference.is_empty()) {
 		return reference;
@@ -64,7 +64,7 @@ String NamePool::engine_wrapper(const StringName &cls, const StringName &method,
 	const String symbol = plain ? reference : vformat("%s_%s%d", reference, String(access).to_lower(), property);
 	if (!engine_wrappers.has(symbol)) {
 		engine_wrappers.insert(symbol, vformat("extern \"C\" int32_t %s(%s) { return %s_ref::call<GodotLLVM::EngineAccess::%s, %d>(%s); }\n",
-				symbol, parameters, reference, access, property, values));
+				symbol, parameters, reference, access, property, arguments));
 	}
 	return symbol;
 }
@@ -82,22 +82,22 @@ String NamePool::engine_helper(const MethodBind *bind, const char *helper) {
 	const String symbol = reference + "_" + helper;
 	if (!engine_wrappers.has(symbol)) {
 		const String name = helper;
-		String parameters, values;
+		String parameters, arguments;
 		if (name == "bound") {
 			parameters = "uint32_t dst, uint32_t base, uint32_t cls, uint32_t method, uint32_t kind, const uint32_t *args, uint32_t n";
-			values = "dst, base, cls, method, kind, args, n";
+			arguments = "dst, base, cls, method, kind, args, n";
 		} else if (name == "native_static") {
 			parameters = "uint32_t dst, uint32_t cls, uint32_t method, uint32_t validated, const uint32_t *args, uint32_t n";
-			values = "dst, cls, method, validated, args, n";
+			arguments = "dst, cls, method, validated, args, n";
 		} else if (name.ends_with("_named")) {
 			parameters = "uint32_t a, uint32_t b, uint32_t name";
-			values = "a, b, name";
+			arguments = "a, b, name";
 		} else {
 			parameters = "uint32_t a, uint32_t name";
-			values = "a, name";
+			arguments = "a, name";
 		}
 		engine_wrappers.insert(symbol, vformat("extern \"C\" int32_t %s(void *f, %s) { return %s_ref::%s(f, %s); }\n",
-				symbol, parameters, reference, name, values));
+				symbol, parameters, reference, name, arguments));
 	}
 	return symbol;
 }
