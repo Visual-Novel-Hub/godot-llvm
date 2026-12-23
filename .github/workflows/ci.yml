@@ -81,7 +81,10 @@ jobs:
           key: engine-calls-${{ hashFiles('vendor/godot-*.tar.gz', 'patches/*.patch') }}
           restore-keys: engine-calls-
       - name: Compare the wrappers with MethodBind and the VM
-        run: python -u scripts/verify.py --engine-calls
+        # Without a limit, a compiler that takes all memory stops the runner and its log is lost.
+        run: |
+          ulimit -v 8388608
+          timeout 75m python -u scripts/verify.py --engine-calls
       - name: Save Godot build cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6

@@ -186,7 +186,8 @@ elif generated:
         if not api or api[0] != env["ndk_platform"].split("-")[-1]:
             fail("Android API differs from ndk_platform")
     module.Append(CPPDEFINES=["GODOT_LLVM_LINKED"])
-    module.add_source_files(env.modules_sources, [env.File(str(registry))])
+    # The test of all engine call wrappers adds more files.
+    module.add_source_files(env.modules_sources, [env.File(str(path)) for path in sorted(directory.glob("bindings*.gen.cpp"))])
     if env["godot_llvm_strict"]:
         module.Append(CPPDEFINES=["GODOT_LLVM_STRICT"])
     elif len(lines) < 7 or lines[6] not in ("godot-llvm/17", "godot-llvm/17-full"):

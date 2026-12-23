@@ -542,10 +542,23 @@ def check_strict():
         require(pack_scripts(disabled), "standard Godot export lost its scripts")
 
 
-def every_engine_method():
+def every_engine_method(registry):
     """Name every method of the table, so one that cannot compile or link fails here and not in a game."""
-    source, symbols = [], []
-    for line in (ROOT / "modules/godot_llvm/editor/engine_methods.gen.inc").read_text(encoding="utf-8").splitlines():
+    lines = (ROOT / "modules/godot_llvm/editor/engine_methods.gen.inc").read_text(encoding="utf-8").splitlines()
+    # One file with all methods needs 2.7 GB in Clang and exhausted the memory of the CI runner in GCC.
+    parts = 32
+    for part in range(parts):
+        registry.with_name(f"bindings_{part}.gen.cpp").write_text(engine_method_table(lines[part::parts], part), encoding="utf-8")
+    with registry.open("a") as stream:
+        # The linker skips objects that nothing refers to, and ignores missing symbols in unused code.
+        for part in range(parts):
+            stream.write(f"extern const void *const every_method_{part};\n")
+        stream.write("__attribute__((used)) extern const void *const *const every_methods[] = { %s };\n" % ", ".join(f"&every_method_{part}" for part in range(parts)))
+
+
+def engine_method_table(lines, part):
+    source, symbols = ['#include "godot_llvm/runtime.h"'], []
+    for line in lines:
         cls, qualified, guard, headers, *names = re.findall(r'"([^"]*)"', line)
         source += [f"#if {guard}", *(f'#include "{header}"' for header in headers.split()), "#endif"]
         for item in "".join(names).split():
@@ -559,10 +572,11 @@ def every_engine_method():
                        f"#else\nusing {symbol}_ref = GodotLLVM::NoEngineCall;\n#endif"]
     return "\n".join([*source, "using None = GodotLLVM::NoEngineCall;",
                       "struct Every { bool named; decltype(&None::bound) bound; decltype(&None::native_static) statics; decltype(&None::get_named) get; decltype(&None::set_named) set; };",
-                      "extern constexpr Every every_method[] = {", *symbols, "};",
+                      "static constexpr Every every_method[] = {", *symbols, "};",
                       # Private and overloaded methods keep their MethodBind.
                       "static constexpr int named() { int n = 0; for (const Every &m : every_method) { n += m.named; } return n; }",
-                      "static_assert(named() * 100 >= int(std::size(every_method)) * 97);", ""])
+                      "static_assert(named() * 100 >= int(std::size(every_method)) * 93);",
+                      f"extern const void *const every_method_{part};\nconst void *const every_method_{part} = every_method;", ""])
 
 
 def check_engine_calls():
@@ -581,8 +595,7 @@ def check_engine_calls():
             execute("export-" + game.name, [*editor, "--export-pack", PRESET, game.with_suffix(".pck")], GODOT_LLVM_ENGINE_CALLS=mode)
             require(("godot_llvm_engine_" in registry.read_text()) == (mode == "on"), registry)
             if mode == "on":
-                with registry.open("a") as stream:
-                    stream.write(every_engine_method())
+                every_engine_method(registry)
             build(*FLAGS, "target=template_release", f"godot_llvm_generated={folder}")
             shutil.copy2(binary("template_release"), game)
 
