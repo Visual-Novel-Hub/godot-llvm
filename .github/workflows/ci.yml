@@ -83,11 +83,12 @@ jobs:
       - name: Compare the wrappers with MethodBind and the VM
         run: python -u scripts/verify.py --engine-calls
       - name: Save Godot build cache
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: .scons_cache
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          # A cache cannot be replaced. A failed build stores its objects under another key.
+          key: ${{ steps.cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-{0}', github.run_id) || '' }}
       - name: Save logs
         if: failure()
         uses: actions/upload-artifact@v7
