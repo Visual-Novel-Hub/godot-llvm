@@ -293,7 +293,7 @@ struct LinkInputs {
 					}
 					declarations += "};\n";
 					const String adapter = vformat("&FieldAdapter<%s, %s_fields%s>", symbol, fn.symbol, wide);
-					const bool members = std::all_of(fn.fields.begin(), fn.fields.end(), [](const AotField &field) { return field.base == 2u << 28; });
+					const bool members = std::all_of(fn.fields.ptr(), fn.fields.ptr() + fn.fields.size(), [](const AotField &field) { return field.base == 2u << 28; });
 					entries += vformat("%s, %s::body},\n", members && !fn.checked ? adapter + "::call" : String("nullptr"), adapter);
 					continue;
 				}

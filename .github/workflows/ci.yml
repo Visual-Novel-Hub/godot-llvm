@@ -83,7 +83,7 @@ jobs:
       - name: Compare the wrappers with MethodBind and the VM
         run: python -u scripts/verify.py --engine-calls
       - name: Save Godot build cache
-        if: always() && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: .scons_cache
