@@ -50,8 +50,12 @@ Serve the game over HTTPS or localhost. Continue below to compile GDScript to We
 
 ### Use a release editor
 
-For native GDScript, link a Web template.
-Use the editor and source tree from the [same tag](install.md#optional-link-a-template-for-your-game).
+For native GDScript, link a Web template. The exporter cannot load a [script library](architecture.md#game-libraries) on Web,
+so Emscripten links the compiled scripts into the engine. Each game needs its own template and a new link after script changes.
+
+You need the godot-llvm sources. A release editor does not include them.
+Clone the [same tag](install.md#optional-link-a-template-for-your-game) as the editor and run the commands from that checkout.
+You do not need to build LLVM or the editor.
 Install Emscripten 4.0.10 or later. This example uses a shell on macOS.
 On Windows, run Python from the Emscripten environment. Use the console executable as the editor.
 
@@ -65,6 +69,32 @@ Open `http://127.0.0.1:8000/` for a single-threaded game.
 For threads, use a server with [isolation headers](#3-export-and-serve).
 The browser converts shaders at startup and when it needs new variants.
 See [GPU support](gpu.md#renderer-features) before you change renderers.
+
+### Remove the GDScript VM
+
+By default the linked template keeps the VM for functions without a native body.
+To remove it, turn on [strict mode](settings.md#strict-mode) in `project.godot` and run `export_web.py` again.
+The script links a strict template because it reads the mode from the exported manifest.
+
+The [installed templates](#use-the-installed-templates) run GDScript on the VM, so a strict Web export with them stops with
+`Strict mode requires native scripts`. Link a template or turn off strict mode.
+
+### Enable WebAssembly SIMD for scripts
+
+`+simd128` lets LLVM use 128-bit vector instructions in compiled GDScript. It can help vector math and loops over packed arrays.
+It is off by default and does not affect scripts on the VM. Godot's `wasm_simd` option controls the engine code and is on by default.
+
+> Use an editor built with LLVM 23.1.8 or later. With `+simd128`, LLVM 23.1.7 can put the parts of a wide comparison mask
+> [in the wrong order](https://github.com/llvm/llvm-project/pull/226824). The 0.15.0 release editors contain LLVM 23.1.7.
+
+Set the variable for the whole script. It applies to the export and the template.
+
+```sh
+GODOT_LLVM_FEATURES=+simd128 python3 scripts/export_web.py "$editor" "$project" target/web-game --runtime
+```
+
+If you set `godot_llvm/wasm32/features` in the preset instead, also pass `--scons godot_llvm_features=+simd128` as the last option.
+Otherwise the template build stops with `CPU/features differ from the template configuration`.
 
 ### Bake shaders in the editor
 

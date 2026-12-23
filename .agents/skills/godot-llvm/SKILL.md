@@ -197,7 +197,13 @@ A stock editor cannot emit the link inputs.
 ## Strict mode (ABI 17)
 
 The default mode keeps VM bytecode for functions without a native body. Use [strict mode](../../../docs/src/settings.md#strict-mode) when the game must run without the GDScript interpreter.
-The editor still uses the VM. The strict template cannot compile GDScript at runtime.
+The editor still uses the VM. A strict linked template cannot compile GDScript at runtime.
+
+Strict mode does not always need a linked template:
+
+- With the release templates, Windows x64 and ARM64, Linux, macOS and Android accept a strict export. Every script function is native, but the shared template still contains the interpreter.
+- To remove the interpreter itself, link a template for the game.
+- Web, iOS, visionOS and Windows x86-32 stop with `Strict mode requires native scripts` when they use the release templates. For Web and iOS, link a template. Do not turn off strict mode without permission.
 
 For a strict export, merge these settings into `project.godot` before exporting. Reuse the existing section and replace any conflicting values. The sample project enables full bytecode by default.
 
@@ -231,6 +237,10 @@ With the release templates, export the Web preset from the editor. That needs no
 Export in a graphics session, without `--headless`, to bake WGSL. For a Compatibility project, add `--rendering-method mobile`. Otherwise the browser converts the shaders at startup.
 Use the steps below for native GDScript in the browser.
 
+Native GDScript on Web needs the godot-llvm sources. The exporter cannot load a script library there, so Emscripten links the scripts into the template.
+Run `scripts/export_web.py` from a checkout of the [same tag](../../../docs/src/install.md#optional-link-a-template-for-your-game) as the editor. Do not build LLVM or the editor for this.
+[Strict mode](#strict-mode-abi-17) also works on this path. The script reads the mode from the manifest and links a template without the VM.
+
 Use [Web instructions](../../../docs/src/web.md) for SDK requirements, presets and serving.
 Use the command below for a release editor and an existing Web preset.
 Activate Emscripten first. Use the exact preset name.
@@ -241,6 +251,7 @@ python3 scripts/export_web.py "$editor" "$project" "$out/web" --preset Web --run
 
 The script imports the game, exports objects, links the template and exports the game.
 Skip the manual link steps for this path.
+Leave `+simd128` off unless the user asks for it. It needs an editor built with LLVM 23.1.8 or later, and the 0.15.0 release editors contain 23.1.7. Follow the [SIMD steps](../../../docs/src/web.md#enable-webassembly-simd-for-scripts).
 For precompiled WGSL, use release 0.15.0 or later or build the desktop editor with `webgpu=yes`.
 Keep `wgsl_convert_cli` beside the editor. Omit `--runtime` for the final export in a graphics session.
 

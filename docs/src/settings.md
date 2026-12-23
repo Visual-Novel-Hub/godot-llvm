@@ -37,7 +37,7 @@ Keep the export command, generated directory and SCons target consistent.
 |---|---|---|
 | `godot_llvm/export/enabled` | `true` | The project runs the [AOT exporter](#templates). |
 | `godot_llvm/export/full_bytecode` | `false` | Keeps every VM body for comparisons with native execution. |
-| `godot_llvm/export/strict` | `false` | Requires native functions and removes the GDScript interpreter from the template. |
+| `godot_llvm/export/strict` | `false` | Requires native functions. A [linked template](#strict-mode) also omits the GDScript interpreter. |
 | `godot_llvm/export/generated_directory` | `res://.godot/godot-llvm` | The exporter stores link inputs here. |
 | `godot_llvm/shader/vulkan_version` | `1.3` | The Vulkan driver compiles shaders for Vulkan `1.1`, `1.2` or `1.3` and requires that version on the device. See [Select the Vulkan target](gpu.md#select-the-vulkan-target). |
 | `godot_llvm/shader/spirv_version` | `auto` | Selects SPIR-V `1.3` to `1.6` within the Vulkan version. `auto` uses 1.3, 1.5 or 1.6. |
@@ -76,6 +76,7 @@ An unset or empty variable keeps the preset settings.
 | `export GODOT_LLVM_FEATURES=native` | LLVM uses the CPU model and features of the machine running the editor. This replaces both preset values. |
 | `export GODOT_LLVM_FEATURES='+avx2,+fma,-avx512f'` | Replace the feature list for an x86-64 export and keep the preset CPU. |
 | `export GODOT_LLVM_FEATURES='+crc,+aes'` | Replace the feature list for an ARM64 export and keep the preset CPU. |
+| `export GODOT_LLVM_FEATURES='+simd128'` | Add SIMD to a Web export. Check the [required LLVM version](web.md#enable-webassembly-simd-for-scripts) first. |
 | `unset GODOT_LLVM_FEATURES` | Return to the preset for subsequent builds. |
 
 Use comma-separated LLVM flags without spaces. The list applies to every selected architecture.
@@ -94,7 +95,7 @@ Every AOT template includes class declarations, fields, constants, signals and f
 | Build | VM in template | Linked bytecode |
 |---|---|---|
 | Default | Yes | Only functions without a native body |
-| Strict | No | None |
+| Strict | No in a linked template. The [release templates](#strict-mode) keep it. | None |
 | Full bytecode | Yes | Every function |
 
 Leave both switches off for the default build. In `project.godot`, place the chosen switch under the existing `[godot_llvm]` section or create that section. Enabling both switches stops the export.
@@ -112,7 +113,15 @@ Godot resolves `load()`, `preload()`, autoloads and scene references by the orig
 export/strict=true
 ```
 
-The exporter stops if any function needs the VM. Look for its name, line and reason in the export log. Both typed and frame-based native bodies are valid. The template disables runtime compilation with `GDScript.reload()`. The editor still uses the VM.
+The exporter stops if any function needs the VM. Look for its name, line and reason in the export log. Both typed and frame-based native bodies are valid. The editor still uses the VM.
+
+The effect on the template depends on how you export:
+
+| Template | Strict export |
+|---|---|
+| Linked for the game | The template has no interpreter and disables runtime compilation with `GDScript.reload()`. |
+| Release templates for Windows x64 and ARM64, Linux, macOS or Android | Every script function is native. The shared template still contains the interpreter. |
+| Release templates for Web, iOS, visionOS or Windows x86-32 | The export stops with `Strict mode requires native scripts`. For [Web](web.md#remove-the-gdscript-vm) and [iOS](ios.md), link a template. |
 
 An editor built with `GODOT_LLVM_SHADER_IR=on` also applies this setting to [shader compilation](shaders.md).
 In strict mode a failed RenderingDevice shader stage returns a compilation error and no SPIR-V. The setting takes precedence over
