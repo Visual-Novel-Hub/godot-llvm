@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build a minimal headless editor and verify the exported game against Godot's VM."""
+import argparse
 import csv
 import os
 import platform
@@ -26,6 +27,8 @@ FLAGS = [
 ] + [f"module_{name}_enabled=yes" for name in "gdscript svg freetype text_server_fb regex jpg mbedtls zip".split()]
 if MAC:
     FLAGS.append("metal=no")
+if CACHE := os.getenv("SCONS_CACHE"):
+    FLAGS.append(f"cache_path={CACHE}")
 
 
 def require(ok, message):
@@ -667,10 +670,17 @@ def check_web(threads, profile):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine-calls", action="store_true", help="Check only the C++ wrappers around engine methods")
+    options = parser.parse_args()
     require((MAC and platform.machine() == "arm64") or (sys.platform == "linux" and platform.machine() == "x86_64"),
             "The example presets target Apple Silicon or Linux x86_64")
     prepare()
     (DEST / "home").mkdir(parents=True, exist_ok=True)
+    if options.engine_calls:
+        build(*FLAGS, "target=editor")
+        check_engine_calls()
+        return
     check_swiss()
     subprocess.run(["cargo", "test", "--offline", "--locked"], cwd=ROOT, check=True)
     build(*FLAGS, "target=editor")

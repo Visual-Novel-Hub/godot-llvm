@@ -16,6 +16,7 @@ Run the commands from the repository root with the [host tools](build-from-sourc
 | `python3 scripts/verify_shader_targets.py "$editor" --tint "$engine/bin/wgsl_convert_cli"` | Shader compiler: SPIR-V versions for each target and conversion to WGSL |
 | `python3 scripts/verify_compatibility.py "$editor"` | Shader compiler: baked GLSL for Compatibility |
 | `python3 scripts/verify.py` | Debug and release games on Apple Silicon or Linux x86-64, stale packs, Android ELF, iOS Mach-O and WebAssembly objects |
+| `python3 scripts/verify.py --engine-calls` | Only the [engine call wrappers](runtime.md#calls). CI runs it with GCC on Linux. |
 | `python3 scripts/verify_templates.py "$editor" godot-llvm-export-templates.tpz` | Exports for all platforms with only the release downloads. Starts the game for the host. |
 | `python3 scripts/verify_feedback.py` | Two PGO exports, LTO linking and execution on the same hosts |
 | `python3 scripts/verify_pathfinding.py` | Recursive BFS and DFS in 2D and 3D scenes, AOT and VM routes, physics and timings |
