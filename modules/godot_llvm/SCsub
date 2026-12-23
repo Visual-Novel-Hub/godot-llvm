@@ -56,6 +56,8 @@ if env.editor_build:
         env.MergeFlags(flags, unique=False)
     subprocess.run([sys.executable, root / "modules/godot_llvm/editor/events.py",
                     env.File("#modules/gdscript/gdscript_codegen.h").abspath], check=True)
+    subprocess.run([sys.executable, root / "modules/godot_llvm/editor/engine_methods.py",
+                    env.Dir("#").abspath], check=True)
     if env["builtin_zstd"]:
         module.Prepend(CPPPATH=["#thirdparty/zstd"])
     editor = module.Clone()

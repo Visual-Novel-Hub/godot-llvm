@@ -292,7 +292,9 @@ struct LinkInputs {
 						declarations += vformat("{%d, %d, %d, %d},", field.base, field.index, field.script, field.type);
 					}
 					declarations += "};\n";
-					entries += vformat("nullptr, &FieldAdapter<%s, %s_fields%s>::body},\n", symbol, fn.symbol, wide);
+					const String adapter = vformat("&FieldAdapter<%s, %s_fields%s>", symbol, fn.symbol, wide);
+					const bool members = std::all_of(fn.fields.begin(), fn.fields.end(), [](const AotField &field) { return field.base == 2u << 28; });
+					entries += vformat("%s, %s::body},\n", members && !fn.checked ? adapter + "::call" : String("nullptr"), adapter);
 					continue;
 				}
 				if (fn.tail_guard) {
@@ -321,6 +323,9 @@ struct LinkInputs {
 					  "extern \"C\" int32_t godot_llvm_rt_string_test(void *, uint32_t, uint32_t, uint32_t) { return -1; }\n"
 					  "extern \"C\" int32_t godot_llvm_rt_string_concat(void *, uint32_t, uint32_t, uint32_t) { return 0; }\n"
 					  "#endif\n";
+		}
+		if (names.engine_calls) {
+			source += names.engine_source();
 		}
 		source += "namespace GodotLLVM {\nstatic const Entry methods[] = {\n" + entries;
 		source += "\t{nullptr, nullptr}\n";
@@ -378,6 +383,11 @@ Error compile_project(const AotTarget &target, String &digest) {
 	LinkInputs inputs;
 	inputs.names.report_types = OS::get_singleton()->get_environment("GODOT_LLVM_REPORT_TYPES") == "1";
 	inputs.names.vm_only = OS::get_singleton()->get_environment("GODOT_LLVM_VM_ONLY");
+	const String engine_calls = OS::get_singleton()->get_environment("GODOT_LLVM_ENGINE_CALLS");
+	ERR_FAIL_COND_V_MSG(!engine_calls.is_empty() && engine_calls != "on" && engine_calls != "off", ERR_INVALID_PARAMETER,
+			"GODOT_LLVM_ENGINE_CALLS must be on or off");
+	// The shared templates load a library that cannot name engine symbols.
+	inputs.names.engine_calls = engine_calls == "on" && !target.debug && !target.library;
 	HashMap<String, Binding> targets;
 	if (!target.debug) {
 		inputs.names.classes.strict = target.strict;
@@ -419,6 +429,9 @@ Error compile_project(const AotTarget &target, String &digest) {
 		version += "-math" + itos(godot_llvm_fast_math());
 	}
 	version += inputs.names.vm_only.sha256_text();
+	if (inputs.names.engine_calls) {
+		version += "-engine";
+	}
 	for (const String &path : paths) {
 		version += path.sha256_text() + sources.scripts[path]->get_source_code().sha256_text();
 	}

@@ -81,6 +81,27 @@ fn preserves_invariants(helper: &str, fixed: &[u32]) -> bool {
     }
 }
 
+// The runtime helper that repeats an engine call from its slots. The largest
+// kinds stand for property accesses and hold the property instead of a class.
+fn engine_fallback(
+    dst: u32,
+    base: u32,
+    [name, method, kind]: [u32; 3],
+    args: &[u32],
+) -> (&'static str, Vec<u32>, bool) {
+    match kind {
+        0xffff_fff0 => ("get_named", vec![dst, base, name], false),
+        0xffff_fff1 => ("set_named", vec![base, args[0], name], false),
+        0xffff_fff2 => ("get_member", vec![dst, name], false),
+        0xffff_fff3 => ("set_member", vec![args[0], name], false),
+        0xffff_fff4 | 0xffff_fff5 => {
+            let validated = kind & 1;
+            ("native_static", vec![dst, name, method, validated], true)
+        }
+        _ => ("bound", vec![dst, base, name, method, kind], true),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sink {
     Slot,
@@ -155,6 +176,13 @@ enum Operation {
         base: u32,
         method: u32,
         script: u32,
+    },
+    // A typed C++ wrapper around one engine method. It always ends its
+    // chain, because replaying the chain would repeat the effects.
+    Engine {
+        symbol: String,
+        base: u32,
+        bound: [u32; 3],
     },
     Binary(u32, Vec<(u32, u32)>),
     Unary(u32),
@@ -331,6 +359,8 @@ pub struct Native<'c> {
     // assignment. Resume enters with all private tags invalid.
     private: RefCell<BTreeMap<u32, PointerValue<'c>>>,
     suspension: Vec<inkwell::values::InstructionValue<'c>>,
+    // Replaces the symbol of the next helper call, which keeps its operands.
+    wrapper: Option<String>,
     // The following event can prove this call returns directly. The
     // continuation remains available if runtime lifetime checks fail.
     recursive: Option<(u32, bool, InstructionValue<'c>)>,
@@ -395,6 +425,7 @@ impl<'c> Native<'c> {
             invariants: None,
             private: Default::default(),
             suspension: Vec::new(),
+            wrapper: None,
             recursive: None,
             chain: Vec::new(),
             siblings: Vec::new(),
@@ -577,6 +608,60 @@ impl<'c> Native<'c> {
                     base,
                     method,
                     script,
+                },
+            },
+            dst.ty,
+        )
+    }
+
+    pub fn engine(
+        &mut self,
+        dst: Address,
+        symbol: &str,
+        base: u32,
+        bound: [u32; 3],
+        args: &[Address],
+        slots: bool,
+    ) -> Result<()> {
+        if slots || !self.inline {
+            let ids = args.iter().map(|&a| id(a)).collect::<Vec<_>>();
+            let (helper, fixed, call) = engine_fallback(id(dst), base, bound, &ids);
+            let operands = call.then_some(ids.as_slice());
+            if !slots {
+                return self.emit(helper, &fixed, operands);
+            }
+            self.invariants = None;
+            self.recursive = None;
+            if let Some((array, items)) = self.literal_array.take() {
+                self.call("container", &array, Some(&items))?;
+            }
+            self.flush(Sink::Slot)?;
+            self.wrapper = Some(symbol.to_owned());
+            return self.call(helper, &fixed, operands);
+        }
+        self.invariants = None;
+        self.recursive = None;
+        // The method can call back into scripts, which report the current
+        // line. Commit pending assignments and their locations first.
+        if self
+            .siblings
+            .iter()
+            .flatten()
+            .chain(&self.chain)
+            .any(|e| matches!(e.op, Operation::Assign))
+        {
+            self.flush(Sink::Slot)?;
+        }
+        self.enqueue(
+            Expression {
+                dst: id(dst),
+                tag: dst.ty,
+                dynamic: false,
+                inputs: args.iter().map(|&a| (id(a), a.ty)).collect(),
+                op: Operation::Engine {
+                    symbol: symbol.to_owned(),
+                    base,
+                    bound,
                 },
             },
             dst.ty,
@@ -1201,8 +1286,11 @@ impl<'c> Native<'c> {
         }) {
             self.flush(Sink::Slot)?;
         }
-        let eligible =
-            e.tag != 0 && (expected == 0 || expected == e.tag) && matches!(e.dst >> 28, 2 | 4..=6);
+        let engine = matches!(e.op, Operation::Engine { .. });
+        let eligible = engine
+            || e.tag != 0
+                && (expected == 0 || expected == e.tag)
+                && matches!(e.dst >> 28, 2 | 4..=6);
         if self.literal_array.is_some() || !eligible {
             self.flush(Sink::Slot)?;
             if !eligible {
@@ -1253,7 +1341,8 @@ impl<'c> Native<'c> {
         let local = matches!(e.op, Operation::Assign)
             && e.dst >> 28 == function::LOCAL
             && self.chain.len() < 24;
-        let commit = matches!(e.op, Operation::FieldWrite { .. })
+        let commit = engine
+            || matches!(e.op, Operation::FieldWrite { .. })
             || e.dst >> 28 != function::TEMPORARY && !local;
         self.chain.push(e);
         if commit {
@@ -1327,6 +1416,10 @@ impl<'c> Native<'c> {
             } => self.call("super", &[e.dst, *method], Some(&ids)),
             Operation::Direct { base, method, .. } => {
                 self.call("call", &[e.dst, *base, *method], Some(&ids))
+            }
+            Operation::Engine { base, bound, .. } => {
+                let (helper, fixed, call) = engine_fallback(e.dst, *base, *bound, &ids);
+                self.call(helper, &fixed, call.then_some(&ids))
             }
             Operation::Binary(op, ..) => self.call("binary", &[e.dst, *op, ids[0], ids[1]], None),
             Operation::Unary(op) => self.call("unary", &[e.dst, *op, ids[0]], None),
@@ -1680,6 +1773,71 @@ impl<'c> Native<'c> {
         self.b.build_conditional_branch(valid, next, slow)?;
         self.at(next);
         Ok(ptr)
+    }
+
+    // The wrapper returns zero before running anything if the receiver is
+    // not a live instance of the class. Results travel through memory so
+    // the ABI never depends on how a target returns aggregates.
+    fn engine_call(
+        &self,
+        symbol: &str,
+        base: u32,
+        tag: u32,
+        args: &[BasicValueEnum<'c>],
+        slow: BasicBlock<'c>,
+    ) -> Result<BasicValueEnum<'c>> {
+        self.publish(base)?;
+        let i = self.ctx.i32_type();
+        let p = self.ctx.ptr_type(Default::default());
+        let slot = |ty: BasicTypeEnum<'c>| {
+            let entry = self.fun.get_first_basic_block().unwrap();
+            function::entry_slot(&self.ctx.create_builder(), entry, ty)
+        };
+        let out = if tag == 0 {
+            p.const_null()
+        } else {
+            slot(self.ctx.i64_type().array_type(2).into())?
+        };
+        let mut operands: Vec<BasicValueEnum<'c>> = vec![
+            self.fun.get_first_param().unwrap(),
+            self.int(base).into(),
+            out.into(),
+        ];
+        for &arg in args {
+            operands.push(match arg {
+                BasicValueEnum::VectorValue(v) => {
+                    let ptr = slot(v.get_type().into())?;
+                    self.b.build_store(ptr, v)?;
+                    ptr.into()
+                }
+                BasicValueEnum::IntValue(v) if v.get_type() == self.ctx.bool_type() => {
+                    self.b.build_int_z_extend(v, i, "engine.bool")?.into()
+                }
+                _ => arg,
+            });
+        }
+        let types = operands
+            .iter()
+            .map(|v| v.get_type().into())
+            .collect::<Vec<_>>();
+        let callee = crate::llvm::function(&self.module, symbol, i.fn_type(&types, false))?;
+        let operands = operands.into_iter().map(Into::into).collect::<Vec<_>>();
+        let status = self
+            .b
+            .build_call(callee, &operands, "engine")?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        let ok = self
+            .b
+            .build_int_compare(IntPredicate::NE, status, self.int(0), "receiver")?;
+        let next = self.block("engine.done");
+        self.b.build_conditional_branch(ok, next, slow)?;
+        self.at(next);
+        if tag == 0 {
+            return Ok(status.into());
+        }
+        self.load_numeric(out, tag)
     }
 
     fn packed_at(
@@ -2206,6 +2364,13 @@ impl<'c> Native<'c> {
                 Operation::Direct { symbol, .. } => {
                     function::call_direct(self.ctx, &self.module, &self.b, symbol, e.tag, &args)?
                 }
+                Operation::Engine { symbol, base, .. } => {
+                    debug_assert_eq!(i + 1, chain.len());
+                    if e.tag != 0 {
+                        self.payload(e.dst, e.tag | 0x100, slow, false)?;
+                    }
+                    self.engine_call(symbol, *base, e.tag, &args, slow)?
+                }
 
                 Operation::Binary(8, ..) if math::transform_width(e.inputs[0].1).is_some() => {
                     math.transform(args[0], args[1])?
@@ -2229,54 +2394,58 @@ impl<'c> Native<'c> {
         // No callback can invalidate the preflighted locals between
         // checking the last destination and committing those locals.
         let mut value = values[&(last.dst, last.tag)];
-        let predicate = if matches!(last.op, Operation::PackedWrite { .. }) {
-            None
-        } else if branch {
-            Some(self.b.build_int_z_extend(
-                value.into_int_value(),
-                self.ctx.i32_type(),
-                "predicate",
-            )?)
-        } else {
-            let out = if sink == Sink::Return {
-                // Skipping the source slot must never postpone a destructor.
-                self.mark_miss(Miss::Temporary)?;
-                self.payload(last.dst, last.tag | 0x100, slow, false)?;
-                self.mark_miss(Miss::Return)?;
-                let ptr = self
-                    .frame_query(
-                        "godot_llvm_rt_result_payload",
-                        &[last.tag],
-                        self.ctx.ptr_type(Default::default()).into(),
-                    )?
-                    .into_pointer_value();
-                let valid = self.b.build_is_not_null(ptr, "result.valid")?;
-                let next = self.block("return.value");
-                self.b.build_conditional_branch(valid, next, slow)?;
-                self.at(next);
-                ptr
-            } else if let Operation::FieldWrite { name, script } = last.op {
-                self.mark_miss(Miss::Field)?;
-                match field_output {
-                    Some(ptr) => ptr,
-                    None => self.field_payload(last.dst, name, script, last.tag, slow)?,
-                }
+        let engine = matches!(last.op, Operation::Engine { .. });
+        let predicate =
+            if matches!(last.op, Operation::PackedWrite { .. }) || engine && last.tag == 0 {
+                None
+            } else if branch {
+                Some(self.b.build_int_z_extend(
+                    value.into_int_value(),
+                    self.ctx.i32_type(),
+                    "predicate",
+                )?)
             } else {
-                self.mark_miss(Miss::Output)?;
-                self.payload(last.dst, last.tag, slow, true)?
+                let out = if sink == Sink::Return {
+                    // Skipping the source slot must never postpone a destructor.
+                    self.mark_miss(Miss::Temporary)?;
+                    self.payload(last.dst, last.tag | 0x100, slow, false)?;
+                    self.mark_miss(Miss::Return)?;
+                    let ptr = self
+                        .frame_query(
+                            "godot_llvm_rt_result_payload",
+                            &[last.tag],
+                            self.ctx.ptr_type(Default::default()).into(),
+                        )?
+                        .into_pointer_value();
+                    let valid = self.b.build_is_not_null(ptr, "result.valid")?;
+                    let next = self.block("return.value");
+                    self.b.build_conditional_branch(valid, next, slow)?;
+                    self.at(next);
+                    ptr
+                } else if let Operation::FieldWrite { name, script } = last.op {
+                    self.mark_miss(Miss::Field)?;
+                    match field_output {
+                        Some(ptr) => ptr,
+                        None => self.field_payload(last.dst, name, script, last.tag, slow)?,
+                    }
+                } else {
+                    self.mark_miss(Miss::Output)?;
+                    // The output of an engine call was checked before the call.
+                    let miss = if engine { self.error } else { slow };
+                    self.payload(last.dst, last.tag, miss, true)?
+                };
+                if last.tag == BOOL {
+                    value = self
+                        .b
+                        .build_int_z_extend(value.into_int_value(), self.ctx.i8_type(), "bool")?
+                        .into();
+                }
+                self.b
+                    .build_store(out, value)?
+                    .set_alignment(if last.tag == BOOL { 1 } else { 4 })
+                    .map_err(fatal)?;
+                None
             };
-            if last.tag == BOOL {
-                value = self
-                    .b
-                    .build_int_z_extend(value.into_int_value(), self.ctx.i8_type(), "bool")?
-                    .into();
-            }
-            self.b
-                .build_store(out, value)?
-                .set_alignment(if last.tag == BOOL { 1 } else { 4 })
-                .map_err(fatal)?;
-            None
-        };
         for key in writes {
             if key != (last.dst, last.tag) {
                 let out = self.payload(key.0, key.1, self.error, true)?;
@@ -2483,7 +2652,9 @@ impl<'c> Native<'c> {
                 _ => unreachable!(),
             })
             .collect();
-        let symbol = if inline {
+        let symbol = if let Some(symbol) = self.wrapper.take() {
+            symbol
+        } else if inline {
             format!("godot_llvm_inline_{helper}")
         } else {
             format!("godot_llvm_rt_{helper}")

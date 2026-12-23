@@ -30,6 +30,9 @@ pub(crate) enum Event {
     Switch(u32, Vec<AotCase>, u32, u32),
     Math(Address, bool, String, u32, Vec<Address>),
     Direct(Address, String, u32, u32, u32, Vec<Address>),
+    // Wrapper symbol, receiver, then class, method and kind for "bound".
+    // The flag marks a wrapper that takes its operands from slots.
+    Engine(Address, String, u32, [u32; 3], Vec<Address>, bool),
 }
 
 fn id(a: Address) -> u32 {
@@ -440,6 +443,9 @@ impl Event {
             }
             Event::Direct(dst, name, base, method, script, args) => {
                 native.direct(*dst, name, *base, *method, *script, args)?
+            }
+            Event::Engine(dst, name, base, bound, args, slots) => {
+                native.engine(*dst, name, *base, *bound, args, *slots)?
             }
             Event::Emit(name, fixed, args) if name == "infer_call" && fixed.len() == 5 => {
                 native.emit("call", &fixed[..3], args.as_deref())?

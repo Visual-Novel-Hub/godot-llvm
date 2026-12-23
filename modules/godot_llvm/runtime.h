@@ -6,6 +6,7 @@
 #include <limits>
 #include <type_traits>
 #include "core/variant/variant_internal.h"
+#include "core/variant/binder_common.h"
 
 #include "core/config/project_settings.h"
 #include "modules/gdscript/gdscript.h"
@@ -118,6 +119,335 @@ struct Receiver {
 	~Receiver() { top = outer; }
 	Receiver(const Receiver &) = delete;
 };
+
+// Borrows the payloads of member fields. Fails for any other field and for
+// a member that does not hold its declared type.
+bool borrow_members(GDScriptInstance *self, const Field *fields, size_t n, void **out);
+Variant &invalid_slot(GDScriptFunction::NativeFrame *f);
+Variant &indirect_slot(GDScriptFunction::NativeFrame *f, uint32_t mode, int i);
+
+// The high nibble is GDScriptCodeGenerator::AddressMode. Temporary offsets
+// become final only when the bytecode generator has seen every block.
+static _FORCE_INLINE_ Variant &slot(GDScriptFunction::NativeFrame *f, uint32_t address) {
+	const int i = address & 0x0fffffff;
+	const uint32_t mode = address >> 28;
+	if (mode >= 4 && mode <= 6) {
+		const int pos = i + (mode == 6 ? f->function->aot_temp_base() : 0);
+		return likely(pos < f->function->get_max_stack_size()) ? f->stack[pos] : invalid_slot(f);
+	}
+	if (mode == 3) {
+		Variant *value = f->function->aot_constant(i);
+		return likely(value) ? *value : invalid_slot(f);
+	}
+	if (!mode) {
+		return f->stack[GDScriptFunction::ADDR_STACK_SELF];
+	}
+	return indirect_slot(f, mode, i);
+}
+
+// An extension class can replace the properties of its engine base.
+struct EngineExtension : Object {
+	static _FORCE_INLINE_ bool has(const Object *object) { return (object->*&EngineExtension::_get_extension)(); }
+};
+// True if neither a script nor an extension can intercept this property.
+bool engine_property(Object *object, uint32_t name, bool write);
+const Vector<Variant> &engine_defaults(uint32_t cls, uint32_t method);
+
+template <class C>
+static _FORCE_INLINE_ C *engine_receiver(GDScriptFunction::NativeFrame *f, uint32_t address) {
+	const Variant &value = slot(f, address);
+	if (value.get_type() != Variant::OBJECT) {
+		return nullptr;
+	}
+	return Object::cast_to<C>(ObjectDB::get_instance(VariantInternal::get_object_id(&value)));
+}
+
+enum class EngineAccess { METHOD, MEMBER, READ, WRITE };
+
+// How an engine method takes one argument from a slot. A Variant of the
+// declared type lends its payload. Objects and containers use the same cast
+// as MethodBind, which also accepts null.
+template <class P>
+struct EngineArgument {
+	static constexpr Variant::Type type = GetTypeInfo<P>::VARIANT_TYPE;
+	static constexpr bool cast = type == Variant::NIL || type == Variant::OBJECT || type == Variant::ARRAY || type == Variant::DICTIONARY;
+
+	static _FORCE_INLINE_ bool exact(const Variant &value) { return cast || value.get_type() == type; }
+
+	static _FORCE_INLINE_ decltype(auto) get(const Variant &value) {
+		if constexpr (std::is_same_v<std::decay_t<P>, Variant>) {
+			return static_cast<const Variant &>(value);
+		} else if constexpr (cast) {
+			return VariantCaster<P>::cast(value);
+		} else {
+			return VariantInternalAccessor<std::decay_t<P>>::get(&value);
+		}
+	}
+};
+
+// Numbers and vectors as they are stored in a Variant.
+template <class T>
+static constexpr auto engine_payload(const T &value) {
+	if constexpr (std::is_same_v<T, bool>) {
+		return uint8_t(value);
+	} else if constexpr (std::is_floating_point_v<T>) {
+		return double(value);
+	} else if constexpr (std::is_integral_v<T> || std::is_enum_v<T> || (std::is_class_v<T> && GetTypeInfo<T>::VARIANT_TYPE == Variant::INT)) {
+		return static_cast<int64_t>(value);
+	} else {
+		return value;
+	}
+}
+
+// The slot is resolved after the call, which can run scripts.
+template <class T>
+static _FORCE_INLINE_ int32_t engine_store(GDScriptFunction::NativeFrame *f, uint32_t dst, T &&value) {
+	using V = std::decay_t<T>;
+	if (dst >> 28 != 7) {
+		constexpr Variant::Type type = GetTypeInfo<V>::VARIANT_TYPE;
+		Variant &out = slot(f, dst);
+		constexpr bool number = type == Variant::BOOL || type == Variant::INT || type == Variant::FLOAT;
+		constexpr bool text = std::is_same_v<V, String> || std::is_same_v<V, StringName> || std::is_same_v<V, NodePath>;
+		constexpr bool vector = !number && type != Variant::NIL && type <= Variant::COLOR && std::is_trivially_copyable_v<V>;
+		if constexpr (number || text || vector) {
+			if (out.get_type() != type) {
+				VariantInternal::initialize(&out, type);
+			}
+			if constexpr (type == Variant::BOOL) {
+				*VariantInternal::get_bool(&out) = value;
+			} else if constexpr (type == Variant::INT) {
+				*VariantInternal::get_int(&out) = engine_payload<V>(value);
+			} else if constexpr (type == Variant::FLOAT) {
+				*VariantInternal::get_float(&out) = value;
+			} else {
+				VariantInternalAccessor<V>::get(&out) = std::forward<T>(value);
+			}
+		} else {
+			Variant result = VariantInternal::make(value);
+			slot(f, dst) = std::move(result);
+		}
+	}
+	return f->error.is_empty() ? 0 : -1;
+}
+
+extern "C" {
+int32_t godot_llvm_rt_bound(GDScriptFunction::NativeFrame *f, uint32_t dst, uint32_t base, uint32_t cls, uint32_t method, uint32_t kind, const uint32_t *args, uint32_t n);
+int32_t godot_llvm_rt_native_static(GDScriptFunction::NativeFrame *f, uint32_t dst, uint32_t cls, uint32_t method, uint32_t validated, const uint32_t *args, uint32_t n);
+int32_t godot_llvm_rt_get_named(GDScriptFunction::NativeFrame *f, uint32_t dst, uint32_t base, uint32_t name);
+int32_t godot_llvm_rt_set_named(GDScriptFunction::NativeFrame *f, uint32_t base, uint32_t src, uint32_t name);
+int32_t godot_llvm_rt_get_member(GDScriptFunction::NativeFrame *f, uint32_t dst, uint32_t name);
+int32_t godot_llvm_rt_set_member(GDScriptFunction::NativeFrame *f, uint32_t src, uint32_t name);
+}
+
+// Stands for a method that the registry cannot name, because it is private,
+// overloaded or absent from this template. These are the runtime helpers.
+struct NoEngineCall {
+	using Frame = GDScriptFunction::NativeFrame;
+	static constexpr bool named = false;
+
+	template <EngineAccess, uint32_t, class... Args>
+	static int32_t call(void *, uint32_t, void *, Args...) { return 0; }
+
+	static int32_t bound(void *f, uint32_t dst, uint32_t base, uint32_t cls, uint32_t method, uint32_t kind, const uint32_t *args, uint32_t n) {
+		return godot_llvm_rt_bound(static_cast<Frame *>(f), dst, base, cls, method, kind, args, n);
+	}
+	static int32_t native_static(void *f, uint32_t dst, uint32_t cls, uint32_t method, uint32_t validated, const uint32_t *args, uint32_t n) {
+		return godot_llvm_rt_native_static(static_cast<Frame *>(f), dst, cls, method, validated, args, n);
+	}
+	static int32_t get_named(void *f, uint32_t dst, uint32_t base, uint32_t name) { return godot_llvm_rt_get_named(static_cast<Frame *>(f), dst, base, name); }
+	static int32_t set_named(void *f, uint32_t base, uint32_t src, uint32_t name) { return godot_llvm_rt_set_named(static_cast<Frame *>(f), base, src, name); }
+	static int32_t get_member(void *f, uint32_t dst, uint32_t name) { return godot_llvm_rt_get_member(static_cast<Frame *>(f), dst, name); }
+	static int32_t set_member(void *f, uint32_t src, uint32_t name) { return godot_llvm_rt_set_member(static_cast<Frame *>(f), src, name); }
+};
+
+// Typed calls to one public engine method. C is void for a static method.
+// call() passes numbers in registers. The other entry points replace the
+// runtime helper of the same name and read their operands from slots. They
+// all repeat the access through the MethodBind, before any effect, if the
+// receiver is not a live instance of the class or an argument needs a
+// conversion.
+template <auto Method, class C, class R, class... Parameters>
+struct EngineMethod : NoEngineCall {
+	static constexpr bool named = true;
+	static constexpr size_t count = sizeof...(Parameters);
+
+	template <class T, class A>
+	static constexpr bool accepts = std::is_pointer_v<A> ? std::is_same_v<T, std::remove_cv_t<std::remove_pointer_t<A>>> :
+			std::is_arithmetic_v<T> || std::is_enum_v<T> || (std::is_class_v<T> && std::is_constructible_v<T, A>);
+
+	template <class T, class A>
+	static _FORCE_INLINE_ T parameter(A value) {
+		if constexpr (std::is_pointer_v<A>) {
+			return *value;
+		} else {
+			return static_cast<T>(value);
+		}
+	}
+
+	template <EngineAccess access, uint32_t name, class... Args>
+	static _FORCE_INLINE_ int32_t call(void *data, uint32_t base, void *out, Args... args) {
+		if constexpr (std::is_void_v<C> || sizeof...(Args) != count) {
+			return 0;
+		} else if constexpr (!(accepts<std::decay_t<Parameters>, Args> && ...)) {
+			return 0;
+		} else {
+			C *object = engine_receiver<C>(static_cast<Frame *>(data), base);
+			if (unlikely(!object || !reachable<access>(object, name))) {
+				return 0;
+			}
+			if constexpr (std::is_void_v<R>) {
+				(object->*Method)(parameter<std::decay_t<Parameters>>(args)...);
+			} else {
+				const auto result = engine_payload<std::decay_t<R>>((object->*Method)(parameter<std::decay_t<Parameters>>(args)...));
+				static_assert(sizeof(result) <= 16 && std::is_trivially_copyable_v<decltype(result)>);
+				memcpy(out, &result, sizeof(result));
+			}
+			return 1;
+		}
+	}
+
+	static int32_t bound(void *data, uint32_t dst, uint32_t base, uint32_t cls, uint32_t method, uint32_t kind, const uint32_t *args, uint32_t n) {
+		Frame *f = static_cast<Frame *>(data);
+		if constexpr (!std::is_void_v<C>) {
+			const Variant *values[count + 1];
+			C *object = engine_receiver<C>(f, base);
+			if (likely(object) && operands(f, values, cls, method, args, n)) {
+				return invoke(f, dst, object, values, std::index_sequence_for<Parameters...>{});
+			}
+		}
+		return godot_llvm_rt_bound(f, dst, base, cls, method, kind, args, n);
+	}
+
+	static int32_t native_static(void *data, uint32_t dst, uint32_t cls, uint32_t method, uint32_t validated, const uint32_t *args, uint32_t n) {
+		Frame *f = static_cast<Frame *>(data);
+		if constexpr (std::is_void_v<C>) {
+			const Variant *values[count + 1];
+			if (operands(f, values, cls, method, args, n)) {
+				return invoke(f, dst, static_cast<Object *>(nullptr), values, std::index_sequence_for<Parameters...>{});
+			}
+		}
+		return godot_llvm_rt_native_static(f, dst, cls, method, validated, args, n);
+	}
+
+	static int32_t get_named(void *data, uint32_t dst, uint32_t base, uint32_t name) {
+		Frame *f = static_cast<Frame *>(data);
+		int32_t status;
+		return read<EngineAccess::READ>(f, dst, base, name, status) ? status : godot_llvm_rt_get_named(f, dst, base, name);
+	}
+	static int32_t set_named(void *data, uint32_t base, uint32_t src, uint32_t name) {
+		Frame *f = static_cast<Frame *>(data);
+		int32_t status;
+		return write<EngineAccess::WRITE>(f, base, src, name, status) ? status : godot_llvm_rt_set_named(f, base, src, name);
+	}
+	static int32_t get_member(void *data, uint32_t dst, uint32_t name) {
+		Frame *f = static_cast<Frame *>(data);
+		int32_t status;
+		return read<EngineAccess::MEMBER>(f, dst, 0, name, status) ? status : godot_llvm_rt_get_member(f, dst, name);
+	}
+	static int32_t set_member(void *data, uint32_t src, uint32_t name) {
+		Frame *f = static_cast<Frame *>(data);
+		int32_t status;
+		return write<EngineAccess::MEMBER>(f, 0, src, name, status) ? status : godot_llvm_rt_set_member(f, src, name);
+	}
+
+private:
+	template <EngineAccess access>
+	static _FORCE_INLINE_ bool reachable(Object *object, uint32_t name) {
+		if constexpr (access == EngineAccess::METHOD) {
+			return true;
+		} else if constexpr (access == EngineAccess::MEMBER) {
+			// Scripts never intercept their own members, but an extension
+			// class can replace the property.
+			return !EngineExtension::has(object);
+		} else {
+			return engine_property(object, name, access == EngineAccess::WRITE);
+		}
+	}
+
+	template <size_t... I>
+	static _FORCE_INLINE_ bool exact([[maybe_unused]] const Variant **values, std::index_sequence<I...>) {
+		return (EngineArgument<Parameters>::exact(*values[I]) && ...);
+	}
+
+	static _FORCE_INLINE_ bool operands(Frame *f, const Variant **values, uint32_t cls, uint32_t method, const uint32_t *args, uint32_t n) {
+		if (unlikely(n > count)) {
+			return false;
+		}
+		for (uint32_t i = 0; i < n; ++i) {
+			values[i] = &slot(f, args[i]);
+		}
+		if (n < count) {
+			// A core MethodBind and its defaults live as long as the engine.
+			static const Vector<Variant> &defaults = engine_defaults(cls, method);
+			const uint32_t missing = count - n, size = defaults.size();
+			if (unlikely(missing > size)) {
+				return false;
+			}
+			for (uint32_t i = 0; i < missing; ++i) {
+				values[n + i] = &defaults[size - missing + i];
+			}
+		}
+		return exact(values, std::index_sequence_for<Parameters...>{});
+	}
+
+	template <class T, size_t... I>
+	static _FORCE_INLINE_ int32_t invoke(Frame *f, uint32_t dst, [[maybe_unused]] T *object, [[maybe_unused]] const Variant **values, std::index_sequence<I...>) {
+		const auto run = [&]() -> R {
+			if constexpr (std::is_void_v<C>) {
+				return Method(EngineArgument<Parameters>::get(*values[I])...);
+			} else {
+				return (object->*Method)(EngineArgument<Parameters>::get(*values[I])...);
+			}
+		};
+		if constexpr (std::is_void_v<R>) {
+			run();
+			if (dst >> 28 != 7) {
+				slot(f, dst) = Variant();
+			}
+			return f->error.is_empty() ? 0 : -1;
+		} else {
+			// Copy a returned reference. Its owner can be the old slot value.
+			std::decay_t<R> result = run();
+			return engine_store(f, dst, std::move(result));
+		}
+	}
+
+	template <EngineAccess access>
+	static _FORCE_INLINE_ bool read(Frame *f, uint32_t dst, uint32_t base, uint32_t name, int32_t &status) {
+		if constexpr (!std::is_void_v<C> && !std::is_void_v<R> && count == 0) {
+			C *object = engine_receiver<C>(f, base);
+			if (likely(object && reachable<access>(object, name))) {
+				status = invoke(f, dst, object, nullptr, std::index_sequence<>{});
+				return true;
+			}
+		}
+		return false;
+	}
+
+	template <EngineAccess access>
+	static _FORCE_INLINE_ bool write(Frame *f, uint32_t base, uint32_t src, uint32_t name, int32_t &status) {
+		if constexpr (!std::is_void_v<C> && count == 1) {
+			C *object = engine_receiver<C>(f, base);
+			if (likely(object && reachable<access>(object, name))) {
+				const Variant *value = &slot(f, src);
+				if (likely(exact(&value, std::index_sequence_for<Parameters...>{}))) {
+					status = invoke(f, 7u << 28, object, &value, std::index_sequence_for<Parameters...>{});
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+};
+
+template <auto Method, class Signature = decltype(Method)>
+struct EngineCall : NoEngineCall {};
+template <auto Method, class C, class R, class... Parameters>
+struct EngineCall<Method, R (C::*)(Parameters...)> : EngineMethod<Method, C, R, Parameters...> {};
+template <auto Method, class C, class R, class... Parameters>
+struct EngineCall<Method, R (C::*)(Parameters...) const> : EngineMethod<Method, C, R, Parameters...> {};
+template <auto Method, class R, class... Parameters>
+struct EngineCall<Method, R (*)(Parameters...)> : EngineMethod<Method, void, R, Parameters...> {};
 
 void trace(GDScriptFunction *fn, uint64_t count = 1);
 void save_profile();
@@ -258,6 +588,29 @@ struct FieldAdapter<Symbol, Fields, Wide> {
 			return invoke_frame<Wide>(data, pc);
 		}
 		return run(frame, std::index_sequence_for<Args...>{});
+	}
+
+	// Calls from the engine, such as _process and signals, need no frame if
+	// the function only touches numbers of its own instance.
+	static bool call(GDScriptFunction *fn, GDScriptInstance *self, const Variant **args, int, Callable::CallError &, GDScriptFunction::CallState *, Variant &out) {
+		void *fields[std::size(Fields)];
+		return self && borrow_members(self, Fields, std::size(Fields), fields) &&
+				enter(fn, fields, args, out, std::index_sequence_for<Args...>{});
+	}
+
+	template <size_t... I>
+	static bool enter(GDScriptFunction *fn, void **fields, [[maybe_unused]] const Variant **args, Variant &out, std::index_sequence<I...>) {
+		if (!(fits<Args>(*args[I]) && ...)) {
+			return false;
+		}
+		if constexpr (std::is_void_v<R>) {
+			Symbol(fields, argument<Args>(*args[I])...);
+			out = Variant();
+		} else {
+			out = boxed(Symbol(fields, argument<Args>(*args[I])...));
+		}
+		trace(fn);
+		return true;
 	}
 };
 

@@ -1665,6 +1665,143 @@ fn direct_calls_match_boolean_and_aggregate_abi() {
 }
 
 #[test]
+fn engine_calls_check_everything_before_the_only_call() {
+    use function::{FLOAT, VECTOR3};
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("engine"), "engine".into()).unwrap();
+    f.inline = true;
+    let node = 0x50000003;
+    let step = Address { ty: FLOAT, ..TMP };
+    // node.rotate_y(speed * delta)
+    f.emit(
+        "math_binary",
+        &[0x60000000, 8, 0x50000004, 0x50000005, FLOAT, FLOAT, FLOAT],
+        None,
+    )
+    .unwrap();
+    let nil = Address {
+        kind: 7,
+        index: 0,
+        ty: 0,
+    };
+    f.engine(nil, "rotate_y", node, [1, 2, 3], &[step], false)
+        .unwrap();
+    // var position = node.get_position()
+    let position = Address {
+        ty: VECTOR3,
+        index: 1,
+        ..TMP
+    };
+    f.engine(position, "get_position", node, [1, 4, 1], &[], false)
+        .unwrap();
+    f.finish().unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    assert!(
+        ir.contains("declare i32 @rotate_y(ptr, i32, ptr, double)")
+            && ir.contains("declare i32 @get_position(ptr, i32, ptr)"),
+        "{ir}"
+    );
+    assert_eq!(ir.matches("call i32 @rotate_y(").count(), 1, "{ir}");
+    assert_eq!(ir.matches("call i32 @get_position(").count(), 1, "{ir}");
+    assert_eq!(ir.matches("call i32 @godot_llvm_rt_bound(").count(), 2);
+    // The argument stays in a register. Its slot is written only on a miss.
+    let (_, call) = ir.split_once("fmul double").unwrap();
+    let (before, _) = call.split_once("call i32 @rotate_y(").unwrap();
+    assert!(!before.contains("store double"), "{ir}");
+    // After the call only an impossible error exit remains, never a replay.
+    let (_, after) = ir.split_once("call i32 @get_position(").unwrap();
+    let (_, done) = after.split_once("engine.done").unwrap();
+    let (_, done) = done.split_once("engine.done").unwrap();
+    let branch = done.lines().find(|l| l.contains("br i1")).unwrap();
+    assert!(branch.contains("label %error"), "{branch}\n{ir}");
+}
+
+#[test]
+fn engine_properties_fall_back_to_the_named_access() {
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("engine"), "engine".into()).unwrap();
+    let node = 0x50000003;
+    let turn = Address {
+        ty: function::FLOAT,
+        ..TMP
+    };
+    let nil = Address {
+        kind: 7,
+        index: 0,
+        ty: 0,
+    };
+    for inline in [true, false] {
+        f.inline = inline;
+        let kind = |k: u32| [42, 0, 0xffff_fff0 + k];
+        f.engine(turn, "read", node, kind(0), &[], false).unwrap();
+        f.engine(nil, "write", node, kind(1), &[turn], false)
+            .unwrap();
+        f.engine(turn, "member_read", 0, kind(2), &[], false)
+            .unwrap();
+        f.engine(nil, "member_write", 0, kind(3), &[turn], false)
+            .unwrap();
+    }
+    f.finish().unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    for helper in ["get_named", "set_named", "get_member", "set_member"] {
+        let call = format!("call i32 @godot_llvm_rt_{helper}(");
+        assert_eq!(ir.matches(&call).count(), 2, "{helper}\n{ir}");
+    }
+    for wrapper in ["read", "write", "member_read", "member_write"] {
+        let call = format!("call i32 @{wrapper}(");
+        assert_eq!(ir.matches(&call).count(), 1, "{wrapper}\n{ir}");
+    }
+    assert!(!ir.contains("godot_llvm_rt_bound"), "{ir}");
+}
+
+#[test]
+fn engine_slot_wrappers_replace_the_runtime_helper() {
+    let ctx = Context::create();
+    let mut f = native::Native::new(&ctx, ctx.create_module("engine"), "engine".into()).unwrap();
+    let node = 0x50000003;
+    let nil = Address {
+        kind: 7,
+        index: 0,
+        ty: 0,
+    };
+    let text = Address { index: 1, ..TMP };
+    let x = (ARG.kind << 28) | ARG.index;
+    for inline in [true, false] {
+        f.inline = inline;
+        // A numeric expression is still pending when the wrapper is called.
+        f.emit("math_binary", &[x, 6, x, x, INT, INT, INT], None)
+            .unwrap();
+        let property = |k: u32| [42, 0, 0xffff_fff0 + k];
+        f.engine(text, "bound", node, [1, 2, 1], &[ARG], true)
+            .unwrap();
+        f.engine(text, "read", node, property(0), &[], true)
+            .unwrap();
+        f.engine(nil, "write", node, property(1), &[text], true)
+            .unwrap();
+        f.engine(text, "statics", 0, [1, 2, 0xffff_fff5], &[], true)
+            .unwrap();
+    }
+    f.finish().unwrap();
+    f.module.verify().unwrap();
+    let ir = f.module.print_to_string().to_string();
+    for wrapper in [
+        "bound(ptr, i32, i32, i32, i32, i32, ptr, i32)",
+        "statics(ptr, i32, i32, i32, i32, ptr, i32)",
+        "read(ptr, i32, i32, i32)",
+        "write(ptr, i32, i32, i32)",
+    ] {
+        assert!(ir.contains(&format!("declare i32 @{wrapper}")), "{ir}");
+        let call = format!("call i32 @{}(", wrapper.split('(').next().unwrap());
+        assert_eq!(ir.matches(&call).count(), 2, "{ir}");
+    }
+    for helper in ["bound", "native_static", "get_named", "set_named"] {
+        assert!(!ir.contains(&format!("godot_llvm_rt_{helper}")), "{ir}");
+    }
+}
+
+#[test]
 fn direct_boolean_result_folds_into_a_branch() {
     let session = session(c"x86_64-unknown-linux-gnu", 1);
     let e = session.0;

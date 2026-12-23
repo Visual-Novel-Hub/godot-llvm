@@ -54,12 +54,12 @@ static bool refresh_members(Frame *f, uint64_t epoch) {
 	return true;
 }
 
-static Variant &invalid_slot(Frame *f) {
+Variant &invalid_slot(Frame *f) {
 	f->error = "Invalid native frame address.";
 	return f->result;
 }
 
-static _NO_INLINE_ Variant &indirect_slot(Frame *f, Id mode, int i) {
+_NO_INLINE_ Variant &indirect_slot(Frame *f, Id mode, int i) {
 	switch (mode) {
 		case 1: return f->stack[GDScriptFunction::ADDR_STACK_CLASS];
 		case 2: {
@@ -71,25 +71,6 @@ static _NO_INLINE_ Variant &indirect_slot(Frame *f, Id mode, int i) {
 		case 7: return f->stack[GDScriptFunction::ADDR_STACK_NIL];
 	}
 	return invalid_slot(f);
-}
-
-// The high nibble is GDScriptCodeGenerator::AddressMode. Temporary offsets
-// become final only when the bytecode generator has seen every block.
-static _FORCE_INLINE_ Variant &slot(Frame *f, Id address) {
-	const int i = address & 0x0fffffff;
-	const Id mode = address >> 28;
-	if (mode >= 4 && mode <= 6) {
-		const int pos = i + (mode == 6 ? f->function->aot_temp_base() : 0);
-		return likely(pos < f->function->get_max_stack_size()) ? f->stack[pos] : invalid_slot(f);
-	}
-	if (mode == 3) {
-		Variant *value = f->function->aot_constant(i);
-		return likely(value) ? *value : invalid_slot(f);
-	}
-	if (!mode) {
-		return f->stack[GDScriptFunction::ADDR_STACK_SELF];
-	}
-	return indirect_slot(f, mode, i);
 }
 
 // Only instrumented objects call these counters. Protect training runs
@@ -1327,6 +1308,14 @@ static bool plain_property(Object *obj, Id name, bool write) {
 	return GodotLLVMMetadata::declines(static_cast<GDScript *>(instance->get_script()), names[name], write);
 }
 
+bool engine_property(Object *obj, Id name, bool write) {
+	return !EngineExtension::has(obj) && plain_property(obj, name, write);
+}
+
+const Vector<Variant> &engine_defaults(Id cls, Id method) {
+	return ClassDB::get_method(names[cls], names[method])->get_default_arguments();
+}
+
 extern "C" int32_t godot_llvm_rt_get_named(Frame *f, Id dst, Id base, Id name) {
 	const Variant &v = slot(f, base);
 	if (!base && f->instance) {
@@ -1456,6 +1445,17 @@ static Variant *static_slot(Frame *f, Id base, Id index) {
 			? *VariantInternal::get_object(&v) : v.get_validated_object();
 	GDScript *script = Object::cast_to<GDScript>(obj);
 	return script ? script->aot_static_slot(index) : nullptr;
+}
+bool borrow_members(GDScriptInstance *self, const Field *fields, size_t n, void **out) {
+	for (size_t i = 0; i < n; ++i) {
+		const Field &field = fields[i];
+		Variant *value = field.base >> 28 == 2 ? self->aot_member_slot(field.index) : nullptr;
+		if (!value || uint32_t(value->get_type()) != field.type || (field.type > Variant::FLOAT && sizeof(real_t) != 4)) {
+			return false;
+		}
+		out[i] = math_payload(*value, field.type);
+	}
+	return true;
 }
 extern "C" void *godot_llvm_rt_borrow(Frame *f, const GodotLLVM::Field *field) {
 	switch (field->base >> 28) {

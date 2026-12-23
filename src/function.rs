@@ -1151,7 +1151,7 @@ impl<'c> Function<'c> {
     }
 }
 
-fn entry_slot<'c>(
+pub(crate) fn entry_slot<'c>(
     alloc: &Builder<'c>,
     entry: BasicBlock<'c>,
     ty: BasicTypeEnum<'c>,

@@ -933,7 +933,104 @@ class Generator final : public GDScriptCodeGenerator {
 		} else if (cls == SNAME("CharacterBody3D") && name == SNAME("move_and_slide") && !n) {
 			call = Call::MOVE_AND_SLIDE;
 		}
+		if (validated && engine_call(dst, base, bind, args, "METHOD", StringName(), uint32_t(call))) {
+			return;
+		}
+		// The runtime converts and caches the paths that arrive as strings.
+		const bool path = cls == SNAME("Node") && n == 1 && tag(args[0].type) != Variant::NODE_PATH &&
+				(name == SNAME("get_node") || name == SNAME("has_node") || name == SNAME("get_node_or_null"));
+		// The slot already holds the ID.
+		const bool known = cls == SNAME("Object") && name == SNAME("get_instance_id");
+		if (!path && !known && engine_slots(dst, base, bind, "bound", intern(cls), intern(name), uint32_t(call), args)) {
+			return;
+		}
 		emit("bound", { id(dst), id(base), intern(cls), intern(name), uint32_t(call) }, &args);
+	}
+
+	void frame_static(const Address &dst, const StringName &cls, const StringName &name, const Vector<Address> &args, bool validated) {
+		const MethodBind *bind = unit.names.engine_static(cls, name);
+		if (bind && engine_slots(dst, Address(), bind, "native_static", intern(cls), intern(name), uint32_t(STATIC) + validated, args)) {
+			return;
+		}
+		emit("native_static", { id(dst), intern(cls), intern(name), validated }, &args);
+	}
+
+	enum { PROPERTY_GET = 0xfffffff0, PROPERTY_SET, MEMBER_GET, MEMBER_SET, STATIC };
+
+	// Strings, objects, conversions and defaults. The wrapper has the
+	// signature of the runtime helper and repeats the call through it.
+	bool engine_slots(const Address &dst, const Address &base, const MethodBind *bind, const char *helper, uint32_t name, uint32_t method, uint32_t kind, const Vector<Address> &args) {
+		const String symbol = pattern_only ? String() : unit.names.engine_helper(bind, helper);
+		if (symbol.is_empty()) {
+			return false;
+		}
+		LocalVector<AotAddress> inputs;
+		for (const Address &arg : args) {
+			inputs.push_back({ uint32_t(arg.mode), arg.address, 0 });
+		}
+		godot_llvm_engine(out, { uint32_t(dst.mode), dst.address, 0 }, symbol.utf8().get_data(), id(base), name, method, kind, inputs.ptr(), inputs.size(), true);
+		return true;
+	}
+
+	// A call whose arguments and result all fit in registers. Everything else
+	// keeps its Variants and goes through engine_slots().
+	bool engine_call(const Address &dst, const Address &base, const MethodBind *bind, const Vector<Address> &args, const char *access, const StringName &property, uint32_t kind) {
+		if (pattern_only || !unit.names.engine_calls || bind->is_vararg() || bind->is_static() || bind->get_argument_count() != args.size()) {
+			return false;
+		}
+		const uint32_t result = bind->has_return() ? uint32_t(bind->get_argument_type(-1)) : 0;
+		const auto supported = [](uint32_t type) {
+			return type == Variant::BOOL || type == Variant::INT || type == Variant::FLOAT || (sizeof(real_t) == 4 && vector_type(type));
+		};
+		if (bind->has_return() ? dst.mode != Address::TEMPORARY || tag(dst.type) != result || !supported(result) : dst.mode != Address::NIL) {
+			return false;
+		}
+		String parameters = "void *f, uint32_t base, void *out", values = "f, base, out";
+		LocalVector<AotAddress> inputs;
+		for (int i = 0; i < args.size(); ++i) {
+			const uint32_t type = tag(args[i].type);
+			if (!supported(type) || type != uint32_t(bind->get_argument_type(i))) {
+				return false;
+			}
+			inputs.push_back({ uint32_t(args[i].mode), args[i].address, type });
+			parameters += vformat(vector_type(type) ? ", const %s *a%d" : ", %s a%d", abi_type(type), i);
+			values += ", a" + itos(i);
+		}
+		const StringName &cls = bind->get_instance_class();
+		const StringName &name = bind->get_name();
+		const uint32_t field = property ? intern(property) : 0;
+		const String symbol = unit.names.engine_wrapper(cls, name, access, field, parameters, values);
+		if (symbol.is_empty()) {
+			return false;
+		}
+		const bool method_call = !property;
+		godot_llvm_engine(out, { uint32_t(dst.mode), dst.address, result }, symbol.utf8().get_data(), id(base),
+				method_call ? intern(cls) : field, method_call ? intern(name) : 0, kind, inputs.ptr(), inputs.size(), false);
+		return true;
+	}
+
+	// An indexed accessor needs the lookup at run time. So does a property
+	// that a class below cls replaces, or whose accessor it replaces.
+	bool engine_property(const Address &value, const Address &base, const StringName &cls, const StringName &property, bool write, bool member) {
+		const MethodBind *bind = unit.names.engine_calls && cls ? unit.names.engine_accessor(cls, property, write) : nullptr;
+		if (!bind) {
+			return false;
+		}
+		const uint32_t kind = uint32_t(member ? MEMBER_GET : PROPERTY_GET) + write;
+		const char *access = member ? "MEMBER" : write ? "WRITE" : "READ";
+		if (write ? engine_call(Address(), base, bind, { value }, access, property, kind) :
+						engine_call(value, base, bind, {}, access, property, kind)) {
+			return true;
+		}
+		const char *helper = member ? (write ? "set_member" : "get_member") : write ? "set_named" : "get_named";
+		return write ? engine_slots(Address(), base, bind, helper, intern(property), 0, kind, { value }) :
+				engine_slots(value, base, bind, helper, intern(property), 0, kind, {});
+	}
+
+	void frame_member(bool write, const Address &value, const StringName &name) {
+		if (!engine_property(value, Address(Address::SELF), owner->get_instance_base_type(), name, write, true)) {
+			emit(write ? "set_member" : "get_member", { id(value), intern(name) });
+		}
 	}
 
 	// Pass names, never editor member offsets. The template checks the actual
@@ -970,7 +1067,7 @@ class Generator final : public GDScriptCodeGenerator {
 	}
 
 	void frame_set(const Address &base, const Address &src, const StringName &name) {
-		if (field(true, base, src, name)) {
+		if (field(true, base, src, name) || engine_property(src, base, base.type.native_type, name, true, false)) {
 			return;
 		}
 		const auto type = Variant::Type(tag(base.type));
@@ -985,7 +1082,7 @@ class Generator final : public GDScriptCodeGenerator {
 			return;
 		}
 		flush_autoload();
-		if (field(false, base, dst, name)) {
+		if (field(false, base, dst, name) || engine_property(dst, base, base.type.native_type, name, false, false)) {
 			return;
 		}
 		const auto type = Variant::Type(tag(base.type));

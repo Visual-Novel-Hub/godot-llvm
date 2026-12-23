@@ -96,6 +96,10 @@ int32_t godot_llvm_tail_call(AotExport *, uint32_t step, const AotAddress *args,
 // script = UINT32_MAX for fixed dispatch, 0 for guarded self, otherwise
 // a one-based script name. base = UINT32_MAX preserves super on fallback.
 int32_t godot_llvm_direct(AotExport *, AotAddress dst, const char *symbol, uint32_t base, uint32_t method, uint32_t script, const AotAddress *args, uint32_t count);
+// Calls a generated wrapper around one engine method. The kind selects the
+// runtime helper for a rejected receiver, and the names are its operands.
+// With slots, the wrapper has the signature of that helper.
+int32_t godot_llvm_engine(AotExport *, AotAddress dst, const char *symbol, uint32_t base, uint32_t cls, uint32_t method, uint32_t kind, const AotAddress *args, uint32_t count, bool slots);
 int32_t godot_llvm_finish_script(AotExport *, const char *path);
 const char *godot_llvm_message(const AotExport *);
 const char *godot_llvm_symbols(const AotExport *);

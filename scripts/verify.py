@@ -3,6 +3,7 @@
 import csv
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -538,6 +539,71 @@ def check_strict():
         require(pack_scripts(disabled), "standard Godot export lost its scripts")
 
 
+def every_engine_method():
+    """Name every method of the table, so one that cannot compile or link fails here and not in a game."""
+    source, symbols = [], []
+    for line in (ROOT / "modules/godot_llvm/editor/engine_methods.gen.inc").read_text(encoding="utf-8").splitlines():
+        cls, qualified, guard, headers, *names = re.findall(r'"([^"]*)"', line)
+        source += [f"#if {guard}", *(f'#include "{header}"' for header in headers.split()), "#endif"]
+        for item in "".join(names).split():
+            script, _, cpp = item.partition("=")
+            symbol = f"every_{cls}_{script}"
+            symbols.append(f"{{ {symbol}_ref::named, &{symbol}_ref::bound, &{symbol}_ref::native_static, &{symbol}_ref::get_named, &{symbol}_ref::set_named }},")
+            source += [f"#if {guard}",
+                       f"template <class C> static auto {symbol}_find(int) -> GodotLLVM::EngineCall<&C::{cpp or script}>;",
+                       f"template <class C> static GodotLLVM::NoEngineCall {symbol}_find(...);",
+                       f"using {symbol}_ref = decltype({symbol}_find<{qualified}>(0));",
+                       f"#else\nusing {symbol}_ref = GodotLLVM::NoEngineCall;\n#endif"]
+    return "\n".join([*source, "using None = GodotLLVM::NoEngineCall;",
+                      "struct Every { bool named; decltype(&None::bound) bound; decltype(&None::native_static) statics; decltype(&None::get_named) get; decltype(&None::set_named) set; };",
+                      "extern constexpr Every every_method[] = {", *symbols, "};",
+                      # Private and overloaded methods keep their MethodBind.
+                      "static constexpr int named() { int n = 0; for (const Every &m : every_method) { n += m.named; } return n; }",
+                      "static_assert(named() * 100 >= int(std::size(every_method)) * 97);", ""])
+
+
+def check_engine_calls():
+    """The wrappers must be invisible next to the MethodBind path and the VM."""
+    with tempfile.TemporaryDirectory(dir=DEST) as temp:
+        project = Path(temp) / "project"
+        shutil.copytree(ROOT / "tests/engine_calls", project, ignore=shutil.ignore_patterns(".godot"))
+        editor = [binary("editor"), "--headless", "--path", project]
+        execute("import-engine", [*editor, "--import"])
+        execute("engine-invalid", [*editor, "--export-pack", PRESET, Path(temp) / "invalid.pck"], GODOT_LLVM_ENGINE_CALLS="yes",
+                expected_failure="GODOT_LLVM_ENGINE_CALLS must be on or off")
+        folder = project / ".godot/godot-llvm" / SYSTEM / ARCH / "release"
+        registry = folder / "bindings.gen.cpp"
+        for mode in ("off", "on"):
+            game = DEST / f"engine-{mode}"
+            execute("export-" + game.name, [*editor, "--export-pack", PRESET, game.with_suffix(".pck")], GODOT_LLVM_ENGINE_CALLS=mode)
+            require(("godot_llvm_engine_" in registry.read_text()) == (mode == "on"), registry)
+            if mode == "on":
+                with registry.open("a") as stream:
+                    stream.write(every_engine_method())
+            build(*FLAGS, "target=template_release", f"godot_llvm_generated={folder}")
+            shutil.copy2(binary("template_release"), game)
+
+        def run(case, mode, vm=False):
+            name = f"engine-{mode}-{case or 'pass'}" + ("-vm" if vm else "")
+            log = DEST / f"{name}.log"
+            with log.open("w") as stream:
+                result = subprocess.run([DEST / f"engine-{mode}", "--headless", "--quit-after", "10", "--", case], stdout=stream,
+                                        stderr=subprocess.STDOUT, timeout=60,
+                                        env={**os.environ, "HOME": str(DEST / "home"), "GODOT_LLVM_DISABLE": str(int(vm))})
+            require(result.returncode == 0, log)
+            return [line for line in log.read_text().splitlines() if line.startswith("EDGE") or "ERROR:" in line]
+
+        expected = run("", "off")
+        require(expected[-1].startswith("EDGE owner") and not any("ERROR:" in line for line in expected), expected)
+        for other in (run("", "on"), run("", "on", vm=True)):
+            require(other == expected, "\n".join(["engine calls differ", *expected, "", *other]))
+        for case in ("null", "late", "field", "write", "read", "slots", "text", "name", "missing"):
+            old, new = run(case, "off"), run(case, "on")
+            require(old == new and any("SCRIPT ERROR:" in line for line in new) and "EDGE unreachable" not in new,
+                    "\n".join([case, *old, "", *new]))
+        print("Engine calls match MethodBind and the VM")
+
+
 def check_ios(profile):
     export(f"ios-{profile}", "iOS", profile == "debug")
     root = PROJECT / ".godot/godot-llvm/ios/arm64"
@@ -613,6 +679,7 @@ def main():
     check_cpu_features()
     check_mismatch()
     check_strict()
+    check_engine_calls()
     export("cross", "Android")
     for abi, machine in [("arm64", 183), ("x86_64", 62)]:
         folder = PROJECT / ".godot/godot-llvm/android" / abi / "release"

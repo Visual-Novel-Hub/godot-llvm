@@ -173,6 +173,7 @@ Restart the editor after changing its environment. Re-export and relink after ch
 | `GODOT_LLVM_LTO` | `off` | `thin` imports definitions from directly referenced scripts and keeps separate objects. `full` merges the project into one object. `on` means `full`. The aliases `0` and `1` still mean `off` and `full`. Both enabled modes permit inlining within a shader stage from O1. |
 | `GODOT_LLVM_FAST_MATH` | `balanced` | Choose `strict`, `balanced` or `fast` for release scripts and MLIR shaders. Check [rounding and precision](math.md#math-modes) before using `fast`. |
 | `GODOT_LLVM_FEATURES` | Preset | Set [CPU features](#cpu-features) or `native` for the export, template build and final packaging. |
+| `GODOT_LLVM_ENGINE_CALLS` | `off` | Experimental. `on` lets release scripts call [engine methods and properties](runtime.md#calls) through C++ wrappers. Only a linked template can use them. Use the same value for every export with one template. |
 
 Debug script exports stay at O0 with LTO and optional fast-math flags disabled. Shader settings still apply.
 The `strict` math mode and the [strict export setting](#strict-mode) control different behavior.

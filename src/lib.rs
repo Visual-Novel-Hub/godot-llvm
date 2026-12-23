@@ -470,6 +470,32 @@ extern "C" fn godot_llvm_direct(
     })
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn godot_llvm_engine(
+    ptr: *mut Export,
+    dst: Address,
+    symbol: *const c_char,
+    base: u32,
+    class: u32,
+    method: u32,
+    kind: u32,
+    args: *const Address,
+    n: u32,
+    slots: bool,
+) -> i32 {
+    invoke(ptr, |e| {
+        e.frame(|fr| {
+            let name = input(symbol)?;
+            let args = unsafe { call_args(args, n)? };
+            if fr.native.is_some() {
+                let bound = [class, method, kind];
+                fr.record(Event::Engine(dst, name, base, bound, args.to_vec(), slots))?;
+            }
+            Ok(())
+        })
+    })
+}
+
 fn c_string(v: impl AsRef<str>) -> CString {
     CString::new(v.as_ref().replace('\0', "?")).unwrap()
 }

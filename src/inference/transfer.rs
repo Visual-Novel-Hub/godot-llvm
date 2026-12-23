@@ -241,6 +241,10 @@ impl State {
                     .copied()
                     .for_each(record),
                 Event::Math(_, _, _, _, args) => args.iter().copied().map(id).for_each(record),
+                Event::Engine(_, _, base, _, args, _) => {
+                    let args = args.iter().copied().map(id);
+                    std::iter::once(*base).chain(args).for_each(record);
+                }
                 _ => {}
             }
         }
@@ -287,6 +291,15 @@ impl State {
             Event::Direct(dst, ..) => {
                 effect = true;
                 (id(*dst), Fact::predicted(dst.ty))
+            }
+            Event::Engine(dst, ..) => {
+                effect = true;
+                let fact = if dst.ty == 0 {
+                    Fact::default()
+                } else {
+                    Fact::predicted(dst.ty)
+                };
+                (id(*dst), fact)
             }
             Event::Control(name, dst) if name == "logic_end" => (*dst, Fact::exact(BOOL)),
             Event::Control(..) | Event::Switch(..) => return,
