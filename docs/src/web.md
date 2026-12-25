@@ -85,7 +85,7 @@ The [installed templates](#use-the-installed-templates) run GDScript on the VM, 
 It is off by default and does not affect scripts on the VM. Godot's `wasm_simd` option controls the engine code and is on by default.
 
 > Use an editor built with LLVM 23.1.8 or later. With `+simd128`, LLVM 23.1.7 can put the parts of a wide comparison mask
-> [in the wrong order](https://github.com/llvm/llvm-project/pull/226824). The 0.15.0 release editors contain LLVM 23.1.7.
+> [in the wrong order](https://github.com/llvm/llvm-project/pull/226824). The 0.15 release editors contain LLVM 23.1.7.
 
 Set the variable for the whole script. It applies to the export and the template.
 

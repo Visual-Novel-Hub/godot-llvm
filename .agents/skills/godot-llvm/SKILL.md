@@ -26,7 +26,7 @@ Keep signing credentials out of logs and version control.
 
 Follow [release installation](../../../docs/src/install.md). Check the requested tag or the latest stable
 [GitHub release](https://github.com/Visual-Novel-Hub/godot-llvm/releases) for a matching asset.
-For example, `v0.15.0-480` pairs godot-llvm 0.15.0 with Godot 4.8.0.
+For example, `v0.15.1-480` pairs godot-llvm 0.15.1 with Godot 4.8.0.
 Extract into a separate directory and preserve any existing Godot installation.
 
 - Apple Silicon on macOS 26+ uses `godot-llvm-macos-arm64.zip`. Keep the app bundle intact. Set `editor` to its `Contents/MacOS/Godot`.
@@ -251,7 +251,7 @@ python3 scripts/export_web.py "$editor" "$project" "$out/web" --preset Web --run
 
 The script imports the game, exports objects, links the template and exports the game.
 Skip the manual link steps for this path.
-Leave `+simd128` off unless the user asks for it. It needs an editor built with LLVM 23.1.8 or later, and the 0.15.0 release editors contain 23.1.7. Follow the [SIMD steps](../../../docs/src/web.md#enable-webassembly-simd-for-scripts).
+Leave `+simd128` off unless the user asks for it. It needs an editor built with LLVM 23.1.8 or later, and the 0.15 release editors contain 23.1.7. Follow the [SIMD steps](../../../docs/src/web.md#enable-webassembly-simd-for-scripts).
 For precompiled WGSL, use release 0.15.0 or later or build the desktop editor with `webgpu=yes`.
 Keep `wgsl_convert_cli` beside the editor. Omit `--runtime` for the final export in a graphics session.
 
