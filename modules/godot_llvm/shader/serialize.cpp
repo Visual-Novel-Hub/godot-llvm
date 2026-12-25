@@ -526,6 +526,11 @@ struct Lowering {
 		if (q.nopersp) {
 			var->setAttr("no_perspective", b.getUnitAttr());
 		}
+		// The depth and color passes compare positions from separate shaders.
+		// WGSL has this attribute for the position only.
+		if (perVertex ? (*t.getStruct())[0].type->getQualifier().invariant : q.invariant && !stage.webgpu) {
+			var->setAttr("invariant", b.getUnitAttr());
+		}
 		if (q.isCoherent() || q.isVolatile()) {
 			var->setAttr("coherent", b.getUnitAttr());
 		}
@@ -1780,7 +1785,7 @@ Value Lowering::eval(Value v) {
 		// right-hand sides remain inside their short-circuit branch.
 		if (logical) {
 			auto *rhs = typed(region(op, 0));
-			if (rhs && rhs->getAsSymbolNode() && rhs->getQualifier().storage == EvqTemporary) {
+			if (!stage.moltenvk && rhs && rhs->getAsSymbolNode() && rhs->getQualifier().storage == EvqTemporary) {
 				auto r = read(region(op, 0));
 				if (!r) {
 					return {};

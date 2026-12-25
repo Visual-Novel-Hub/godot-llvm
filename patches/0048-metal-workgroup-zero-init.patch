@@ -1,12 +1,29 @@
+--- a/thirdparty/README.md
++++ b/thirdparty/README.md
+@@ -1102,12 +1102,12 @@
+ ## spirv-cross
+ 
+ - Upstream: https://github.com/KhronosGroup/SPIRV-Cross
+-- Version: vulkan-sdk-1.4.335.0 (fb0c1a307cca4b4a9d891837bf4c44d17fe2d324, 2025)
++- Version: vulkan-sdk-1.4.370.0 (9386697ee5848b5244ebd39009568822a9d915bb, 2026)
+ - License: Apache 2.0
+ 
+ Files extracted from upstream source:
+ 
+-- All `.cpp`, `.hpp` and `.h` files, minus `main.cpp`, `spirv.h*`, `spirv_cross_c.*`, `spirv_hlsl.*`, `spirv_cpp.*`
++- All `.cpp`, `.hpp` and `.h` files, minus `main.cpp`, `spirv.h`, `spirv_cross_c.*`, `spirv_hlsl.*`, `spirv_cpp.*`
+ - `include/` folder
+ - `LICENSE` and `LICENSES/` folder, minus `CC-BY-4.0.txt`
+ 
 --- a/thirdparty/spirv-cross/spirv_msl.cpp
 +++ b/thirdparty/spirv-cross/spirv_msl.cpp
-@@ -275,7 +275,9 @@
+@@ -276,7 +276,9 @@
  	bool need_local_invocation_index =
  		(msl_options.emulate_subgroups && active_input_builtins.get(BuiltInSubgroupId)) || is_mesh_shader() ||
- 		needs_workgroup_zero_init || needs_local_invocation_index;
--	bool need_workgroup_size = msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups);
+ 		get_execution_model() == ExecutionModelTaskEXT || needs_workgroup_zero_init || needs_local_invocation_index;
+-	bool need_workgroup_size = is_mesh_shader() || (msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups));
 +	// emit_workgroup_initialization() divides large arrays between threads.
-+	bool need_workgroup_size = needs_workgroup_zero_init ||
++	bool need_workgroup_size = is_mesh_shader() || needs_workgroup_zero_init ||
 +	                           (msl_options.emulate_subgroups && active_input_builtins.get(BuiltInNumSubgroups));
  	bool force_frag_depth_passthrough =
  	    get_execution_model() == ExecutionModelFragment && !uses_explicit_early_fragment_test() && need_subpass_input &&

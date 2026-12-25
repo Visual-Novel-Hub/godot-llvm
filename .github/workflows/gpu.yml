@@ -47,7 +47,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .scons_cache
-          key: metal-${{ steps.tools.outputs.toolchain }}-${{ hashFiles('vendor/godot-*.tar.gz', 'vendor/tint-*.tar.gz', 'patches/*.patch', '.github/workflows/gpu.yml') }}
+          key: metal-${{ steps.tools.outputs.toolchain }}-${{ hashFiles('vendor/godot-*.tar.gz', 'vendor/tint-*.tar.gz', 'vendor/spirv-cross-*.tar.gz', 'patches/*.patch', '.github/workflows/gpu.yml') }}
           restore-keys: metal-${{ steps.tools.outputs.toolchain }}-
       - name: Build the Metal editor with MLIR shaders and Tint
         run: |

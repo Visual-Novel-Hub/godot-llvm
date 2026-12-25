@@ -15,7 +15,7 @@ from build import ENGINE, OUT, ROOT
 
 GLSLANG = 8
 MLIR = 22
-LOWERING = {"ssa_values", "ssa_merge", "scf_values", "ssa_medium", "ssa_choice", "large_input", "scalar_block", "specialized",
+LOWERING = {"ssa_values", "ssa_merge", "scf_values", "select_values", "select_fused", "select_inputs", "ssa_medium", "ssa_choice", "large_input", "scalar_block", "specialized",
             "indexed_shadow", "atomic_ms", "scoped_atomic", "wide_int"}
 FILTERS = {
     "taps_valid", "taps_direct", "taps_nested",
@@ -43,6 +43,15 @@ def check_lowering(label, module, code, optimize, inline):
     slots = [args for op, args in code if op == 59 and args[2] == 7]
     if label == "ssa_choice":
         return not optimize or (169 in ops and 245 not in ops and 250 not in ops)
+    if label == "select_values":
+        # Only the guarded division and the wide product keep a branch.
+        # Conjunctions become OpLogicalAnd instead of a select.
+        branches = ops.count(250)
+        return branches == 2 and ops.count(245) == 2 and 169 in ops and 167 in ops if optimize else branches > 2
+    if label in ("select_fused", "select_inputs"):
+        # A product inside a sum is free unless it is precise. Fields of an
+        # input block can be read on either path, but array elements cannot.
+        return ops.count(250) == (1 if optimize else 2)
     if label == "large_input":
         return not (optimize and inline) or (not slots and ops.count(61) == 1 and 80 not in ops)
     if label == "ssa_values":
@@ -120,8 +129,10 @@ def check_trace(text, dump, log):
         if 'name = "scf_values"' in ir:
             local = (dump / f"{index}.scf.mlir").read_text()
             ssa = (dump / f"{index}.ssa.mlir").read_text()
-            if ("memref<2xi32>" not in local or "memref.alloca" not in local or "memref." in ssa
-                    or not all(op in ssa for op in ("scf.while", "scf.if", "scf.yield", "spirv.VectorInsertDynamic"))):
+            # O2 evaluates both arms of the small branches in the loop.
+            if ("memref<2xi32>" not in local or "memref.alloca" not in local or "scf.if" not in local or "memref." in ssa
+                    or not all(op in ssa for op in ("scf.while", "scf.yield", "spirv.VectorInsertDynamic"))
+                    or ("scf.if" in ssa) == optimize or ("spirv.Select" in ssa) != optimize):
                 raise RuntimeError(f"Incorrect SROA or mem2reg in stage {index}")
             # Only the accumulator crosses iterations. The source counter is
             # overwritten by the SCF induction variable before every use.
@@ -196,7 +207,7 @@ def run(editor, driver, enabled, dump, strict=False, *, options=None):
     print(gpu[0])
     hashes = dict(re.findall(r"^(Triangle|Rendered pixels|Filter pixels) ([a-f0-9]{64})$", text, re.M))
     if (result.returncode or "ERROR:" in text or len(hashes) != 3
-            or not all(marker in text for marker in ("Compute values 4096", "SSA lanes 64", "SCF lanes 64"))):
+            or not all(marker in text for marker in ("Compute values 4096", "SSA lanes 64", "SCF lanes 64", "Select lanes 64"))):
         raise RuntimeError(f"Shader test failed, see {log}")
     stages = {}
     pattern = r"^(\w+) generator=(\d+) arithmetic=(\d+) switches=(\d+)$"

@@ -92,7 +92,7 @@
  
  	// Include the target policy even when the optional MLIR key is empty.
 -	hash_build.append("[spirv1.6-web1.3-tint5dab2ad][base_hash]");
-+	hash_build.append("[spirv1.6-web1.3-tint5dab2ad]");
++	hash_build.append("[spirv1.6-web1.3-tint5dab2ad-cross1.4.370.0]");
 +	// Cached Vulkan containers keep the SPIR-V of the selected target.
 +	hash_build.append("[" + RD::get_vulkan_shader_target().name + "][base_hash]");
  	hash_build.append(base_sha256);

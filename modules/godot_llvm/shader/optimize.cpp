@@ -152,6 +152,9 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 						(strcmp(pass, "--ssa-rewrite") == 0 || strcmp(pass, "--merge-blocks") == 0)) {
 					continue;
 				}
+				if (stage.moltenvk && strcmp(pass, "--if-conversion") == 0) {
+					continue;
+				}
 				args.push_back(pass);
 			}
 		}
@@ -189,13 +192,13 @@ bool godot_llvm_shader_cache_key(String &key) {
 	if (!config.error.is_empty()) {
 		return false;
 	}
-	key = vformat("[godot-llvm/mlir-21/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
+	key = vformat("[godot-llvm/mlir-23/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
 	// Training must visit each stage, but exported groups still need the
 	// identity of the compiler that produced their (unprofiled) bytecode.
 	return !config.training;
 }
 
-Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> &out, bool /*generate_debug_info*/, String *r_error, bool webgpu) {
+Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> &out, bool /*generate_debug_info*/, String *r_error, bool webgpu, bool moltenvk) {
 	const auto mode = shader_mode();
 	if (mode == Mode::Disabled) {
 		return ERR_SKIP;
@@ -213,6 +216,7 @@ Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> 
 	const char *target = environment(ir, webgpu);
 	shader_ir::Stage stage{ ir, target ? target : "unsupported", ir.getSpv().spv, {} };
 	stage.webgpu = webgpu;
+	stage.moltenvk = moltenvk;
 	static std::atomic_uint id{ 0 };
 	auto n = id++;
 	String dump;
@@ -232,9 +236,9 @@ Error godot_llvm_shader(const glslang::TIntermediate &ir, std::vector<uint32_t> 
 	const auto *trace = std::getenv("GODOT_LLVM_SHADER_TRACE");
 	if (trace && strcmp(trace, "1") == 0) {
 		const char *status = ok ? "direct" : (strict ? "rejected" : "fallback");
-		fprintf(stderr, "godot-llvm passes %u O%d lto=%d binds=%lld mlir fold=%u share=%u inline=%d math=%d small=%u promoted=%u scheduled=%u remat=%u fused=%u half=%u backend=%s\n",
+		fprintf(stderr, "godot-llvm passes %u O%d lto=%d binds=%lld mlir fold=%u share=%u inline=%d math=%d small=%u promoted=%u scheduled=%u remat=%u fused=%u half=%u select=%u moltenvk=%d backend=%s\n",
 				n, config.level, int(config.lto), (long long)plan.binds, stage.folded, stage.shared, int(plan.inline_functions), config.math,
-				stage.inlined, stage.promoted, stage.scheduled, stage.rematerialized, stage.fused, stage.narrowed, stage.backend);
+				stage.inlined, stage.promoted, stage.scheduled, stage.rematerialized, stage.fused, stage.narrowed, stage.selected, int(stage.moltenvk), stage.backend);
 		fprintf(stderr, "godot-llvm shader %u %s %s %s\n", n, kind, status, ok ? stage.environment : stage.error.c_str());
 	}
 	if (ok) {

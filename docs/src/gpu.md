@@ -114,7 +114,7 @@ builds the MLIR SPIR-V dialect and serializes the module directly. The WebGPU
 resource pass uses the SPIRV-Tools operand grammar to remap binding IDs while
 preserving literals such as GLSL instruction numbers.
 
-Imported `.glsl` resources carry separate PC, mobile and Web variants. Reimport
+Imported `.glsl` resources carry separate macOS, iOS, PC, mobile and Web variants. Reimport
 the project and rebuild its export templates when changing compiler versions.
 Check that native Vulkan devices support the [selected target](#select-the-vulkan-target).
 Using the Mobile renderer in a browser still selects the Web target.

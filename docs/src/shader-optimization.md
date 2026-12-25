@@ -52,6 +52,36 @@ At O2 and O3 the compiler can move arithmetic out of a loop. The operands must b
 invariant. The operation must be safe to execute even for zero iterations.
 This pass leaves memory reads, derivatives, samples and synchronization in place.
 
+## Small branches
+
+At O2 and O3 the compiler can evaluate both arms of a small `if` or `?:` and
+choose the results with `OpSelect`. It starts with the innermost branch, so a
+short `else if` chain can become a sequence of selects. A short-circuit
+`&&` or `||` with a cheap right-hand side becomes `OpLogicalAnd` or `OpLogicalOr`.
+
+Both arms together may compute up to eight components. An addition of two
+`vec3` values counts as three, and so does reading a `vec3` uniform. These are free.
+
+- Constants, swizzles and bitcasts.
+- The sign or absolute value of a floating point number.
+- A product that is only added or subtracted, because the GPU can fuse both operations. A `precise` product counts in full.
+
+An arm can read shader inputs, push constants and fields of uniform blocks.
+The branch stays if an arm contains any other operation.
+
+- Array elements in those blocks, storage buffers and images. The branch may protect the index.
+- Texture samples, derivatives, subgroup operations and calls.
+- Integer division, shifts and conversions from floating point, which can be undefined for the inputs of the other path.
+- Matrix arithmetic and functions such as `sin` or `pow`.
+
+Branches with early exits, `[[flatten]]` or `[[dont_flatten]]` skip this pass.
+The trace records the number of converted branches as `select`.
+
+Vulkan on macOS and iOS keeps these branches. MoltenVK 1.4.2 can otherwise skip a
+texture sample or subgroup operation on some lanes. Shader exports for these
+platforms follow the same rule. An imported `.glsl` file has separate macOS and iOS
+variants, which also keep the branches when the game uses Metal.
+
 ## Register use
 
 At O2 and O3 the compiler can shorten the time that wide values stay live.
@@ -87,7 +117,7 @@ can keep a full vector live alongside its narrower shuffle.
 SPIRV-Tools can split function-local aggregates with up to 64 members. For
 example, inlining a function that reads one field of a large scene structure
 allows the optimizer to eliminate copies of the other fields. It also converts
-eligible joins to `OpSelect` when both inputs are already available.
+remaining joins to `OpSelect` when both inputs are already available.
 
 After dead code removal, SPIRV-Tools compacts result IDs before validation.
 This keeps ID deltas small for Godot's SMOL-V and Zstandard compression.

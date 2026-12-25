@@ -1697,6 +1697,49 @@ void main() {
 			push_error("Incorrect SCF values in lane %d" % i)
 			return
 	print("SCF lanes 64")
+	# Cheap arms can run unconditionally. The guarded division and the
+	# twelve-component product must stay in their branches.
+	shader.source_compute = """
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Data { uvec4 data[]; } select_values;
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint a = (i & 1u) == 0u ? i + 5u : i * 3u;
+    uint b;
+    if (i < 10u) b = 1u;
+    else if (i < 20u) b = 2u;
+    else if (i < 30u) b = i * 4u;
+    else b = 3u;
+    bool inside = i > 7u && i < 50u && (i & 3u) != 0u;
+    bool edge = i == 0u || i == 63u;
+    uvec3 v = uvec3(i, a, b);
+    if (inside) v = v.zxy + 1u;
+    uint q = 9u;
+    if (i % 4u != 0u) q = 1000u / (i % 4u);
+    uvec4 w = uvec4(i, a, b, q);
+    if (edge) w = (w * w + w.wzyx) * w;
+    select_values.data[i] = uvec4(v, 0u) + w;
+}
+"""
+	data = single_buffer(rd, shader, "select_values", 256).to_int32_array()
+	for i in 64:
+		var a: int = i + 5 if i % 2 == 0 else i * 3
+		var b: int = 1 if i < 10 else (2 if i < 20 else (i * 4 if i < 30 else 3))
+		var v := [i, a, b, 0]
+		if i > 7 and i < 50 and i % 4 != 0:
+			v = [b + 1, i + 1, a + 1, 0]
+		@warning_ignore("integer_division")
+		var q: int = 1000 / (i % 4) if i % 4 != 0 else 9
+		var w := [i, a, b, q]
+		for j in 4:
+			var x: int = w[j]
+			if i == 0 or i == 63:
+				x = (x * x + w[3 - j]) * x
+			if data[4 * i + j] != v[j] + x:
+				push_error("Incorrect selected values in lane %d" % i)
+				return
+	print("Select lanes 64")
 	shader.source_compute = """
 #version 450
 layout(local_size_x = 1) in;
@@ -1732,6 +1775,24 @@ void main() {
     uint x;
     if (ssa_choice.c == 0u) x = a; else x = b;
     ssa_choice.c = x;
+}""",
+		"select_fused": """
+layout(set=0, binding=0, std430) buffer Data { vec4 a; vec4 b; vec4 c; vec4 fused; vec4 exact; } select_fused;
+void main() {
+    vec4 a = select_fused.a, b = select_fused.b, c = select_fused.c;
+    select_fused.fused = c.x > 0.0 ? a * b + c : a * c - b;
+    precise vec4 x;
+    if (c.y > 0.0) x = a * b + c; else x = a * c - b;
+    select_fused.exact = x;
+}""",
+		"select_inputs": """
+layout(push_constant, std430) uniform Push { vec4 tint; } push;
+layout(set=0, binding=0, std140) uniform Params { vec4 color; uint mode; vec4 items[4]; } select_inputs;
+layout(set=0, binding=1, std430) buffer Data { vec4 field; vec4 item; } result;
+void main() {
+    uint mode = select_inputs.mode;
+    result.field = mode == 0u ? select_inputs.color : push.tint;
+    result.item = mode == 1u ? select_inputs.items[1] : vec4(0.0);
 }""",
 		"ssa_values": """
 layout(set=0, binding=0, std430) buffer Data {vec4 a; vec4 b;} ssa_values;

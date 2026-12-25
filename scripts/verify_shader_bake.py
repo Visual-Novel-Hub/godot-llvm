@@ -75,6 +75,42 @@ gradle_build/use_gradle_build=false
     print("Scripted particle and canvas materials survived script edits and AOT export.")
 
 
+def verify_moltenvk(editor, driver, work, platform):
+    # The editor may run on Metal, or on another system. The target platform
+    # alone decides whether MoltenVK will translate the baked SPIR-V.
+    game = work / f"moltenvk-{platform}"
+    shutil.copytree(ROOT / "tests/shader_bake", game, ignore=shutil.ignore_patterns(".godot"))
+    with (game / "project.godot").open("a") as settings:
+        settings.write(f'rendering_device/driver.{platform.lower()}="vulkan"\n')
+    options = {"macOS": 'binary_format/architecture="arm64"', "iOS": 'application/app_store_team_id="TEST"'}[platform]
+    (game / "export_presets.cfg").write_text(f'''[preset.0]
+name="Apple"
+platform="{platform}"
+export_filter="all_resources"
+include_filter=""
+exclude_filter="addons/draw/*"
+
+[preset.0.options]
+shader_baker/enabled=true
+application/bundle_identifier="org.example.bake"
+{options}
+''')
+    log = work / f"moltenvk-{platform}.log"
+    archive = work / f"moltenvk-{platform}.zip"
+    env = dict(os.environ, GODOT_LLVM_SHADER_IR="on", GODOT_LLVM_SHADER_TRACE="1", GODOT_LLVM_OPT_LEVEL="2")
+    with log.open("wb") as stream:
+        subprocess.run([editor, "--path", game, "--verbose", "--audio-driver", "Dummy",
+                        "--rendering-method", "forward_plus", "--rendering-driver", driver,
+                        "--export-pack", "Apple", archive], stdout=stream, stderr=subprocess.STDOUT,
+                       check=True, env=env, timeout=600)
+    text = log.read_text(errors="replace")
+    baked = read_shaders(archive)
+    folds = [int(count) for count in re.findall(r" select=(\d+) moltenvk=1 ", text)]
+    if "ERROR:" in text or not baked or len(folds) < len(baked) or any(folds):
+        raise RuntimeError(f"Expected {platform} shaders with their branches, see {log}")
+    print(f"Kept the branches in {len(folds)} {platform} stages for MoltenVK.")
+
+
 def verify_profile(editor, driver, game, shaders):
     profile = game.parent / "test.prof"
     training, trained = export(editor, driver, game, "training", GODOT_LLVM_PROFILE_GENERATE="1",
@@ -86,7 +122,7 @@ def verify_profile(editor, driver, game, shaders):
         if trained != shaders or test.read(key) != original.read(key):
             raise RuntimeError("Training changed the baked groups or compiler key")
     trace = training.split("BAKE_TEST export start", 1)[1].split("BAKE_TEST export end", 1)[0]
-    if "direct vulkan1.3" not in trace or "direct vulkan1.1" in trace:
+    if "direct vulkan1.3" not in trace or "direct vulkan1.1" in trace or "moltenvk=1" in trace:
         raise RuntimeError("Expected Vulkan 1.3 for every Android shader stage")
     if "Shader baker: reused" in training or not Path(str(profile) + ".shaders").stat().st_size:
         raise RuntimeError("Training must bypass reuse and record a profile")
@@ -214,6 +250,8 @@ func visible_at_start():
         raise RuntimeError("Expected the script edit to replace just the inline canvas shader")
     check_repeat("script-warm", len(changed), 0, changed)
     verify_linked(editor, driver, game, changed)
+    for platform in ("macOS", "iOS"):
+        verify_moltenvk(editor, driver, work, platform)
 
 
 if __name__ == "__main__":

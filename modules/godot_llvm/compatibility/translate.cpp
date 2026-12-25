@@ -7,7 +7,7 @@ GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wshadow")
 #include <spirv_glsl.hpp>
 GODOT_GCC_WARNING_POP
 
-extern Error godot_llvm_shader(const glslang::TIntermediate &, std::vector<uint32_t> &, bool, String *, bool);
+extern Error godot_llvm_shader(const glslang::TIntermediate &, std::vector<uint32_t> &, bool, String *, bool, bool);
 
 namespace compatibility {
 namespace {
@@ -219,7 +219,7 @@ bool translate(const String &source, bool vertex, bool desktop, String &output, 
 		}
 	}
 	std::vector<uint32_t> words;
-	if (godot_llvm_shader(ir, words, false, &error, kill) != OK) {
+	if (godot_llvm_shader(ir, words, false, &error, kill, false) != OK) {
 		return false;
 	}
 	try {

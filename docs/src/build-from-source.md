@@ -135,6 +135,7 @@ You can use godot-llvm under either the [MIT License](https://github.com/Visual-
 Third-party components retain their own licenses.
 
 The repository includes Godot 4.8-stable, the [WebGPU driver and shader converter](web.md#source-revisions), SCons 4.11.1 and the Cargo sources.
+The build replaces the SPIRV-Cross sources in Godot with `vendor/spirv-cross-1.4.370.0.tar.gz`, packed by `scripts/vendor_spirv_cross.py`.
 The [vendor directory](https://github.com/Visual-Novel-Hub/godot-llvm/tree/master/vendor) includes upstream license files or archives with licenses.
 The compiler uses Inkwell 0.11.0 with `llvm23-1-prefer-dynamic` and `llvm-sys` 231.0.5.
 The separate hashbrown experiment has no role in the standard build. Install platform SDKs separately.

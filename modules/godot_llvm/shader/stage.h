@@ -19,6 +19,10 @@ struct Stage {
 	const char *backend = "none";
 	// Tint consumes the module, not a Vulkan driver.
 	bool webgpu = false;
+	// SPIRV-Cross in MoltenVK 1.4.2 can move a texture sample, derivative or
+	// subgroup operation into ?:, && or ||. Metal skips it on some lanes.
+	// A branch forces the value into a variable first.
+	bool moltenvk = false;
 	std::string local_ir, ssa_ir, spirv_ir;
 	int level = 0;
 	bool scalar_layout = false;
@@ -26,7 +30,7 @@ struct Stage {
 	MathMode math = MathMode::Balanced;
 	bool has_float16 = false;
 	bool partial_matrix_store = false;
-	unsigned inlined = 0, promoted = 0, scheduled = 0, rematerialized = 0, fused = 0, narrowed = 0;
+	unsigned inlined = 0, promoted = 0, scheduled = 0, rematerialized = 0, fused = 0, narrowed = 0, selected = 0;
 
 	// The profile lookup happens after import, before any optional rewrite.
 	bool compile(std::vector<uint32_t> &words,

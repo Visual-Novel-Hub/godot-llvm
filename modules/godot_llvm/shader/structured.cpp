@@ -273,6 +273,146 @@ unsigned liveWords(Type type) {
 	return type.isIntOrFloat() ? 1 : 0;
 }
 
+// A read of an immutable input that is valid on every path. The branch may
+// guard an array index, even a constant one if a specialization constant
+// sets the length. Array types do not record that, so reject them all.
+bool speculatableLoad(Operation *op) {
+	if (!reusableLoad(*op)) {
+		return false;
+	}
+	Value ptr = op->getOperand(0);
+	while (auto chain = ptr.getDefiningOp<sp::AccessChainOp>()) {
+		ptr = chain->getOperand(0);
+		Type type = cast<sp::PointerType>(ptr.getType()).getPointeeType();
+		for (Value v : llvm::drop_begin(chain->getOperands())) {
+			auto index = constantIndex(v);
+			if (!index || isa<sp::ArrayType, sp::RuntimeArrayType>(type)) {
+				return false;
+			}
+			if (auto structure = dyn_cast<sp::StructType>(type)) {
+				type = structure.getElementType(*index);
+			} else if (auto matrix = dyn_cast<sp::MatrixType>(type)) {
+				type = matrix.getColumnType();
+			} else {
+				type = cast<VectorType>(type).getElementType();
+			}
+		}
+	}
+	return true;
+}
+
+// The addition absorbs one product as a fused multiply-add. This only sets
+// the price: contraction itself stays with fuseProducts or the driver.
+bool fusesWithSum(Operation *op) {
+	auto product = [](Operation *def) { return def && isa<sp::FMulOp, sp::VectorTimesScalarOp>(def); };
+	return product(op) && !op->hasAttr("no_contraction") && !op->use_empty() && llvm::all_of(op->getUses(), [&](OpOperand &use) {
+		auto *sum = use.getOwner();
+		return sum->getBlock() == op->getBlock() && isa<sp::FAddOp, sp::FSubOp>(sum) && !sum->hasAttr("no_contraction") &&
+				(use.getOperandNumber() == 0 || !product(sum->getOperand(0).getDefiningOp()));
+	});
+}
+
+// Components a branch arm computes if it runs unconditionally. Return no
+// value for operations that must not run on the other path: mutable memory,
+// samples, derivatives, calls, and divisions, shifts or conversions that can
+// be undefined. GPUs apply a floating point sign or absolute value for free.
+std::optional<unsigned> speculationCost(Operation *op) {
+	// SROA can leave unused index constants behind.
+	if (isa<arith::ConstantIndexOp, sp::ConstantOp, sp::ReferenceOfOp, sp::BitcastOp, sp::VectorShuffleOp,
+				sp::CompositeExtractOp, sp::CompositeConstructOp, sp::CompositeInsertOp,
+				sp::AddressOfOp, sp::AccessChainOp, sp::FNegateOp, sp::GLFAbsOp>(op) ||
+			fusesWithSum(op)) {
+		return 0;
+	}
+	if (isa<sp::LoadOp>(op)) {
+		auto type = op->getResult(0).getType();
+		if ((!type.isIntOrFloat() && !isa<VectorType>(type)) || !speculatableLoad(op)) {
+			return std::nullopt;
+		}
+		return liveWords(type);
+	}
+	if (isa<sp::DotOp>(op)) {
+		return liveWords(op->getOperand(0).getType());
+	}
+	if (isa<sp::IAddOp, sp::ISubOp, sp::IMulOp, sp::SNegateOp,
+				sp::FAddOp, sp::FSubOp, sp::FMulOp, sp::VectorTimesScalarOp, sp::GLSAbsOp, sp::GLFMinOp, sp::GLUMinOp, sp::GLSMinOp,
+				sp::GLFMaxOp, sp::GLUMaxOp, sp::GLSMaxOp,
+				sp::BitwiseAndOp, sp::BitwiseOrOp, sp::BitwiseXorOp, sp::NotOp,
+				sp::ConvertSToFOp, sp::ConvertUToFOp, sp::SelectOp,
+				sp::LogicalAndOp, sp::LogicalOrOp, sp::LogicalNotOp, sp::LogicalEqualOp, sp::LogicalNotEqualOp,
+				sp::IEqualOp, sp::INotEqualOp, sp::ULessThanOp, sp::ULessThanEqualOp, sp::UGreaterThanOp, sp::UGreaterThanEqualOp,
+				sp::SLessThanOp, sp::SLessThanEqualOp, sp::SGreaterThanOp, sp::SGreaterThanEqualOp,
+				sp::FOrdEqualOp, sp::FOrdNotEqualOp, sp::FOrdLessThanOp, sp::FOrdLessThanEqualOp,
+				sp::FOrdGreaterThanOp, sp::FOrdGreaterThanEqualOp,
+				sp::FUnordEqualOp, sp::FUnordNotEqualOp, sp::FUnordLessThanOp, sp::FUnordLessThanEqualOp,
+				sp::FUnordGreaterThanOp, sp::FUnordGreaterThanEqualOp>(op)) {
+		return liveWords(op->getResult(0).getType());
+	}
+	return std::nullopt;
+}
+
+// Evaluate both arms of a small branch and select the results. SPIRV-Tools
+// only converts joins whose inputs already dominate the merge block. Visit
+// inner branches first, so that a short else-if chain can fold completely.
+void selectResults(scf::IfOp op, Stage &stage) {
+	// Both arms stay live up to the selects. Beyond eight components the
+	// extra work and registers can cost more than the branch.
+	constexpr unsigned limit = 8;
+	unsigned cost = 0;
+	for (Region &region : op->getRegions()) {
+		if (region.empty()) {
+			continue;
+		}
+		for (auto &nested : region.front().without_terminator()) {
+			auto components = speculationCost(&nested);
+			if (!components || (cost += *components) > limit) {
+				return;
+			}
+		}
+	}
+	if (!llvm::all_of(op.getResultTypes(), [](Type t) { return t.isIntOrFloat() || isa<VectorType>(t); })) {
+		return;
+	}
+	for (Region &region : op->getRegions()) {
+		if (!region.empty()) {
+			for (auto &nested : llvm::make_early_inc_range(region.front().without_terminator())) {
+				nested.moveBefore(op);
+			}
+		}
+	}
+	if (op.getNumResults()) {
+		OpBuilder b(op);
+		auto loc = op.getLoc();
+		Value cond = op.getCondition();
+		llvm::SmallDenseMap<Type, Value, 2> masks;
+		for (auto [result, yes, no] : llvm::zip_equal(op.getResults(), op.thenYield().getOperands(), op.elseYield().getOperands())) {
+			Value value;
+			if (yes == no) {
+				value = yes;
+			} else if (no == cond) { // cond && yes
+				value = sp::LogicalAndOp::create(b, loc, cond, yes);
+			} else if (yes == cond) { // cond || no
+				value = sp::LogicalOrOp::create(b, loc, cond, no);
+			} else {
+				Value mask = cond;
+				if (auto vector = dyn_cast<VectorType>(result.getType())) {
+					// Before SPIR-V 1.4 a vector select needs one condition per component.
+					auto type = VectorType::get(vector.getShape(), cond.getType());
+					auto &splat = masks[type];
+					if (!splat) {
+						splat = sp::CompositeConstructOp::create(b, loc, type, SmallVector<Value>(vector.getNumElements(), cond));
+					}
+					mask = splat;
+				}
+				value = sp::SelectOp::create(b, loc, result.getType(), mask, yes, no);
+			}
+			result.replaceAllUsesWith(value);
+		}
+	}
+	op.erase();
+	++stage.selected;
+}
+
 // Stay inside a basic block. Sink a computation if the result occupies
 // more lanes than the inputs that would have to live longer. Restrict
 // rematerialization to cheap operations across a gap, with inputs still live.
@@ -661,6 +801,9 @@ bool lowerStructured(Stage &stage, Operation *module, bool capture) {
 	}
 	if (stage.level >= 2) {
 		module->walk([](scf::ForOp loop) { pruneCarried(loop); });
+		if (!stage.moltenvk) {
+			module->walk([&](scf::IfOp op) { selectResults(op, stage); });
+		}
 		module->walk([](LoopLikeOpInterface loop) { hoist(loop); });
 		module->walk<WalkOrder::PreOrder>([&](Block *block) {
 			shareExpressions(*block);

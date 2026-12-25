@@ -94,6 +94,26 @@ void main() {
 }
 """
 
+# SPIRV-Cross in MoltenVK can evaluate the sample or the shuffle on some lanes
+# only, if they end up inside a select or a logical operation.
+BRANCHES = """#[compute]
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+layout(local_size_x = 8) in;
+layout(set=0, binding=0) uniform sampler2D branch_tex;
+layout(set=0, binding=1, std430) buffer Data { float v[]; } branch_data;
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    float x = branch_data.v[i];
+    float s = textureLod(branch_tex, vec2(x), 0.0).x;
+    bool down = subgroupShuffleDown(i, 1u) + 1u == i;
+    bool ok = gl_SubgroupInvocationID == 0u || down;
+    float r = x > 0.5 ? s * 2.0 : x;
+    if (ok) r += 1.0;
+    branch_data.v[i] = r;
+}
+"""
+
 SPECIALIZED = """#[compute]
 #version 450
 layout(local_size_x_id = 5) in;
@@ -162,8 +182,15 @@ def check_control_flow(root, cli):
                 raise RuntimeError(f"Expected nested loops in {path}")
         elif "@scf_data" in module:
             seen.add(("scf", version))
+            local = binary.with_suffix(".scf.mlir").read_text()
             ssa = binary.with_suffix(".ssa.mlir").read_text()
-            if ("scf.while" not in ssa or "scf.if" not in ssa or "spirv.Variable" in module
+            # The loop stays structured. Its small branches become selects,
+            # except in the variant for MoltenVK.
+            folded = any(op == 169 for op, _ in code)
+            if not folded:
+                seen.add(("branches", version))
+            if ("scf.while" not in ssa or "scf.if" not in local or ("scf.if" in ssa) == folded
+                    or "spirv.Variable" in module
                     or not any(op == 245 for op, _ in code)):
                 raise RuntimeError(f"Lost structured SSA in {path}")
         elif "@loop_data" in module:
@@ -186,27 +213,94 @@ def check_control_flow(root, cli):
                 raise RuntimeError(f"Lost specialization of workgroup size in {path}")
         if web and cli and "@spec_data" not in module:
             subprocess.run([cli, binary], stdout=subprocess.DEVNULL, check=True, timeout=30)
-    if seen != {(kind, version) for kind in ("loop", "spec", "scf", "nested") for version in (0x10300, 0x10600)}:
+    expected = {(kind, version) for kind in ("loop", "spec", "scf", "nested") for version in (0x10300, 0x10600)}
+    if seen != expected | {("branches", 0x10600)}:
         raise RuntimeError(f"Missing control flow or specialization variant: {seen}")
+
+
+def check_moltenvk(root):
+    for target in ("macos", "ios", "pc", "mobile"):
+        ops = [op for op, _ in instructions((root / f"branches-{target}.spv").read_bytes(), 0x10600)]
+        # OpSelect, OpLogicalOr, OpLogicalAnd and OpBranchConditional
+        selects, branches = sum(ops.count(op) for op in (169, 166, 167)), ops.count(250)
+        if (selects, branches) != (0, 3) if target in ("macos", "ios") else not selects or branches:
+            raise RuntimeError(f"Expected {target} to {'keep' if target in ('macos', 'ios') else 'fold'} "
+                               f"branches, got {selects} selects and {branches} branches")
+    # The first matching feature wins, and macOS also matches "pc".
+    remaps = [line.split("=")[0] for line in (root / "check.glsl.import").read_text().splitlines()
+              if line.startswith("path.")]
+    if remaps != [f"path.{target}" for target in ("macos", "ios", "pc", "mobile", "web")]:
+        raise RuntimeError(f"Incorrect order of platform variants {remaps}")
 
 
 READBACK = """extends SceneTree
 func _initialize():
-    var config := ConfigFile.new()
-    if config.load("res://check.glsl.import") != OK:
-        quit(1)
-        return
-    for target in ["pc", "mobile", "web"]:
-        var path = config.get_value("remap", "path." + target, "")
-        if path.is_empty():
-            quit(2)
+    for name in ["check", "branches"]:
+        var config := ConfigFile.new()
+        if not FileAccess.file_exists("res://" + name + ".glsl"):
+            continue
+        if config.load("res://" + name + ".glsl.import") != OK:
+            quit(1)
             return
-        var shader: RDShaderFile = load(path)
-        var file := FileAccess.open("res://" + target + ".spv", FileAccess.WRITE)
-        file.store_buffer(shader.get_spirv().bytecode_compute)
-        file.close()
+        for target in ["macos", "ios", "pc", "mobile", "web"]:
+            var path = config.get_value("remap", "path." + target, "")
+            if path.is_empty():
+                quit(2)
+                return
+            var shader: RDShaderFile = load(path)
+            var output = target if name == "check" else name + "-" + target
+            var file := FileAccess.open("res://" + output + ".spv", FileAccess.WRITE)
+            file.store_buffer(shader.get_spirv().bytecode_compute)
+            file.close()
     quit()
 """
+
+
+# A depth pass and a color pass must compute the same position.
+INVARIANT = """#[vertex]
+#version 450
+layout(push_constant) uniform Params { mat4 m; } POSITION;
+layout(location = 0) in vec4 vertex;
+layout(location = 0) INVARIANT out vec4 shade;
+INVARIANT gl_Position;
+void main() {
+    gl_Position = POSITION.m * vertex;
+    shade = POSITION.m * vertex.wzyx;
+}
+#[fragment]
+#version 450
+layout(location = 0) in vec4 shade;
+layout(location = 0) out vec4 color;
+void main() { color = shade; }
+"""
+
+
+def check_invariant(root, cli):
+    seen = set()
+    for path in root.glob("*.spirv.mlir"):
+        module = path.read_text()
+        name = next((name for name in ("invariant_pc", "plain_pc") if "@" + name in module), None)
+        if not name or 'spirv.EntryPoint "Vertex"' not in module:
+            continue
+        binary = root / (path.name.split(".")[0] + ".spv")
+        data = binary.read_bytes()
+        version = struct.unpack_from("<I", data, 4)[0]
+        code = list(instructions(data, version))
+        position = {args[0] for op, args in code if op == 71 and args[1:] == (11, 0)}
+        output = {args[0] for op, args in code if op == 71 and args[1] == 30} & {
+            args[1] for op, args in code if op == 59 and args[2] == 3}
+        invariant = {args[0] for op, args in code if op == 71 and args[1] == 18}
+        # WGSL accepts the attribute for the position only.
+        expected = set() if name == "plain_pc" else position if version == 0x10300 else position | output
+        if len(position) != 1 or len(output) != 1 or invariant != expected:
+            raise RuntimeError(f"Incorrect Invariant decorations in {path}")
+        if version == 0x10300 and cli:
+            wgsl = subprocess.check_output([cli, binary], text=True, timeout=30)
+            if ("@invariant" in wgsl) != (name == "invariant_pc"):
+                raise RuntimeError(f"Incorrect @invariant attribute in WGSL for {path}")
+        seen.add((name, version))
+    if seen != {(name, version) for name in ("invariant_pc", "plain_pc") for version in (0x10300, 0x10600)}:
+        raise RuntimeError(f"Missing invariant position stages: {seen}")
 
 
 # Below SPIR-V 1.6 a discard lowers to OpKill instead of a demote.
@@ -253,7 +347,7 @@ def check_legacy_targets(editor):
             if " rejected " in result.stdout or " fallback " in result.stdout:
                 raise RuntimeError(result.stdout[-3000:])
             subprocess.run([*cmd, "--script", "read.gd"], env=env, check=True, timeout=30)
-            for target in ("pc", "mobile"):
+            for target in ("macos", "ios", "pc", "mobile"):
                 if struct.unpack_from("<II", (root / f"{target}.spv").read_bytes()) != (0x07230203, expected):
                     raise RuntimeError(f"Incorrect {target} SPIR-V version for {label}")
             # Imports also contain a Web stage, which shares version 1.3.
@@ -344,6 +438,10 @@ def check(editor, cli):
         (root / "loop.glsl").write_text(LOOP)
         (root / "structured.glsl").write_text(STRUCTURED)
         (root / "nested.glsl").write_text(NESTED_EXIT)
+        (root / "branches.glsl").write_text(BRANCHES)
+        (root / "invariant.glsl").write_text(INVARIANT.replace("POSITION", "invariant_pc").replace("INVARIANT", "invariant"))
+        (root / "plain.glsl").write_text(INVARIANT.replace("POSITION", "plain_pc").replace("INVARIANT gl_Position;", "")
+                                         .replace("INVARIANT ", ""))
         (root / "specialized.glsl").write_text(SPECIALIZED)
         (root / "null_init.glsl").write_text(NULL_INIT)
         (root / "read.gd").write_text(READBACK)
@@ -358,6 +456,7 @@ def check(editor, cli):
         if " rejected " in result.stdout or " fallback " in result.stdout:
             raise RuntimeError(result.stdout[-3000:])
         check_control_flow(root, cli)
+        check_invariant(root, cli)
         check_null_init(root, 0x10600)
         check_null_init(root, 0x10300, web=True, cli=cli)
         images = set()
@@ -379,7 +478,8 @@ def check(editor, cli):
         if images != {0x10600, 0x10300}:
             raise RuntimeError(f"Missing native or Web image module\n{result.stdout[-3000:]}")
         subprocess.run([*cmd, "--script", "read.gd"], check=True, timeout=30)
-        for target, version in (("pc", 0x10600), ("mobile", 0x10600), ("web", 0x10300)):
+        check_moltenvk(root)
+        for target, version in (("macos", 0x10600), ("ios", 0x10600), ("pc", 0x10600), ("mobile", 0x10600), ("web", 0x10300)):
             binary = (root / f"{target}.spv").read_bytes()
             if struct.unpack_from("<II", binary) != (0x07230203, version):
                 raise RuntimeError(f"Incorrect target for {target}")

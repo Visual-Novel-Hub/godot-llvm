@@ -1,0 +1,184 @@
+--- a/drivers/vulkan/rendering_shader_container_vulkan.cpp
++++ b/drivers/vulkan/rendering_shader_container_vulkan.cpp
+@@ -112,6 +112,17 @@
+ 	return debug_info_enabled;
+ }
+ 
+-RenderingShaderContainerFormatVulkan::RenderingShaderContainerFormatVulkan() {}
++bool RenderingShaderContainerFormatVulkan::is_moltenvk() const {
++	return moltenvk;
++}
++
++RenderingShaderContainerFormatVulkan::RenderingShaderContainerFormatVulkan() {
++#if defined(MACOS_ENABLED) || defined(APPLE_EMBEDDED_ENABLED)
++	moltenvk = true;
++#endif
++}
++
++RenderingShaderContainerFormatVulkan::RenderingShaderContainerFormatVulkan(bool p_moltenvk) :
++		moltenvk(p_moltenvk) {}
+ 
+ RenderingShaderContainerFormatVulkan::~RenderingShaderContainerFormatVulkan() {}
+--- a/drivers/vulkan/rendering_shader_container_vulkan.h
++++ b/drivers/vulkan/rendering_shader_container_vulkan.h
+@@ -56,13 +56,17 @@
+ class RenderingShaderContainerFormatVulkan : public RenderingShaderContainerFormat {
+ private:
+ 	bool debug_info_enabled = false;
++	bool moltenvk = false;
+ 
+ public:
+ 	virtual Ref<RenderingShaderContainer> create_container() const override;
+ 	virtual ShaderLanguageVersion get_shader_language_version() const override;
+ 	virtual ShaderSpirvVersion get_shader_spirv_version(ShaderStage p_stage) const override;
++	virtual bool is_moltenvk() const override;
+ 	void set_debug_info_enabled(bool p_debug_info_enabled);
+ 	bool get_debug_info_enabled() const;
+ 	RenderingShaderContainerFormatVulkan();
++	// A shader export selects the driver of its target, not of the editor.
++	RenderingShaderContainerFormatVulkan(bool p_moltenvk);
+ 	virtual ~RenderingShaderContainerFormatVulkan();
+ };
+--- a/editor/import/resource_importer_shader_file.cpp
++++ b/editor/import/resource_importer_shader_file.cpp
+@@ -58,7 +58,7 @@
+ }
+ 
+ String ResourceImporterShaderFile::get_import_settings_string() const {
+-	return RenderingDeviceCommons::get_vulkan_shader_target().name;
++	return RenderingDeviceCommons::get_vulkan_shader_target().name + String("-moltenvk");
+ }
+ 
+ int ResourceImporterShaderFile::get_preset_count() const {
+@@ -106,7 +106,8 @@
+ 	Ref<RDShaderFile> shader_file;
+ 	shader_file.instantiate();
+ 	String base_path = p_source_file.get_base_dir();
+-	err = shader_file->parse_versions_from_text(file_txt, "", _include_function, &base_path);
++	// The Vulkan driver on macOS and iOS is MoltenVK.
++	err = shader_file->parse_versions_from_text(file_txt, "", _include_function, &base_path, false, true);
+ 
+ 	if (err != OK) {
+ 		if (!ShaderFileEditor::singleton->is_visible_in_tree()) {
+@@ -116,8 +117,12 @@
+ 
+ 	// Imports run on the editor host. Select the target when the exported
+ 	// pack resolves platform features, including Web on a mobile browser.
+-	for (const String &feature : { String("pc"), String("mobile"), String("web") }) {
+-		if (feature == "web") {
++	// The first match wins, so Apple platforms precede the generic features.
++	for (const String &feature : { String("macos"), String("ios"), String("pc"), String("mobile"), String("web") }) {
++		if (feature == "pc") {
++			shader_file.instantiate();
++			shader_file->parse_versions_from_text(file_txt, "", _include_function, &base_path);
++		} else if (feature == "web") {
+ 			shader_file.instantiate();
+ 			// Preserve per-stage compile diagnostics on the Web resource.
+ 			shader_file->parse_versions_from_text(file_txt, "", _include_function, &base_path, true);
+--- a/editor/shader/shader_baker/shader_baker_export_plugin_platform_vulkan.cpp
++++ b/editor/shader/shader_baker/shader_baker_export_plugin_platform_vulkan.cpp
+@@ -31,9 +31,11 @@
+ #include "shader_baker_export_plugin_platform_vulkan.h"
+ 
+ #include "drivers/vulkan/rendering_shader_container_vulkan.h"
++#include "editor/export/editor_export_platform.h"
+ 
+ RenderingShaderContainerFormat *ShaderBakerExportPluginPlatformVulkan::create_shader_container_format(const Ref<EditorExportPlatform> &p_platform, const Ref<EditorExportPreset> &p_preset) {
+-	return memnew(RenderingShaderContainerFormatVulkan);
++	const String os = p_platform->get_os_name();
++	return memnew(RenderingShaderContainerFormatVulkan(os == "macOS" || os == "iOS"));
+ }
+ 
+ bool ShaderBakerExportPluginPlatformVulkan::matches_driver(const String &p_driver) {
+--- a/modules/glslang/register_types.cpp
++++ b/modules/glslang/register_types.cpp
+@@ -55,7 +55,7 @@
+ #endif
+ }
+ 
+-Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error, bool p_webgpu) {
++Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error, bool p_webgpu, bool p_moltenvk) {
+ 	Vector<uint8_t> ret;
+ 	EShLanguage stages[RenderingDeviceCommons::SHADER_STAGE_MAX] = {
+ 		EShLangVertex,
+@@ -142,8 +142,8 @@
+ 
+ 	auto &intermediate = *program.getIntermediate(stages[p_stage]);
+ #ifdef GODOT_LLVM_SHADER_IR
+-	extern Error godot_llvm_shader(const glslang::TIntermediate &, std::vector<uint32_t> &, bool, String *, bool);
+-	const Error status = godot_llvm_shader(intermediate, SpirV, generate_spirv_debug_info, r_error, p_webgpu);
++	extern Error godot_llvm_shader(const glslang::TIntermediate &, std::vector<uint32_t> &, bool, String *, bool, bool);
++	const Error status = godot_llvm_shader(intermediate, SpirV, generate_spirv_debug_info, r_error, p_webgpu, p_moltenvk);
+ 	if (status != OK && status != ERR_SKIP) {
+ 		return ret;
+ 	}
+--- a/modules/glslang/shader_compile.h
++++ b/modules/glslang/shader_compile.h
+@@ -38,4 +38,4 @@
+ void godot_llvm_profile_shader(uint64_t p_id, const Vector<uint8_t> &p_binary);
+ void godot_llvm_profile_bind(uint64_t p_id);
+ #endif
+-Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error, bool p_webgpu = false);
++Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error, bool p_webgpu = false, bool p_moltenvk = false);
+--- a/servers/rendering/renderer_rd/shader_rd.cpp
++++ b/servers/rendering/renderer_rd/shader_rd.cpp
+@@ -1694,7 +1694,7 @@
+ 			// A Vulkan export must use the destination's per-stage SPIR-V
+ 			// ceiling even when the editor itself is running on Metal.
+ 			const auto type = RD::ShaderStage(i);
+-			stage.spirv = compile_glslang_shader(type, ShaderIncludeDB::parse_include_files(p_stage_sources[i]), p_target->get_shader_language_version(), p_target->get_shader_spirv_version(type), &error);
++			stage.spirv = compile_glslang_shader(type, ShaderIncludeDB::parse_include_files(p_stage_sources[i]), p_target->get_shader_language_version(), p_target->get_shader_spirv_version(type), &error, false, p_target->is_moltenvk());
+ 		} else
+ #endif
+ #ifdef WEBGPU_SHADER_BAKER_ENABLED
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -281,7 +281,7 @@
+ 		case ShaderLanguage::SHADER_LANGUAGE_GLSL: {
+ 			ShaderLanguageVersion language_version = driver->get_shader_container_format().get_shader_language_version();
+ 			ShaderSpirvVersion spirv_version = driver->get_shader_container_format().get_shader_spirv_version(p_stage);
+-			return compile_glslang_shader(p_stage, ShaderIncludeDB::parse_include_files(p_source_code), language_version, spirv_version, r_error);
++			return compile_glslang_shader(p_stage, ShaderIncludeDB::parse_include_files(p_source_code), language_version, spirv_version, r_error, false, driver->get_shader_container_format().is_moltenvk());
+ 		}
+ #endif
+ 		default:
+--- a/servers/rendering/rendering_device_binds.cpp
++++ b/servers/rendering/rendering_device_binds.cpp
+@@ -37,7 +37,7 @@
+ 
+ #include "servers/rendering/shader_include_db.h"
+ 
+-Error RDShaderFile::parse_versions_from_text(const String &p_text, const String p_defines, OpenIncludeFunction p_include_func, void *p_include_func_userdata, bool p_webgpu) {
++Error RDShaderFile::parse_versions_from_text(const String &p_text, const String p_defines, OpenIncludeFunction p_include_func, void *p_include_func_userdata, bool p_webgpu, bool p_moltenvk) {
+ #ifdef WEB_ENABLED
+ 	p_webgpu = true;
+ #endif
+@@ -204,7 +204,7 @@
+ 				const RD::VulkanShaderTarget &target = RD::get_vulkan_shader_target();
+ 				Vector<uint8_t> spirv = compile_glslang_shader(RD::ShaderStage(i), ShaderIncludeDB::parse_include_files(code),
+ 						p_webgpu ? RD::SHADER_LANGUAGE_VULKAN_VERSION_1_1 : target.language,
+-						p_webgpu ? RD::SHADER_SPIRV_VERSION_1_3 : target.stage_spirv(RD::ShaderStage(i)), &error, p_webgpu);
++						p_webgpu ? RD::SHADER_SPIRV_VERSION_1_3 : target.stage_spirv(RD::ShaderStage(i)), &error, p_webgpu, p_moltenvk);
+ 				bytecode->set_stage_bytecode(RD::ShaderStage(i), spirv);
+ #else
+ 				error = "Shader compilation is not supported because glslang was not enabled.";
+--- a/servers/rendering/rendering_device_binds.h
++++ b/servers/rendering/rendering_device_binds.h
+@@ -431,7 +431,7 @@
+ 	}
+ 
+ 	typedef String (*OpenIncludeFunction)(const String &, void *userdata);
+-	Error parse_versions_from_text(const String &p_text, const String p_defines = String(), OpenIncludeFunction p_include_func = nullptr, void *p_include_func_userdata = nullptr, bool p_webgpu = false);
++	Error parse_versions_from_text(const String &p_text, const String p_defines = String(), OpenIncludeFunction p_include_func = nullptr, void *p_include_func_userdata = nullptr, bool p_webgpu = false, bool p_moltenvk = false);
+ 
+ protected:
+ 	Dictionary _get_versions() const {
+--- a/servers/rendering/rendering_shader_container.h
++++ b/servers/rendering/rendering_shader_container.h
+@@ -328,4 +328,6 @@
+ 	virtual Ref<RenderingShaderContainer> create_container() const = 0;
+ 	virtual ShaderLanguageVersion get_shader_language_version() const = 0;
+ 	virtual ShaderSpirvVersion get_shader_spirv_version(ShaderStage p_stage) const = 0;
++	// MoltenVK translates the SPIR-V with its own copy of SPIRV-Cross.
++	virtual bool is_moltenvk() const { return false; }
+ };
