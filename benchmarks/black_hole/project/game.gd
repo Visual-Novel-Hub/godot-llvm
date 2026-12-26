@@ -10,6 +10,7 @@ const START_PHI := -1.15
 const TILT := 0.13
 ## Coordinate time per second. One orbit takes about 100 seconds.
 const PACE := 6.5
+const PLANET := 0.75
 ## Azimuth steps of the integrator: step length relative to r and the step limit.
 const QUALITY := {
 	"low": {"step": 0.14, "limit": 64, "scale": 0.5},
@@ -38,6 +39,7 @@ var beta := Vector3.ZERO
 
 var ship := Ship.new()
 var debris := Debris.new()
+var impacts := Impacts.new()
 @onready var dust: Dust = $Dust
 var camera := Camera3D.new()
 var sun := DirectionalLight3D.new()
@@ -117,6 +119,7 @@ func _build_scene() -> void:
 	hole.set_shader_parameter("disk_in", geodesics.innermost_orbit())
 	add_child(ship)
 	add_child(debris)
+	add_child(impacts)
 
 
 func apply_quality(level: String) -> void:
@@ -141,6 +144,7 @@ func restart() -> void:
 	geodesics.launch_circular(0, START_RADIUS, START_PHI, TILT)
 	geodesics.launch_circular(1, 17.0, START_PHI + PI + 0.55, 0.0)
 	debris.scatter_all(geodesics)
+	impacts.hits = 0
 	beta = Vector3.ZERO
 
 
@@ -177,23 +181,34 @@ func tick(delta: float) -> void:
 	var at := ship_position()
 	var velocity := (at - before) / dt
 	var r := geodesics.radius(at.x, at.y, at.z)
-	if thrust.length_squared() > 1e-4 and r > 3.0:
+	var push := Vector3.ZERO
+	# The benchmark flies without collisions, so its frames match the recorded samples.
+	var solid := not (bench and bench.running)
+	if solid:
+		push = impacts.strike(geodesics, debris, ship.basis, dt, PACE)
+	if thrust.length_squared() > 1e-4:
 		var ahead := velocity.normalized()
 		var up := at.cross(velocity).normalized()
-		var pushed := velocity + (ahead * thrust.x + up * thrust.y * signf(up.y)) * 0.0045 * dt
+		push += (ahead * thrust.x + up * thrust.y * signf(up.y)) * 0.0045 * dt
+	if push != Vector3.ZERO and r > 3.0:
+		var pushed := velocity + push
 		geodesics.launch(0, at.x, at.y, at.z, pushed.x, pushed.y, pushed.z)
 	if r < 2.6 or r > 60.0:
 		restart()
 		hud.flash("Lost beyond the horizon. Back to a stable orbit." if r < 10.0 else "Too far out. Back to a stable orbit.")
 		return
+	if solid and at.distance_to(geodesics.position(1)) < PLANET + Ship.RING / SCALE:
+		restart()
+		hud.flash("Crashed into the planet. Back to a stable orbit.")
+		return
 	clock += dt
 	proper += dt * geodesics.rates[0]
 	beta = (velocity / sqrt(1.0 - 2.0 / r)).limit_length(0.9)
 	dust.move(at, velocity, dt)
-	_place(at, velocity)
+	_place(at, velocity, impacts.tremble(delta))
 
 
-func _place(at: Vector3, velocity: Vector3) -> void:
+func _place(at: Vector3, velocity: Vector3, shake: Vector3) -> void:
 	var inward := -at.normalized()
 	sun.look_at_from_position(Vector3.ZERO, -inward, Vector3.UP)
 	ship.basis = Basis.looking_at(velocity.normalized(), Vector3.UP)
@@ -203,12 +218,12 @@ func _place(at: Vector3, velocity: Vector3) -> void:
 	frame = frame * Basis(Vector3.UP, yaw + 0.10) * Basis(Vector3.RIGHT, pitch + asin(inward.y) * 0.8)
 	camera.basis = frame
 	fill.basis = frame * Basis.from_euler(Vector3(-0.7, -0.9, 0.0))
-	camera.position = frame * Vector3(0.40 * zoom, 0.17 * zoom, zoom)
+	camera.position = frame * (Vector3(0.40 * zoom, 0.17 * zoom, zoom) + shake)
 	hole.set_shader_parameter("cam_pos", at + camera.position / SCALE)
 	hole.set_shader_parameter("cam_beta", beta)
 	hole.set_shader_parameter("clock", clock)
 	var s := geodesics.state
-	hole.set_shader_parameter("planet", Vector4(s[7], s[8], s[9], 0.75))
+	hole.set_shader_parameter("planet", Vector4(s[7], s[8], s[9], PLANET))
 
 
 func _unhandled_input(event: InputEvent) -> void:

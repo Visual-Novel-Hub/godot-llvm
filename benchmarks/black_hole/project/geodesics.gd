@@ -87,9 +87,25 @@ func hamiltonian(index: int) -> float:
 	return 0.5 * (px * px + py * py + pz * pz - e * e - f * q * q)
 
 
-func velocity(index: int, dt: float, before: PackedFloat64Array) -> Vector3:
+func position(index: int) -> Vector3:
 	var o := index * STRIDE
-	return Vector3(state[o] - before[0], state[o + 1] - before[1], state[o + 2] - before[2]) / dt
+	return Vector3(state[o], state[o + 1], state[o + 2])
+
+
+## The coordinate velocity dx/dt.
+func velocity(index: int) -> Vector3:
+	var o := index * STRIDE
+	var x := state[o]
+	var y := state[o + 1]
+	var z := state[o + 2]
+	var r := radius(x, y, z)
+	var k := 1.0 / (r * r + spin * spin)
+	var lx := (r * x - spin * z) * k
+	var ly := y / r
+	var lz := (r * z + spin * x) * k
+	var f := 2.0 * r * r * r / (r * r * r * r + spin * spin * y * y)
+	var fq := f * (state[o + 6] + lx * state[o + 3] + ly * state[o + 4] + lz * state[o + 5])
+	return Vector3(state[o + 3] - fq * lx, state[o + 4] - fq * ly, state[o + 5] - fq * lz) / (state[o + 6] + fq)
 
 
 ## Advance all bodies by the coordinate time `dt`.

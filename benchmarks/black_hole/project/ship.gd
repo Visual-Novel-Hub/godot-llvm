@@ -69,6 +69,20 @@ func _init() -> void:
 	fly(0.0, 0.0)
 
 
+## The direction from the hull to `p` and the distance to the surface, negative inside.
+## The hull is a flat ring and a rounded core. The thin spokes between them do not collide.
+static func contact(p: Vector3) -> Vector4:
+	var across := Vector2(p.x, p.y)
+	across = across.normalized() * RING if across.length_squared() > 1e-6 else Vector2(RING, 0.0)
+	var from_ring := p - Vector3(across.x, across.y, clampf(p.z, -0.3, 0.3))
+	var from_core := p - Vector3(0.0, clampf(p.y, -0.5, 0.5), clampf(p.z, -0.9, 0.7))
+	var ring_gap := from_ring.length() - 0.5
+	var core_gap := from_core.length() - 0.8
+	var away := from_ring if ring_gap < core_gap else from_core
+	var n := away.normalized() if away.length_squared() > 1e-9 else Vector3.BACK
+	return Vector4(n.x, n.y, n.z, minf(ring_gap, core_gap))
+
+
 func fly(spin_angle: float, thrust: float) -> void:
 	_ring.rotation.z = spin_angle
 	_engine.albedo_color = Color(0.05, 0.08, 0.12).lerp(Color(0.65, 0.88, 1.0), thrust)
