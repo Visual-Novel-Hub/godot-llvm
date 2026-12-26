@@ -20,6 +20,7 @@
 
 # Measure and optimize
 
+- [Fly around a black hole](black-hole.md)
 - [Vector math](vectors.md)
 - [LTO and profiling](optimization.md)
 
