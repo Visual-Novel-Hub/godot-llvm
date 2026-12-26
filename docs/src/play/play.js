@@ -49,7 +49,7 @@
           : [names[build], 'no result', '', '', '', ''];
         for (const text of cells) row.insertCell().textContent = text;
       }
-      status.textContent = 'Done. If both builds reach the refresh rate of your display, raise the quality. Choose 10,000 bodies to compare script speed.';
+      status.textContent = 'Done. If both builds reach the refresh rate of your display, raise the quality.';
     } finally {
       for (const control of [compare, ...picks]) control.disabled = false;
     }

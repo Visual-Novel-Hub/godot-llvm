@@ -8,7 +8,7 @@ Fly a ship on a real orbit around a spinning black hole. Run the same game in tw
 <button type="button" data-build="webgpu" aria-pressed="false">Play on WebGPU</button>
 <button type="button" data-build="webgl" aria-pressed="false">Play on WebGL 2</button>
 <label>Quality <select name="quality"><option>low</option><option selected>medium</option><option>high</option><option>ultra</option><option>extreme</option></select></label>
-<label>Bodies <select name="bodies"><option value="1500" selected>1,500</option><option value="5000">5,000</option><option value="10000">10,000</option></select></label>
+<label>Bodies <select name="bodies"><option value="1500">1,500</option><option value="5000">5,000</option><option value="10000" selected>10,000</option></select></label>
 <button type="button" data-compare>Compare both</button>
 </div>
 <div class="screen"><img src="play/poster.jpg" alt="A ring ship in front of a black hole with a bright, bent accretion disk"></div>
@@ -36,7 +36,7 @@ Drag to look around and scroll to zoom. The large number in the corner shows the
 | H | Hide everything except the FPS counter |
 | R | Return to the first orbit |
 
-Browsers limit the frame rate to the display. If both builds reach that limit, choose a higher quality or more bodies.
+Browsers limit the frame rate to the display. If both builds reach that limit, choose a higher quality.
 Without WebGPU, the first build also starts on WebGL 2. The driver column shows what ran.
 
 ## What the game calculates
