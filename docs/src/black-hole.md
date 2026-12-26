@@ -14,7 +14,7 @@ Fly a ship on a real orbit around a spinning black hole. Run the same game in tw
 <div class="screen"><img src="play/poster.jpg" alt="A ring ship in front of a black hole with a bright, bent accretion disk"></div>
 <p role="status">Choose a build. Each one downloads about 10 to 13 MB with compression.</p>
 <table hidden>
-<thead><tr><th>Build</th><th>Driver</th><th>FPS</th><th>Median frame, ms</th><th>Scripts, ms</th><th>3D size</th></tr></thead>
+<thead><tr><th>Build</th><th>Driver</th><th>FPS</th><th>Median frame, ms</th><th>GDScript, ms</th><th>3D size</th></tr></thead>
 <tbody></tbody>
 </table>
 </div>
@@ -57,33 +57,52 @@ The clock in the corner compares time on the ship with time far from the hole.
 
 ## Results on an Apple M5 Pro
 
-**GPU** uses high quality and 1,500 rocks. **Extreme** adds the volumetric gas and the dust. **Scripts** uses low quality and 10,000 rocks.
-The table shows the median of three runs. Every run draws the same 300 frames without a display limit.
-The godot-llvm builds include shader changes made after release 0.15.1.
+**Bodies** is the number of rocks, as in the selector above the game. GDScript moves every one of them in each frame.
+**Quality** sets the work of the graphics card.
+Each value is the median of three runs. Every run draws the same 300 frames without a display limit.
+The godot-llvm builds include the shader changes of release 0.15.2.
 
-| Load | Platform | Official Godot 4.8 | godot-llvm |
-|---|---|---:|---:|
-| GPU | macOS, Metal, 2295 × 1440 | 56.6 FPS | 56.4 FPS |
-| GPU | Chrome, 1920 × 1080 | 86.8 FPS on WebGL 2 | 84.7 FPS on WebGPU |
-| Extreme | macOS, Metal, 1721 × 1080 | 32.2 FPS | 32.0 FPS |
-| Extreme | Chrome, 1920 × 1080 | 27.1 FPS on WebGL 2 | 25.5 FPS on WebGPU |
-| Scripts | macOS, Metal, 1147 × 720 | 56.3 FPS, scripts 17.4 ms | **206.0 FPS**, scripts 4.6 ms |
-| Scripts | Chrome, 1280 × 720 | 27.5 FPS on WebGL 2, scripts 35.4 ms | **156.7 FPS** on WebGPU, scripts 5.7 ms |
+### Frames per second
 
-- **The GPU sets the pace in the first two loads.** Both engines run the same shaders, so the frame rates are close, even at extreme quality. In Chrome, WebGL 2 was 3% faster in the GPU load and 6% faster in the extreme load. Its slowest frames were shorter.
-- **Scripts set the pace in the last load.** Compiled GDScript ran 3.8 times as fast as the VM on macOS and 6.2 times as fast in Chrome.
-- **WebGPU alone did not raise the frame rate here.** With scripts on the VM, the WebGPU build reached 27.3 FPS in the script load, about the same as WebGL 2. The gain comes from the compiled scripts.
+| Bodies | Quality | Platform | Official Godot 4.8 | godot-llvm |
+|---:|---|---|---:|---:|
+| 10,000 | low | macOS, 1147 × 720 | 56.3 | **206.0** |
+| 10,000 | low | Chrome, 1280 × 720 | 27.5 | **156.7** |
+| 1,500 | high | macOS, 2295 × 1440 | 56.6 | 56.4 |
+| 1,500 | high | Chrome, 1920 × 1080 | 86.8 | 84.7 |
+| 1,500 | extreme | macOS, 1721 × 1080 | 32.2 | 32.0 |
+| 1,500 | extreme | Chrome, 1920 × 1080 | 27.1 | 25.5 |
+
+On macOS both engines use Metal. In Chrome, official Godot uses WebGL 2 and godot-llvm uses WebGPU.
+
+- **With 10,000 bodies at low quality, GDScript limits official Godot.** Compiled GDScript removes that limit, so godot-llvm is 3.7 times as fast on macOS and 5.7 times as fast in Chrome.
+- **With 1,500 bodies at high or extreme quality, the graphics card limits both engines.** They run the same shaders, so the frame rates are close. In Chrome, WebGL 2 was 3% faster at high quality and 6% faster at extreme quality. Its slowest frames were shorter.
+- **WebGPU alone did not raise the frame rate.** With 10,000 bodies and GDScript on the VM, the WebGPU build reached 27.3 FPS, about the same as WebGL 2.
+
+### Time in GDScript for one frame
+
+| Bodies | Platform | Official Godot 4.8 | godot-llvm |
+|---:|---|---:|---:|
+| 10,000 | macOS | 17.4 ms | **4.6 ms** |
+| 10,000 | Chrome | 35.4 ms | **5.7 ms** |
+| 1,500 | macOS | 2.7 ms | **0.7 ms** |
+| 1,500 | Chrome | 5.9 ms | **0.9 ms** |
+
+For 60 FPS, a frame has 16.7 ms for everything.
 
 ## Results on Android
 
-A Xiaomi 14T with a Mali-G615 GPU ran the game on Vulkan at low quality, without Android frame pacing. **GPU** has 1,500 rocks and **Scripts** has 10,000. The table shows the median of three runs.
+A Xiaomi 14T with a Mali-G615 GPU ran the game on Vulkan at low quality, without Android frame pacing. Each value is the median of three runs.
 
-| Load | 3D size | Official Godot 4.8 | godot-llvm |
-|---|---|---:|---:|
-| GPU | 1600 × 720 | 16.7 FPS, GPU 57.5 ms | 17.2 FPS, GPU 56.7 ms |
-| Scripts | 800 × 360 | 14.4 FPS, scripts 65.0 ms | **40.5 FPS**, scripts 21.3 ms |
+| Bodies | 3D size | Measurement | Official Godot 4.8 | godot-llvm |
+|---:|---|---|---:|---:|
+| 10,000 | 800 × 360 | Frames per second | 14.4 | **40.5** |
+| 10,000 | 800 × 360 | Time in GDScript | 65.0 ms | **21.3 ms** |
+| 1,500 | 1600 × 720 | Frames per second | 16.7 | 17.2 |
+| 1,500 | 1600 × 720 | Time in GDScript | 11.7 ms | **6.9 ms** |
 
-Compiled scripts raised the frame rate 2.8 times in the script load. In the GPU load the engines are close. Release 0.15.1 reached 15.3 FPS there, because its shader took 10% more GPU time on this phone. The newer shader passes remove that loss.
+With 10,000 bodies, compiled GDScript raised the frame rate 2.8 times. With 1,500 bodies in a larger image, the GPU limits both engines.
+There, release 0.15.1 reached only 15.3 FPS, because its shader took 10% more GPU time than in official Godot. Release 0.15.2 removes that loss.
 
 The [samples and commands](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/black_hole/README.md) include the settings of each run.
 To publish your own game this way, follow the [Web guide](web.md#use-a-release-editor).
