@@ -1,5 +1,6 @@
 #include "serialize.h"
 
+#include <llvm/ADT/SetVector.h>
 #include <llvm/Support/raw_ostream.h>
 #include <mlir/Dialect/Arith/IR/Arith.h>
 #include <mlir/Dialect/MemRef/IR/MemRef.h>
@@ -147,11 +148,38 @@ bool invariantCandidate(Operation *op) {
 			sp::VectorShuffleOp, sp::CompositeExtractOp, sp::CompositeConstructOp>(op);
 }
 
+// A hoisted value stays in a register for the whole loop. On Mali GPUs that
+// costs more than a repeated addition or float product, often free in an FMA.
+// Move only operations worth a register, with the cheap inputs they need.
+bool worthRegister(Operation *op) {
+	return isa<sp::ConstantOp, sp::IMulOp, sp::MatrixTimesMatrixOp, sp::MatrixTimesVectorOp,
+			sp::VectorTimesMatrixOp, sp::MatrixTimesScalarOp>(op);
+}
+
 void hoist(LoopLikeOpInterface loop) {
 	for (Region *region : loop.getLoopRegions()) {
-		for (auto &op : llvm::make_early_inc_range(region->front())) {
-			if (invariantCandidate(&op) && llvm::all_of(op.getOperands(), [&](Value v) { return loop.isDefinedOutsideOfLoop(v); })) {
-				op.moveBefore(loop);
+		llvm::SetVector<Operation *> invariant;
+		for (auto &op : region->front()) {
+			if (invariantCandidate(&op) && llvm::all_of(op.getOperands(), [&](Value v) {
+						return loop.isDefinedOutsideOfLoop(v) || invariant.contains(v.getDefiningOp());
+					})) {
+				invariant.insert(&op);
+			}
+		}
+		llvm::DenseSet<Operation *> moved;
+		for (auto *op : llvm::reverse(invariant)) {
+			if (moved.contains(op) || worthRegister(op)) {
+				moved.insert(op);
+				for (Value v : op->getOperands()) {
+					if (invariant.contains(v.getDefiningOp())) {
+						moved.insert(v.getDefiningOp());
+					}
+				}
+			}
+		}
+		for (auto *op : invariant) {
+			if (moved.contains(op)) {
+				op->moveBefore(loop);
 			}
 		}
 	}

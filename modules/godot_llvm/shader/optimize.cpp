@@ -152,6 +152,11 @@ bool compile(shader_ir::Stage &stage, std::vector<uint32_t> &out, const String &
 						(strcmp(pass, "--ssa-rewrite") == 0 || strcmp(pass, "--merge-blocks") == 0)) {
 					continue;
 				}
+				// A phi at each loop exit becomes another variable in MSL. In long
+				// fragment loops these copies cost more on Apple GPUs than they save.
+				if (stage.source.getStage() == EShLangFragment && stage.loop_break && strcmp(pass, "--ssa-rewrite") == 0) {
+					continue;
+				}
 				if (stage.moltenvk && strcmp(pass, "--if-conversion") == 0) {
 					continue;
 				}
@@ -192,7 +197,7 @@ bool godot_llvm_shader_cache_key(String &key) {
 	if (!config.error.is_empty()) {
 		return false;
 	}
-	key = vformat("[godot-llvm/mlir-23/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
+	key = vformat("[godot-llvm/mlir-24/%d/O%d/%d/math%d/%s]", int(mode), config.level, int(config.lto), config.math, config.digest);
 	// Training must visit each stage, but exported groups still need the
 	// identity of the compiler that produced their (unprofiled) bytecode.
 	return !config.training;

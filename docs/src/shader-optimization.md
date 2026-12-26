@@ -8,7 +8,7 @@ The same variable selects the LLVM level for [release scripts](optimization.md).
 |---|---|
 | O0 | Import, verify, promote local storage to SSA, emit and validate the stage. |
 | O1 | Fold multiplication by a scalar one. |
-| O2 | Share expressions and addresses, fold constant channels, hoist invariant arithmetic, tile small loops, simplify SPIR-V and remove dead code. |
+| O2 | Share expressions and addresses, fold constant channels, hoist costly invariant arithmetic, tile small loops, simplify SPIR-V and remove dead code. |
 | O3 (default) | Also inline shader helpers and remove dead functions. |
 
 See [math modes](math.md#math-modes) for optional `fused` and `half` rewrites.
@@ -48,8 +48,11 @@ Eligible counted loops start at zero and run a multiple of
 four iterations up to 256. The backend fully unrolls four or eight iterations and
 groups longer loops in fours. It preserves the order of invocations and barriers.
 
-At O2 and O3 the compiler can move arithmetic out of a loop. The operands must be
-invariant. The operation must be safe to execute even for zero iterations.
+At O2 and O3 the compiler moves invariant matrix products and integer
+multiplications out of a loop, together with the arithmetic that computes their
+operands. The operation must be safe to execute even for zero iterations. Other
+invariant arithmetic stays in the loop, because a hoisted value occupies a
+register for the whole loop. On a Mali GPU that cost more than the saved work.
 This pass leaves memory reads, derivatives, samples and synchronization in place.
 
 ## Small branches
@@ -122,6 +125,11 @@ remaining joins to `OpSelect` when both inputs are already available.
 After dead code removal, SPIRV-Tools compacts result IDs before validation.
 This keeps ID deltas small for Godot's SMOL-V and Zstandard compression.
 The SPIR-V optimizer preserves bindings and specialization constants.
+
+Fragment stages with a loop `break` skip `--ssa-rewrite`. This pass adds a phi
+for each value at each loop exit. SPIRV-Cross writes these phis as extra
+variables in Metal code, which can slow a long loop. MLIR still promotes
+locals to SSA before this step.
 
 ### Web stages
 
