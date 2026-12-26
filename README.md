@@ -9,7 +9,7 @@
 
 You can use one compiler without the other. Players need neither compiler.
 
-[Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
+[Demo](https://visual-novel-hub.github.io/godot-llvm/black-hole.html) · [Read the guide](https://visual-novel-hub.github.io/godot-llvm/) · [Install from a release](docs/src/install.md) · [Build from source](docs/src/build-from-source.md) · [Build your game](docs/src/project.md) · [Architecture](docs/src/architecture.md) · [Agent skill](.agents/skills/godot-llvm/SKILL.md)
 
 ## Platforms and graphics drivers
 
