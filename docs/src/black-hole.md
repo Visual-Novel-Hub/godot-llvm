@@ -55,7 +55,7 @@ The clock in the corner compares time on the ship with time far from the hole.
 
 **GPU** uses high quality and 1,500 rocks. **Extreme** adds the volumetric gas and the dust. **Scripts** uses low quality and 10,000 rocks.
 The table shows the median of three runs. Every run draws the same 300 frames without a display limit.
-The godot-llvm builds include shader changes made after release 0.15.1.
+The godot-llvm builds include shader changes made after release 0.15.1. Release 0.15.2 contains them.
 
 | Load | Platform | Official Godot 4.8 | godot-llvm |
 |---|---|---:|---:|
@@ -79,7 +79,7 @@ A Xiaomi 14T with a Mali-G615 GPU ran the game on Vulkan at low quality, without
 | GPU | 1600 × 720 | 16.7 FPS, GPU 57.5 ms | 17.2 FPS, GPU 56.7 ms |
 | Scripts | 800 × 360 | 14.4 FPS, scripts 65.0 ms | **40.5 FPS**, scripts 21.3 ms |
 
-Compiled scripts raised the frame rate 2.8 times in the script load. In the GPU load the engines are close. Release 0.15.1 reached 15.3 FPS there, because its shader took 10% more GPU time on this phone. The newer shader passes remove that loss.
+Compiled scripts raised the frame rate 2.8 times in the script load. In the GPU load the engines are close. Release 0.15.1 reached 15.3 FPS there, because its shader took 10% more GPU time on this phone. The shader passes of release 0.15.2 remove that loss.
 
 The [samples and commands](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/black_hole/README.md) include the settings of each run.
 To publish your own game this way, follow the [Web guide](web.md#use-a-release-editor).
