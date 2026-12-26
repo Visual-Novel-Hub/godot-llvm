@@ -22,7 +22,7 @@ Fly a ship on a real orbit around a spinning black hole. Run the same game in tw
 
 | Build | Engine | Graphics | GDScript |
 |---|---|---|---|
-| WebGPU | godot-llvm 0.15.1 with newer shader passes | WebGPU, Mobile renderer | Compiled to WebAssembly |
+| WebGPU | godot-llvm 0.15.2 | WebGPU, Mobile renderer | Compiled to WebAssembly |
 | WebGL 2 | Official Godot 4.8 | WebGL 2, Compatibility renderer | Godot's virtual machine (VM) |
 
 Drag to look around and scroll to zoom. The large number in the corner shows the current FPS.
@@ -35,6 +35,8 @@ Drag to look around and scroll to zoom. The large number in the corner shows the
 | B | Switch between the softened Doppler effect of the film and the physical one |
 | H | Hide everything except the FPS counter |
 | R | Return to the first orbit |
+
+Rocks bounce off the ship and push it. If the ship hits the planet, it returns to the first orbit.
 
 Browsers limit the frame rate to the display. If both builds reach that limit, choose a higher quality.
 Without WebGPU, the first build also starts on WebGL 2. The driver column shows what ran.
@@ -49,6 +51,8 @@ The disk color includes the Doppler effect and gravitational redshift.
 It also moves 300,000 grains of dust in a [particle shader](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/black_hole/project/dust.gdshader). WebGPU runs it as a compute shader and WebGL 2 uses transform feedback.
 
 **On the CPU**, [GDScript](https://github.com/Visual-Novel-Hub/godot-llvm/blob/master/benchmarks/black_hole/project/geodesics.gd) moves the ship, a planet and every rock on its own free-fall path in the same metric.
+The game also tests the rocks near the ship for a collision with its ring or core and keeps the total momentum. Rocks do not collide with each other.
+**Compare both** and the recorded runs turn collisions off, so every run draws the same frames.
 The clock in the corner compares time on the ship with time far from the hole.
 
 ## Results on an Apple M5 Pro

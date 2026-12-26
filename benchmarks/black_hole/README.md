@@ -76,7 +76,8 @@ python3 benchmarks/black_hole/measure.py out.csv web < web.jsonl
 ADB=/path/to/adb python3 benchmarks/black_hole/measure.py out.csv android stock=stock/bench.apk llvm=llvm/bench.apk --pause 20
 ```
 
-The first command checks the integrator against a closed orbit, the conserved Hamiltonian and the known innermost stable orbit.
+The first command checks the integrator against a closed orbit, the conserved Hamiltonian and the known innermost stable orbit. It also checks that collisions of rocks with the ship keep the momentum.
+The benchmark turns collisions off, so its frames match the samples recorded before the game had them.
 The Android preset fixes its settings to low quality at 720p with 1,500 rocks. For the script load, change its extra arguments to `-- --bench --height=360 --quality=low --bodies=10000`.
 
 ## Update the playable builds

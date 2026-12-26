@@ -8,6 +8,10 @@ const SPREAD := 6.0
 const FIRST := 2
 const RINGS := 7
 const SEGMENTS := 12
+## Rocks within this distance of the ship are tested for a collision.
+const NEAR := 9.0
+
+var near := PackedInt32Array()
 
 var _buffer := PackedFloat32Array()
 var _look := PackedFloat32Array()
@@ -47,6 +51,17 @@ func scatter(index: int, geodesics: Geodesics, reach: float) -> void:
 	geodesics.launch_circular(FIRST + index, maxf(r + dr, 4.0), atan2(z, x) + along / r, tilt + _rng.randfn(0.0, 0.012))
 
 
+func size_of(index: int) -> float:
+	return _look[index * 11 + 9]
+
+
+## The position relative to the ship in scene units.
+func offset(index: int, geodesics: Geodesics) -> Vector3:
+	var o := (FIRST + index) * Geodesics.STRIDE
+	var state := geodesics.state
+	return Vector3(state[o] - state[0], state[o + 1] - state[1], state[o + 2] - state[2]) * SCALE
+
+
 func scatter_all(geodesics: Geodesics) -> void:
 	for i in multimesh.instance_count:
 		scatter(i, geodesics, SPREAD)
@@ -58,13 +73,17 @@ func refresh(geodesics: Geodesics, time: float) -> void:
 	var oy := state[1]
 	var oz := state[2]
 	var count := multimesh.instance_count
+	near.clear()
 	for i in count:
 		var s := (FIRST + i) * Geodesics.STRIDE
 		var x := (state[s] - ox) * SCALE
 		var y := (state[s + 1] - oy) * SCALE
 		var z := (state[s + 2] - oz) * SCALE
-		if x * x + y * y + z * z > 460.0 * 460.0:
+		var away := x * x + y * y + z * z
+		if away > 460.0 * 460.0:
 			scatter(i, geodesics, SPREAD)
+		elif away < NEAR * NEAR:
+			near.push_back(i)
 		var l := i * 11
 		var size := _look[l + 9]
 		var angle := _look[l + 10] * time

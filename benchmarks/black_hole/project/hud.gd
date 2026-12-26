@@ -133,8 +133,8 @@ func _process(delta: float) -> void:
 	_frames = 0
 	var at: Vector3 = game.ship_position()
 	var rate: float = game.geodesics.rates[0]
-	_orbit.text = "Orbit radius  %.1f M\nSpeed  %.3f c\n1 h aboard  %s far away" % [
-			game.geodesics.radius(at.x, at.y, at.z), game.beta.length(), _clock(3600.0 / rate)]
+	_orbit.text = "Orbit radius  %.1f M\nSpeed  %.3f c\n1 h aboard  %s far away\nRocks hit  %d" % [
+			game.geodesics.radius(at.x, at.y, at.z), game.beta.length(), _clock(3600.0 / rate), game.impacts.hits]
 	var size := Vector2(get_window().size) * get_viewport().scaling_3d_scale
 	_counter.text = "%.0f FPS" % _fps
 	_speed.text = "Frame  %.1f ms\nScripts  %.2f ms for %d bodies%s\n%s\n%d × %d" % [
